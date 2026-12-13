@@ -1,0 +1,26 @@
+services:
+  api:
+    build: ./api
+    container_name: ironman-api
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    container_name: ironman-web
+    restart: unless-stopped
+
+  gateway:
+    image: nginx:alpine
+    container_name: ironman-gateway
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+      - web
+    restart: unless-stopped

@@ -1,0 +1,58 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file="../.env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    NODE_ENV: str = "development"
+    API_PORT: int = 8000
+
+    # 主业务库 (PostgreSQL 16)
+    DB_HOST: str = "127.0.0.1"
+    DB_PORT: int = 5432
+    DB_DATABASE: str = "ironman"
+    DB_USERNAME: str = "postgres"
+    DB_PASSWORD: str = ""
+
+    # 用友 YonSuite 独立镜像库 (只读查询 / 独立同步写入)
+    DB_YS_MIRROR_HOST: str = "127.0.0.1"
+    DB_YS_MIRROR_PORT: int = 5432
+    DB_YS_MIRROR_DATABASE: str = "ys_mirror"
+    DB_YS_MIRROR_USERNAME: str = "postgres"
+    DB_YS_MIRROR_PASSWORD: str = ""
+
+    # 同步任务控制参数
+    YS_SYNC_ENABLED: bool = False
+    YS_SYNC_MODE: str = "mock"  # mock | live
+    YS_SYNC_QPS_LIMIT: int = 5
+    YS_SYNC_MAX_PAGES: int = 50
+
+    # AI 服务底座
+    OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    WEKNORA_BASE_URL: str = "http://127.0.0.1:8080"
+
+    # Casdoor OIDC 统一认证
+    OIDC_ISSUER: str = ""
+    OIDC_CLIENT_ID: str = ""
+    AUTH_DEV_BYPASS: bool = True
+
+    @property
+    def main_db_url(self) -> str:
+        return (
+            f"postgresql+asyncpg://{self.DB_USERNAME}:{self.DB_PASSWORD}"
+            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_DATABASE}"
+        )
+
+    @property
+    def ys_mirror_db_url(self) -> str:
+        return (
+            f"postgresql+asyncpg://{self.DB_YS_MIRROR_USERNAME}:{self.DB_YS_MIRROR_PASSWORD}"
+            f"@{self.DB_YS_MIRROR_HOST}:{self.DB_YS_MIRROR_PORT}/{self.DB_YS_MIRROR_DATABASE}"
+        )
+
+
+settings = Settings()
