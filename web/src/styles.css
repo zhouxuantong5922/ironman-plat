@@ -1,5 +1,4 @@
 @import 'tailwindcss';
-@config "../tailwind.config.mjs";
 @import 'tw-animate-css';
 @import 'shadcn/tailwind.css';
 @import './theme/themes/default.css';

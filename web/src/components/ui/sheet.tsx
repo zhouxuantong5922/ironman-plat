@@ -1,4 +1,3 @@
-import { useTranslation } from '@nocobase/i18n/client';
 import * as React from 'react';
 import { Dialog as SheetPrimitive } from '@base-ui/react/dialog';
 import { cn } from 'cn';
@@ -45,7 +44,6 @@ function SheetContent({
   side?: 'top' | 'right' | 'bottom' | 'left';
   showCloseButton?: boolean;
 }) {
-  const { t } = useTranslation();
   return (
     <SheetPortal>
       {/* Base UI leaves out the backdrop of a dialog opened inside another one; render it anyway, so the layer below
@@ -73,7 +71,7 @@ function SheetContent({
             }
           >
             <XIcon />
-            <span className='sr-only'>{t('actions.close')}</span>
+            <span className='sr-only'>关闭</span>
           </SheetPrimitive.Close>
         )}
       </SheetPrimitive.Popup>

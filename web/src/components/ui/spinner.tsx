@@ -1,2 +1,15 @@
-// Preserve the shadcn Spinner API while sharing the application's brand indicator.
-export { BrandSpinner as Spinner } from '#components/brand-spinner';
+import { Loader2Icon } from "lucide-react";
+import { cn } from "cn";
+
+function Spinner({ className, ...props }: React.ComponentProps<"svg">) {
+  return (
+    <Loader2Icon
+      role="status"
+      aria-label="加载中"
+      className={cn("size-4 animate-spin", className)}
+      {...props}
+    />
+  );
+}
+
+export { Spinner };

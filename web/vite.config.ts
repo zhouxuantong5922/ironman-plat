@@ -4,6 +4,14 @@ import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      cn: new URL("./src/lib/utils.ts", import.meta.url).pathname,
+      "#components": new URL("./src/components", import.meta.url).pathname,
+      "#hooks": new URL("./src/hooks", import.meta.url).pathname,
+      "#lib": new URL("./src/lib", import.meta.url).pathname,
+    },
+  },
   server: {
     host: "0.0.0.0",
     port: 5173,

@@ -1,4 +1,3 @@
-import { useTranslation } from '@nocobase/i18n/client';
 import * as React from 'react';
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { cn } from 'cn';
@@ -46,7 +45,6 @@ function DialogContent({
 }: DialogPrimitive.Popup.Props & {
   showCloseButton?: boolean;
 }) {
-  const { t } = useTranslation();
   return (
     <DialogPortal>
       {/* Base UI leaves out the backdrop of a dialog opened inside another one; render it anyway, so the layer below
@@ -73,7 +71,7 @@ function DialogContent({
             }
           >
             <XIcon />
-            <span className='sr-only'>{t('actions.close')}</span>
+            <span className='sr-only'>关闭</span>
           </DialogPrimitive.Close>
         )}
       </DialogPrimitive.Popup>
@@ -99,7 +97,6 @@ function DialogFooter({
 }: React.ComponentProps<'div'> & {
   showCloseButton?: boolean;
 }) {
-  const { t } = useTranslation();
   return (
     <div
       data-slot='dialog-footer'
@@ -112,7 +109,7 @@ function DialogFooter({
       {children}
       {showCloseButton && (
         <DialogPrimitive.Close render={<Button variant='outline' />}>
-          {t('actions.close')}
+          关闭
         </DialogPrimitive.Close>
       )}
     </div>

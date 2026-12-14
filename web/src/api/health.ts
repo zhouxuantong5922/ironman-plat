@@ -1,0 +1,26 @@
+import { useQuery } from "@tanstack/react-query";
+
+export interface HealthResponse {
+  status: "ok" | "degraded";
+  databases: {
+    main: string;
+    ys_mirror: string;
+  };
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  const response = await fetch("/api/health");
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return response.json() as Promise<HealthResponse>;
+}
+
+export function useHealthQuery() {
+  return useQuery({
+    queryKey: ["health"],
+    queryFn: fetchHealth,
+    refetchInterval: 30_000,
+    retry: 1,
+  });
+}

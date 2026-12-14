@@ -1,16 +1,29 @@
-import { useQuery } from "@tanstack/react-query";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router";
+import AppLayout from "./layouts/AppLayout";
+import CockpitPage from "./pages/cockpit";
+import ComingSoonPage from "./pages/ComingSoonPage";
+import GrossMarginPage from "./pages/gross-margin";
+import HomePage from "./pages/HomePage";
 
 export default function App() {
-  const { data, isLoading } = useQuery({
-    queryKey: ["health"],
-    queryFn: async () => (await fetch("/api/health")).json(),
-  });
-
   return (
-    <main style={{ padding: "2rem", fontFamily: "system-ui, sans-serif" }}>
-      <h1>企业统一数智平台（标准前后端分离骨架）</h1>
-      <p>后端健康状态：{isLoading ? "检测中..." : JSON.stringify(data)}</p>
-      <p>待迁移业务页面已归档至 <code>web/src/legacy-pages/</code>。</p>
-    </main>
+    <BrowserRouter>
+      <Routes>
+        <Route element={<AppLayout />}>
+          <Route index element={<HomePage />} />
+          <Route path="cockpit" element={<CockpitPage />} />
+          <Route path="gross-margin" element={<GrossMarginPage />} />
+          <Route
+            path="mrp"
+            element={<ComingSoonPage title="MRP 与项目毛利" />}
+          />
+          <Route
+            path="sync"
+            element={<ComingSoonPage title="用友数据同步中心" />}
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+      </Routes>
+    </BrowserRouter>
   );
 }
