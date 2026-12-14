@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.db.database import main_engine, ys_mirror_engine
-from app.routers import health, sync
+from app.routers import cockpit, gross_margin, health, sync
 
 
 @asynccontextmanager
@@ -28,3 +28,5 @@ app.add_middleware(
 
 app.include_router(health.router)
 app.include_router(sync.router)
+app.include_router(gross_margin.router)
+app.include_router(cockpit.router)

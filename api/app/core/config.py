@@ -1,3 +1,4 @@
+from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,15 +43,16 @@ class Settings(BaseSettings):
 
     @property
     def main_db_url(self) -> str:
-        return (
-            f"postgresql+asyncpg://{self.DB_USERNAME}:{self.DB_PASSWORD}"
-            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_DATABASE}"
-        )
+        user = quote_plus(self.DB_USERNAME)
+        pwd = quote_plus(self.DB_PASSWORD)
+        return f"postgresql+asyncpg://{user}:{pwd}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_DATABASE}"
 
     @property
     def ys_mirror_db_url(self) -> str:
+        user = quote_plus(self.DB_YS_MIRROR_USERNAME)
+        pwd = quote_plus(self.DB_YS_MIRROR_PASSWORD)
         return (
-            f"postgresql+asyncpg://{self.DB_YS_MIRROR_USERNAME}:{self.DB_YS_MIRROR_PASSWORD}"
+            f"postgresql+asyncpg://{user}:{pwd}"
             f"@{self.DB_YS_MIRROR_HOST}:{self.DB_YS_MIRROR_PORT}/{self.DB_YS_MIRROR_DATABASE}"
         )
 
