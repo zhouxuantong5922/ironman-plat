@@ -17,3 +17,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+scripts/migrate.env
+scripts/.migrate_state
+scripts/.dumps/

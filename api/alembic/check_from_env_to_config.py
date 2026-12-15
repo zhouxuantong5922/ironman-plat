@@ -1,14 +1,16 @@
 import sys
-from pathlib import Path
 from logging.config import fileConfig
+from pathlib import Path
+
+from sqlalchemy import engine_from_config, pool
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
 
 # 确保可导入 api/app
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.config import settings  # 按实际 config.py 中的对象名核对
+
 # 若后续引入 SQLAlchemy Base，替换为: from app.db.base import Base; target_metadata = Base.metadata
 target_metadata = None
 

@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy import bindparam, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.gross_margin import (
@@ -408,7 +409,7 @@ async def _build_quality_checks(
                 )
             )
             sample_codes = [str(r[0]) for r in sample_res.fetchall() if r[0]]
-    except Exception:
+    except SQLAlchemyError:
         unposted_cnt = 0
 
     inv_status: Literal["ok", "warning"] = "warning" if unposted_cnt > 0 else "ok"
@@ -435,7 +436,7 @@ async def _build_quality_checks(
         gl_row = gl_res.mappings().one()
         gl_rev = float(gl_row["rev_6001"] or 0.0)
         gl_cost = float(gl_row["cost_6401"] or 0.0)
-    except Exception:
+    except SQLAlchemyError:
         gl_rev = 0.0
         gl_cost = 0.0
 
