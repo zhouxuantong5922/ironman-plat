@@ -18,6 +18,10 @@ dependencies = [
 line-length = 100
 target-version = "py312"
 
+[tool.ruff.lint]
+# FastAPI 依赖注入与查询参数校验标准写法使用 Depends()/Query() 默认值
+ignore = ["B008"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
