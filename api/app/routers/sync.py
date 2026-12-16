@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_roles
 from app.db.database import get_main_db
 from app.schemas.sync import (
     JoinExportPresetKey,
@@ -92,7 +92,7 @@ async def update_unit_config(
     unit_key: str,
     payload: SyncUnitConfigUpdateRequest,
     db: AsyncSession = Depends(get_main_db),
-    _user: dict = Depends(get_current_user),
+    _user: dict = Depends(require_roles("admin")),
 ) -> SyncUnitConfigResponse:
     item = await sync_service.update_unit_config(db, unit_key, payload)
     return SyncUnitConfigResponse(data=item)
@@ -119,7 +119,7 @@ async def get_sync_settings(
 async def update_sync_settings(
     payload: SyncSettingsUpdateRequest,
     db: AsyncSession = Depends(get_main_db),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin")),
 ) -> SyncSettingsResponse:
     item = await sync_service.update_sync_settings(
         db,
@@ -369,7 +369,7 @@ async def trigger_sync(
     domain: str,
     payload: SyncTriggerRequest | None = None,
     db: AsyncSession = Depends(get_main_db),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin")),
 ) -> SyncTriggerResponse:
     assert_sync_enabled()
     req = payload or SyncTriggerRequest()
@@ -395,7 +395,7 @@ async def trigger_unit_sync(
     unit_key: str,
     payload: SyncTriggerRequest | None = None,
     db: AsyncSession = Depends(get_main_db),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin")),
 ) -> SyncTriggerResponse:
     assert_sync_enabled()
     req = payload or SyncTriggerRequest()
@@ -420,7 +420,7 @@ async def trigger_unit_sync(
 async def start_backfill_job(
     payload: SyncBackfillStartRequest,
     db: AsyncSession = Depends(get_main_db),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin")),
 ) -> SyncBackfillJobResponse:
     assert_sync_enabled()
     runner = YsMirrorSyncRunner()
@@ -445,7 +445,7 @@ async def start_backfill_job(
 async def retry_backfill_job(
     job_id: str,
     db: AsyncSession = Depends(get_main_db),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("admin")),
 ) -> SyncBackfillJobResponse:
     assert_sync_enabled()
     existing = (
