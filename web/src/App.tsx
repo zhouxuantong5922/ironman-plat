@@ -4,6 +4,8 @@ import CockpitPage from "./pages/cockpit";
 import ComingSoonPage from "./pages/ComingSoonPage";
 import GrossMarginPage from "./pages/gross-margin";
 import HomePage from "./pages/HomePage";
+import SyncPage from "./pages/sync";
+import SyncTopologyPage from "./pages/sync/topology";
 
 export default function App() {
   return (
@@ -17,10 +19,8 @@ export default function App() {
             path="mrp"
             element={<ComingSoonPage title="MRP 与项目毛利" />}
           />
-          <Route
-            path="sync"
-            element={<ComingSoonPage title="用友数据同步中心" />}
-          />
+          <Route path="sync" element={<SyncPage />} />
+          <Route path="sync/topology" element={<SyncTopologyPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
