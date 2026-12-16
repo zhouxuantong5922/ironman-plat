@@ -89,13 +89,33 @@ async def run_worker_loop(*, once: bool = False) -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    poll_seconds = max(10, settings.YS_WORKER_POLL_SECONDS)
+    logger.info(
+        "Starting Ironman YonSuite sync worker (node_env=%s, enabled=%s, mode=%s, poll=%ss, once=%s)",
+        settings.NODE_ENV,
+        settings.YS_SYNC_ENABLED,
+        settings.YS_SYNC_MODE,
+        poll_seconds,
+        once,
+    )
     try:
         while True:
-            result = await run_worker_once()
-            logger.info("Worker tick finished: %s", result)
+            try:
+                result = await run_worker_once()
+                if result.get("skipped"):
+                    logger.info(
+                        "Sync worker in safe standby (YS_SYNC_ENABLED=false); sleeping %ss",
+                        poll_seconds,
+                    )
+                else:
+                    logger.info("Worker tick finished: %s", result)
+            except Exception:
+                logger.exception("Worker tick encountered an unexpected error")
+                if once:
+                    raise
             if once:
                 break
-            await asyncio.sleep(max(10, settings.YS_WORKER_POLL_SECONDS))
+            await asyncio.sleep(poll_seconds)
     finally:
         await main_engine.dispose()
 

@@ -1,16 +1,100 @@
+# ==============================================================================
+# Ironman 企业统一数智平台 — 宿主机 / 外部独立 Nginx 反向代理模板
+#
+# 使用说明：
+# 1. 若 Nginx 与 Docker 容器部署在同一台 CentOS 9 宿主机，上游保持 127.0.0.1；
+# 2. 若 Nginx 部署在独立外部代理机：
+#    - 在应用宿主机 .env 中将 BIND_IP 设为 0.0.0.0（或内网网卡 IP）并放行防火墙；
+#    - 将下方 127.0.0.1 替换为应用宿主机内网 IP（例如 10.0.10.20）。
+# ==============================================================================
+
+upstream ironman_api {
+    server 127.0.0.1:18000;
+    keepalive 16;
+}
+
+upstream ironman_web {
+    server 127.0.0.1:18080;
+    keepalive 16;
+}
+
 server {
     listen 80;
-    server_name _;
+    server_name platform.example.com;
 
+    # 如已启用 HTTPS（443），可取消下行注释将 HTTP 全量跳转至 HTTPS：
+    # return 301 https://$host$request_uri;
+
+    client_max_body_size 50m;
+
+    # 后端 FastAPI 代理（含 CSV 流式导出：关闭 proxy_buffering 防截断/OOM）
     location /api/ {
-        proxy_pass http://api:8000/api/;
+        proxy_pass http://ironman_api/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_connect_timeout 15s;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_buffering off;
     }
 
+    # 前端 SPA 静态站点与 /auth/callback 透传
     location / {
-        proxy_pass http://web:80;
+        proxy_pass http://ironman_web;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
     }
 }
+
+# ------------------------------------------------------------------------------
+# HTTPS (443) 生产参考块（按需取消注释并替换证书路径与域名）
+# ------------------------------------------------------------------------------
+# server {
+#     listen 443 ssl http2;
+#     server_name platform.example.com;
+#
+#     ssl_certificate     /etc/nginx/ssl/platform.example.com.fullchain.pem;
+#     ssl_certificate_key /etc/nginx/ssl/platform.example.com.key;
+#     ssl_protocols       TLSv1.2 TLSv1.3;
+#     ssl_ciphers         HIGH:!aNULL:!MD5;
+#     ssl_session_cache   shared:SSL:10m;
+#     ssl_session_timeout 10m;
+#
+#     client_max_body_size 50m;
+#
+#     location /api/ {
+#         proxy_pass http://ironman_api/api/;
+#         proxy_http_version 1.1;
+#         proxy_set_header Connection "";
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#         proxy_set_header X-Forwarded-Host $host;
+#         proxy_connect_timeout 15s;
+#         proxy_read_timeout 120s;
+#         proxy_send_timeout 120s;
+#         proxy_buffering off;
+#     }
+#
+#     location / {
+#         proxy_pass http://ironman_web;
+#         proxy_http_version 1.1;
+#         proxy_set_header Connection "";
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#         proxy_set_header X-Forwarded-Host $host;
+#     }
+# }
