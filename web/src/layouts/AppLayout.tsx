@@ -93,7 +93,7 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     label: "用友数据同步中心",
     description: "YonSuite 独立镜像库增量同步调度、限流监控与任务日志",
     icon: RefreshCw,
-    migrated: false,
+    migrated: true,
     legacyDir: "web/src/legacy-pages/sync",
   },
 ];

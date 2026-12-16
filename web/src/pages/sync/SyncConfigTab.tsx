@@ -1,0 +1,364 @@
+import {
+  AlertCircle,
+  CheckCircle2,
+  Save,
+  Settings2,
+  ShieldAlert,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  fmtDateTime,
+  type SyncUnitConfigItem,
+  useSyncSettingsQuery,
+  useUnitConfigsQuery,
+  useUpdateSyncSettingsMutation,
+  useUpdateUnitConfigMutation,
+} from "../../api/sync";
+import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
+import { Button } from "#components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "#components/ui/card";
+import { Input } from "#components/ui/input";
+import { Skeleton } from "#components/ui/skeleton";
+import { Switch } from "#components/ui/switch";
+import { StatusToneBadge } from "../gross-margin/StatusToneBadge";
+
+export function SyncConfigTab() {
+  const settingsQuery = useSyncSettingsQuery();
+  const unitConfigsQuery = useUnitConfigsQuery();
+  const updateSettings = useUpdateSyncSettingsMutation();
+  const updateUnitConfig = useUpdateUnitConfigMutation();
+
+  const s = settingsQuery.data;
+  const [devOpenApi, setDevOpenApi] = useState(false);
+  const [syncSource, setSyncSource] = useState<"mock" | "openapi">("mock");
+  const [qpsLimit, setQpsLimit] = useState("2");
+  const [maxPages, setMaxPages] = useState("3");
+  const [pageSize, setPageSize] = useState("50");
+  const [autoNotify, setAutoNotify] = useState(true);
+  const [autoSync, setAutoSync] = useState(false);
+  const [defaultInterval, setDefaultInterval] = useState("60");
+  const [feedback, setFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  const [unitDrafts, setUnitDrafts] = useState<
+    Record<string, { auto_sync_enabled: boolean; interval_minutes: number }>
+  >({});
+
+  useEffect(() => {
+    if (!s) return;
+    setDevOpenApi(s.dev_open_api_enabled);
+    setSyncSource(s.sync_source === "openapi" ? "openapi" : "mock");
+    setQpsLimit(String(s.qps_limit));
+    setMaxPages(String(s.max_pages_per_run));
+    setPageSize(String(s.page_size));
+    setAutoNotify(s.auto_notify_on_anomaly);
+    setAutoSync(s.auto_sync_enabled);
+    setDefaultInterval(String(s.default_interval_minutes));
+  }, [s]);
+
+  const handleSaveSettings = async () => {
+    setFeedback(null);
+    try {
+      await updateSettings.mutateAsync({
+        dev_open_api_enabled: devOpenApi,
+        sync_source: syncSource,
+        qps_limit: Math.min(10, Math.max(1, Number(qpsLimit) || 2)),
+        max_pages_per_run: Math.min(200, Math.max(1, Number(maxPages) || 3)),
+        page_size: Math.min(200, Math.max(10, Number(pageSize) || 50)),
+        auto_notify_on_anomaly: autoNotify,
+        auto_sync_enabled: autoSync,
+        default_interval_minutes: Math.min(
+          10080,
+          Math.max(5, Number(defaultInterval) || 60),
+        ),
+      });
+      setFeedback({ type: "success", text: "全局同步设置已保存。" });
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "保存全局设置失败",
+      });
+    }
+  };
+
+  const getDraft = (u: SyncUnitConfigItem) =>
+    unitDrafts[u.id] ?? {
+      auto_sync_enabled: u.auto_sync_enabled,
+      interval_minutes: u.interval_minutes,
+    };
+
+  const handleSaveUnit = async (u: SyncUnitConfigItem) => {
+    setFeedback(null);
+    const d = getDraft(u);
+    try {
+      await updateUnitConfig.mutateAsync({
+        unitKey: u.id,
+        payload: {
+          auto_sync_enabled: d.auto_sync_enabled,
+          interval_minutes: Math.min(10080, Math.max(5, d.interval_minutes)),
+        },
+      });
+      setFeedback({ type: "success", text: `同步单元 ${u.id} 配置已更新。` });
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "更新单元配置失败",
+      });
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {feedback && (
+        <Alert variant={feedback.type === "error" ? "destructive" : "default"}>
+          {feedback.type === "error" ? <AlertCircle /> : <CheckCircle2 />}
+          <AlertTitle>
+            {feedback.type === "error" ? "保存失败" : "配置已生效"}
+          </AlertTitle>
+          <AlertDescription>{feedback.text}</AlertDescription>
+        </Alert>
+      )}
+
+      {/* 全局同步设置 */}
+      <Card size="sm">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <Settings2 className="size-4 text-primary" />
+            全局同步设置（sync_ys_settings）
+          </CardTitle>
+          <Button
+            size="sm"
+            onClick={() => void handleSaveSettings()}
+            disabled={updateSettings.isPending || settingsQuery.isLoading}
+          >
+            <Save className="size-3.5" />
+            {updateSettings.isPending ? "保存中…" : "保存全局设置"}
+          </Button>
+        </CardHeader>
+
+        <CardContent className="space-y-4 text-xs">
+          {s && !s.env_sync_enabled && (
+            <Alert>
+              <ShieldAlert />
+              <AlertTitle>环境变量级硬熔断优先生效</AlertTitle>
+              <AlertDescription>
+                当前容器环境变量 <code>YS_SYNC_ENABLED=false</code>（模式：
+                <code>{s.env_sync_mode}</code>
+                ）。即使此处将数据库自动同步开关置为开启，API 触发与 Worker 调度仍会被强制熔断拦截。
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {settingsQuery.isLoading ? (
+            <Skeleton className="h-24 w-full" />
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="space-y-1">
+                <span className="text-muted-foreground">数据源偏好</span>
+                <select
+                  className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
+                  value={syncSource}
+                  onChange={(e) =>
+                    setSyncSource(
+                      e.target.value === "openapi" ? "openapi" : "mock",
+                    )
+                  }
+                >
+                  <option value="mock">mock（本地模拟）</option>
+                  <option value="openapi">openapi（用友直连）</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">QPS 限流 (1~10)</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={10}
+                  className="h-8 text-xs"
+                  value={qpsLimit}
+                  onChange={(e) => setQpsLimit(e.target.value)}
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  单次最大页数 (1~200)
+                </span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={200}
+                  className="h-8 text-xs"
+                  value={maxPages}
+                  onChange={(e) => setMaxPages(e.target.value)}
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">单页条数 (10~200)</span>
+                <Input
+                  type="number"
+                  min={10}
+                  max={200}
+                  className="h-8 text-xs"
+                  value={pageSize}
+                  onChange={(e) => setPageSize(e.target.value)}
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  默认调度间隔（分钟）
+                </span>
+                <Input
+                  type="number"
+                  min={5}
+                  max={10080}
+                  className="h-8 text-xs"
+                  value={defaultInterval}
+                  onChange={(e) => setDefaultInterval(e.target.value)}
+                />
+              </label>
+
+              <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+                <span>开发期 OpenAPI 开关</span>
+                <Switch
+                  checked={devOpenApi}
+                  onCheckedChange={setDevOpenApi}
+                />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+                <span>库表自动同步开关</span>
+                <Switch checked={autoSync} onCheckedChange={setAutoSync} />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+                <span>异常自动通知责任人</span>
+                <Switch checked={autoNotify} onCheckedChange={setAutoNotify} />
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 同步单元配置表 */}
+      <Card size="sm">
+        <CardHeader>
+          <CardTitle className="text-sm">
+            同步单元调度配置（sync_ys_unit_configs · 共{" "}
+            {unitConfigsQuery.data?.length ?? 0} 项）
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {unitConfigsQuery.isLoading ? (
+            <div className="space-y-2">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <Skeleton key={i} className="h-9 w-full" />
+              ))}
+            </div>
+          ) : (
+            <div className="max-h-[55vh] overflow-auto rounded-lg border">
+              <table className="w-full min-w-[900px] text-left text-xs">
+                <thead className="sticky top-0 z-10 border-b bg-muted text-muted-foreground">
+                  <tr>
+                    <th className="px-2.5 py-2">单元编码</th>
+                    <th className="px-2.5 py-2">自动同步</th>
+                    <th className="px-2.5 py-2">调度间隔(分)</th>
+                    <th className="px-2.5 py-2">回补状态</th>
+                    <th className="px-2.5 py-2 text-right">远端总数</th>
+                    <th className="px-2.5 py-2">最近运行</th>
+                    <th className="px-2.5 py-2">最近摘要</th>
+                    <th className="px-2.5 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {(unitConfigsQuery.data ?? []).map((u) => {
+                    const draft = getDraft(u);
+                    const saving =
+                      updateUnitConfig.isPending &&
+                      updateUnitConfig.variables?.unitKey === u.id;
+                    return (
+                      <tr key={u.id} className="hover:bg-muted/30">
+                        <td className="px-2.5 py-2 font-mono font-medium">
+                          {u.id}
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <Switch
+                            size="sm"
+                            checked={draft.auto_sync_enabled}
+                            onCheckedChange={(checked) =>
+                              setUnitDrafts((prev) => ({
+                                ...prev,
+                                [u.id]: { ...draft, auto_sync_enabled: checked },
+                              }))
+                            }
+                          />
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <Input
+                            type="number"
+                            min={5}
+                            max={10080}
+                            className="h-7 w-20 text-xs"
+                            value={draft.interval_minutes}
+                            onChange={(e) =>
+                              setUnitDrafts((prev) => ({
+                                ...prev,
+                                [u.id]: {
+                                  ...draft,
+                                  interval_minutes:
+                                    Number(e.target.value) || 60,
+                                },
+                              }))
+                            }
+                          />
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <StatusToneBadge
+                            tone={u.backfill_done ? "success" : "info"}
+                          >
+                            {u.backfill_done
+                              ? "已完成"
+                              : `待续拉 P${u.backfill_next_page}`}
+                          </StatusToneBadge>
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono">
+                          {u.remote_total !== null
+                            ? u.remote_total.toLocaleString("zh-CN")
+                            : "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 text-muted-foreground">
+                          {fmtDateTime(u.last_run_at)}
+                        </td>
+                        <td
+                          className="max-w-[220px] truncate px-2.5 py-2 text-muted-foreground"
+                          title={u.last_run_message ?? ""}
+                        >
+                          {u.last_run_message || "—"}
+                        </td>
+                        <td className="px-2.5 py-2 text-right">
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={saving}
+                            onClick={() => void handleSaveUnit(u)}
+                          >
+                            {saving ? "保存中…" : "保存"}
+                          </Button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
