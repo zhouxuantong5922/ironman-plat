@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+!.env.prod.example
+dist-images/
 __pycache__/
 .venv/
 node_modules/
