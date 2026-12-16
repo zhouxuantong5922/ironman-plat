@@ -1,5 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 import {
+  BarChart3,
+  Bot,
   Boxes,
   Cpu,
   Database,
@@ -87,6 +89,22 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     icon: Boxes,
     migrated: true,
     legacyDir: "web/src/legacy-pages/mrp",
+  },
+  {
+    path: "/analytics",
+    label: "综合经营分析",
+    description: "跨毛利/采购/应收/MRP 实时聚合、供应商采购比价钻取与 CSV 导出",
+    icon: BarChart3,
+    migrated: true,
+    legacyDir: "web/src/legacy-pages/analytics",
+  },
+  {
+    path: "/digital-human",
+    label: "数字员工与 FDE",
+    description: "四大数字员工协同、FDE 研发任务幂等派发与按日研发日志检索",
+    icon: Bot,
+    migrated: true,
+    legacyDir: "web/src/legacy-pages/digital-human",
   },
   {
     path: "/sync",

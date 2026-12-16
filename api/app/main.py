@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.db.database import main_engine, ys_mirror_engine
-from app.routers import cockpit, gross_margin, health, mrp, receivables, sync
+from app.routers import analytics, cockpit, fde, gross_margin, health, mrp, receivables, sync
 
 
 @asynccontextmanager
@@ -34,3 +34,5 @@ app.include_router(gross_margin.router)
 app.include_router(cockpit.router)
 app.include_router(receivables.router)
 app.include_router(mrp.router)
+app.include_router(analytics.router)
+app.include_router(fde.router)
