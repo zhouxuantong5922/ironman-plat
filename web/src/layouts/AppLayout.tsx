@@ -85,7 +85,7 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     label: "MRP 与项目毛利",
     description: "物料需求计划运算跟踪、齐套性预警与项目级毛利核算",
     icon: Boxes,
-    migrated: false,
+    migrated: true,
     legacyDir: "web/src/legacy-pages/mrp",
   },
   {
