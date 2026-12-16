@@ -27,11 +27,19 @@ class Settings(BaseSettings):
     DB_YS_MIRROR_USERNAME: str = "postgres"
     DB_YS_MIRROR_PASSWORD: str = ""
 
-    # 同步任务控制参数
+    # 同步任务控制参数（环境变量级硬熔断优先级高于数据库 sync_ys_settings）
     YS_SYNC_ENABLED: bool = False
     YS_SYNC_MODE: str = "mock"  # mock | live
     YS_SYNC_QPS_LIMIT: int = 5
     YS_SYNC_MAX_PAGES: int = 50
+    YS_WORKER_POLL_SECONDS: int = 60
+
+    # 用友 YonSuite OpenAPI 连接选填配置（mock 模式与单测可留空）
+    YS_BASE_URL: str = ""
+    YS_APP_KEY: str = ""
+    YS_APP_SECRET: str = ""
+    YS_TENANT_ID: str = ""
+    YS_TIMEOUT_SECONDS: float = 30.0
 
     # AI 服务底座
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"

@@ -1,23 +1,472 @@
-from fastapi import APIRouter, Depends
+from datetime import date
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
-from app.core.config import settings
-from app.sync.ys_sync import YsMirrorSyncRunner
+from app.db.database import get_main_db
+from app.schemas.sync import (
+    JoinExportPresetKey,
+    JoinExportPresetsResponse,
+    JoinExportPreviewRequest,
+    JoinExportPreviewResponse,
+    SyncAnomalyPageResponse,
+    SyncAnomalyResolveResponse,
+    SyncBackfillJobListResponse,
+    SyncBackfillJobResponse,
+    SyncBackfillStartRequest,
+    SyncLogPageResponse,
+    SyncOrgMemberPageResponse,
+    SyncRecordPageResponse,
+    SyncSettingsResponse,
+    SyncSettingsUpdateRequest,
+    SyncStatusResponse,
+    SyncTopologyResponse,
+    SyncTriggerRequest,
+    SyncTriggerResponse,
+    SyncUnitConfigListResponse,
+    SyncUnitConfigResponse,
+    SyncUnitConfigUpdateRequest,
+    SyncWatermarkListResponse,
+)
+from app.services import sync_service
+from app.sync.ys_sync import YsMirrorSyncRunner, assert_sync_enabled
 
 router = APIRouter(prefix="/api/sync", tags=["ys-sync"])
 
 
-@router.get("/status")
-async def get_sync_status(_user: dict = Depends(get_current_user)):
-    return {
-        "enabled": settings.YS_SYNC_ENABLED,
-        "mode": settings.YS_SYNC_MODE,
-        "qps_limit": settings.YS_SYNC_QPS_LIMIT,
-        "max_pages": settings.YS_SYNC_MAX_PAGES,
-    }
+# ---------------------------------------------------------------------------
+# 一、只读治理与配置查询接口（YS_SYNC_ENABLED=false 时仍可正常访问）
+# ---------------------------------------------------------------------------
 
 
-@router.post("/trigger/{domain}")
-async def trigger_sync(domain: str, _user: dict = Depends(get_current_user)):
+@router.get(
+    "/status",
+    response_model=SyncStatusResponse,
+    summary="查询用友同步开关状态与 11 张核心台账统计摘要",
+)
+async def get_sync_status(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncStatusResponse:
+    return await sync_service.get_sync_status(db)
+
+
+@router.get(
+    "/watermarks",
+    response_model=SyncWatermarkListResponse,
+    summary="查询同步水位线列表 (sync_ys_watermarks)",
+)
+async def list_watermarks(
+    domain: str | None = Query(default=None, description="按业务域过滤"),
+    status_filter: str | None = Query(default=None, alias="status", description="按同步状态过滤"),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncWatermarkListResponse:
+    items = await sync_service.list_watermarks(db, domain=domain, status_filter=status_filter)
+    return SyncWatermarkListResponse(data=items, total=len(items))
+
+
+@router.get(
+    "/unit-configs",
+    response_model=SyncUnitConfigListResponse,
+    summary="查询同步单元配置列表 (sync_ys_unit_configs)",
+)
+async def list_unit_configs(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncUnitConfigListResponse:
+    items = await sync_service.list_unit_configs(db)
+    return SyncUnitConfigListResponse(data=items, total=len(items))
+
+
+@router.patch(
+    "/unit-configs/{unit_key}",
+    response_model=SyncUnitConfigResponse,
+    summary="更新单个同步单元本地治理配置 (sync_ys_unit_configs)",
+)
+async def update_unit_config(
+    unit_key: str,
+    payload: SyncUnitConfigUpdateRequest,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncUnitConfigResponse:
+    item = await sync_service.update_unit_config(db, unit_key, payload)
+    return SyncUnitConfigResponse(data=item)
+
+
+@router.get(
+    "/settings",
+    response_model=SyncSettingsResponse,
+    summary="查询全局同步设置 (sync_ys_settings)",
+)
+async def get_sync_settings(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncSettingsResponse:
+    item = await sync_service.get_sync_settings(db)
+    return SyncSettingsResponse(data=item)
+
+
+@router.put(
+    "/settings",
+    response_model=SyncSettingsResponse,
+    summary="更新全局同步设置 (sync_ys_settings)",
+)
+async def update_sync_settings(
+    payload: SyncSettingsUpdateRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(get_current_user),
+) -> SyncSettingsResponse:
+    item = await sync_service.update_sync_settings(
+        db,
+        payload,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncSettingsResponse(data=item)
+
+
+@router.get(
+    "/logs",
+    response_model=SyncLogPageResponse,
+    summary="分页查询同步流水日志 (sync_ys_logs)",
+)
+async def list_sync_logs(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    domain: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    mode: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncLogPageResponse:
+    items, meta = await sync_service.list_sync_logs(
+        db,
+        page=page,
+        page_size=page_size,
+        domain=domain,
+        status_filter=status_filter,
+        mode=mode,
+    )
+    return SyncLogPageResponse(data=items, meta=meta)
+
+
+@router.get(
+    "/anomalies",
+    response_model=SyncAnomalyPageResponse,
+    summary="分页查询业财校验异常记录 (sync_ys_anomalies)",
+)
+async def list_anomalies(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    status_filter: str | None = Query(default=None, alias="status"),
+    severity: str | None = Query(default=None),
+    domain_group: str | None = Query(default=None),
+    unit_key: str | None = Query(default=None),
+    project_code: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=120),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalyPageResponse:
+    items, meta = await sync_service.list_anomalies(
+        db,
+        page=page,
+        page_size=page_size,
+        status_filter=status_filter,
+        severity=severity,
+        domain_group=domain_group,
+        unit_key=unit_key,
+        project_code=project_code,
+        search=search,
+    )
+    return SyncAnomalyPageResponse(data=items, meta=meta)
+
+
+@router.patch(
+    "/anomalies/{anomaly_id}/resolve",
+    response_model=SyncAnomalyResolveResponse,
+    summary="标记单条异常为已解决 (sync_ys_anomalies)",
+)
+async def resolve_anomaly(
+    anomaly_id: str,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalyResolveResponse:
+    item = await sync_service.resolve_anomaly(db, anomaly_id)
+    return SyncAnomalyResolveResponse(data=item)
+
+
+@router.get(
+    "/backfill-jobs",
+    response_model=SyncBackfillJobListResponse,
+    summary="查询历史回补任务列表 (sync_ys_backfill_jobs)",
+)
+async def list_backfill_jobs(
+    status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=100),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncBackfillJobListResponse:
+    items = await sync_service.list_backfill_jobs(db, status_filter=status_filter, limit=limit)
+    return SyncBackfillJobListResponse(data=items, total=len(items))
+
+
+@router.get(
+    "/records",
+    response_model=SyncRecordPageResponse,
+    summary="分页查询标准化单据镜像 (sync_ys_records，强制单页上限 100)",
+)
+async def list_sync_records(
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(
+        default=20,
+        ge=1,
+        le=100,
+        description="每页条数（强制上限 100，禁止大表无限制扫描）",
+    ),
+    domain_group: str | None = Query(default=None),
+    unit_key: str | None = Query(default=None),
+    project_code: str | None = Query(default=None),
+    doc_code: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=120),
+    include_raw_payload: bool = Query(default=False, description="是否返回原始 JSON 载荷"),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncRecordPageResponse:
+    items, meta = await sync_service.list_sync_records(
+        db,
+        page=page,
+        page_size=page_size,
+        domain_group=domain_group,
+        unit_key=unit_key,
+        project_code=project_code,
+        doc_code=doc_code,
+        search=search,
+        include_raw_payload=include_raw_payload,
+    )
+    return SyncRecordPageResponse(data=items, meta=meta)
+
+
+@router.get(
+    "/org-members",
+    response_model=SyncOrgMemberPageResponse,
+    summary="分页查询组织成员与角色映射 (sync_ys_org_members)",
+)
+async def list_org_members(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    business_role: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=120),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncOrgMemberPageResponse:
+    items, meta = await sync_service.list_org_members(
+        db,
+        page=page,
+        page_size=page_size,
+        business_role=business_role,
+        search=search,
+    )
+    return SyncOrgMemberPageResponse(data=items, meta=meta)
+
+
+@router.get(
+    "/topology",
+    response_model=SyncTopologyResponse,
+    summary="获取同步拓扑视图聚合数据（6 大泳道 + 单元节点 + 上下游关联边）",
+)
+async def get_topology_overview(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncTopologyResponse:
+    return await sync_service.get_topology_overview(db)
+
+
+@router.get(
+    "/join-export/presets",
+    response_model=JoinExportPresetsResponse,
+    summary="获取联表组合导出预设清单",
+)
+async def get_join_export_presets(
+    _user: dict = Depends(get_current_user),
+) -> JoinExportPresetsResponse:
+    return JoinExportPresetsResponse(data=list(sync_service.JOIN_EXPORT_PRESETS.values()))
+
+
+@router.post(
+    "/join-export/preview",
+    response_model=JoinExportPreviewResponse,
+    summary="预估联表组合导出命中行数与分卷计划（只读）",
+)
+async def preview_join_export(
+    payload: JoinExportPreviewRequest,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> JoinExportPreviewResponse:
+    data = await sync_service.preview_join_export(
+        db,
+        preset=payload.preset,
+        date_from=payload.date_from,
+        date_to=payload.date_to,
+        project_code=payload.project_code,
+        search=payload.search,
+        join_mode=payload.join_mode,
+        part_size=payload.part_size,
+    )
+    return JoinExportPreviewResponse(data=data)
+
+
+@router.get(
+    "/join-export/download",
+    summary="流式下载联表组合 UTF-8 BOM CSV（StreamingResponse 防 OOM）",
+    responses={200: {"content": {"text/csv": {}}}},
+)
+async def download_join_export_csv(
+    preset: JoinExportPresetKey = Query(default="sales_order_bom"),
+    date_from: str | None = Query(default=None, alias="dateFrom"),
+    date_to: str | None = Query(default=None, alias="dateTo"),
+    project_code: str | None = Query(default=None, alias="projectCode"),
+    search: str | None = Query(default=None, max_length=120),
+    join_mode: Literal["left", "inner"] = Query(default="left", alias="joinMode"),
+    part: int = Query(default=1, ge=1, le=100),
+    part_size: int = Query(default=45000, ge=100, le=50000, alias="partSize"),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> StreamingResponse:
+    filename = f"ys_join_{preset}_part{part}_{date.today().isoformat()}.csv"
+    generator = sync_service.stream_join_export_csv(
+        db,
+        preset=preset,
+        date_from=date_from,
+        date_to=date_to,
+        project_code=project_code,
+        search=search,
+        join_mode=join_mode,
+        part=part,
+        part_size=part_size,
+    )
+    return StreamingResponse(
+        generator,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 二、触发外部用友 API 拉取与回补接口（严格执行 YS_SYNC_ENABLED 硬熔断守卫）
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/trigger/{domain}",
+    response_model=SyncTriggerResponse,
+    summary="触发单个业务域同步（受 YS_SYNC_ENABLED 环境变量硬熔断保护）",
+)
+async def trigger_sync(
+    domain: str,
+    payload: SyncTriggerRequest | None = None,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(get_current_user),
+) -> SyncTriggerResponse:
+    assert_sync_enabled()
+    req = payload or SyncTriggerRequest()
     runner = YsMirrorSyncRunner()
-    return await runner.run(domain=domain)
+    result = await runner.run_unit_sync(
+        db,
+        domain=domain,
+        sync_strategy=req.mode,
+        start_time=req.start_time,
+        end_time=req.end_time,
+        max_pages=req.max_pages,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncTriggerResponse(**result)
+
+
+@router.post(
+    "/units/{unit_key}/trigger",
+    response_model=SyncTriggerResponse,
+    summary="触发单个能力单元同步（受 YS_SYNC_ENABLED 环境变量硬熔断保护）",
+)
+async def trigger_unit_sync(
+    unit_key: str,
+    payload: SyncTriggerRequest | None = None,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(get_current_user),
+) -> SyncTriggerResponse:
+    assert_sync_enabled()
+    req = payload or SyncTriggerRequest()
+    runner = YsMirrorSyncRunner()
+    result = await runner.run_unit_sync(
+        db,
+        domain=unit_key,
+        sync_strategy=req.mode,
+        start_time=req.start_time,
+        end_time=req.end_time,
+        max_pages=req.max_pages,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncTriggerResponse(**result)
+
+
+@router.post(
+    "/backfill-jobs/start",
+    response_model=SyncBackfillJobResponse,
+    summary="创建并执行历史区间回补任务（受 YS_SYNC_ENABLED 环境变量硬熔断保护）",
+)
+async def start_backfill_job(
+    payload: SyncBackfillStartRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(get_current_user),
+) -> SyncBackfillJobResponse:
+    assert_sync_enabled()
+    runner = YsMirrorSyncRunner()
+    job_dict = await runner.start_and_run_backfill_job(
+        db,
+        unit_key=payload.unit_key,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        pages_per_cycle=payload.pages_per_cycle,
+        mode=payload.mode,
+        scope=payload.scope,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncBackfillJobResponse(data=sync_service.map_backfill_job(job_dict))
+
+
+@router.post(
+    "/backfill-jobs/{job_id}/retry",
+    response_model=SyncBackfillJobResponse,
+    summary="重试历史回补任务（受 YS_SYNC_ENABLED 环境变量硬熔断保护）",
+)
+async def retry_backfill_job(
+    job_id: str,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(get_current_user),
+) -> SyncBackfillJobResponse:
+    assert_sync_enabled()
+    existing = (
+        await db.execute(
+            text("SELECT * FROM sync_ys_backfill_jobs WHERE id = :id"),
+            {"id": job_id},
+        )
+    ).mappings().first()
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"未找到回补任务: {job_id}",
+        )
+    unit_key = str(existing["current_unit_key"] or "sales_order")
+    runner = YsMirrorSyncRunner()
+    job_dict = await runner.start_and_run_backfill_job(
+        db,
+        unit_key=unit_key,
+        pages_per_cycle=int(existing["pages_per_cycle"] or 5),
+        mode=str(existing["mode"] or "single_pass"),
+        scope=str(existing["scope"] or "unit"),
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncBackfillJobResponse(data=sync_service.map_backfill_job(job_dict))
