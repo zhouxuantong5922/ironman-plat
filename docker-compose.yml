@@ -38,3 +38,18 @@ services:
         max-size: "20m"
         max-file: "3"
     restart: unless-stopped
+
+  sync-worker:
+    image: ${IMAGE_REGISTRY:-ironman}/ironman-api:${IMAGE_TAG:-latest}
+    container_name: ironman-sync-worker
+    command: ["python", "-m", "app.sync.worker"]
+    env_file:
+      - ./.env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "30m"
+        max-file: "5"
+    restart: unless-stopped
