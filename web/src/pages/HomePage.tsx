@@ -41,12 +41,9 @@ export default function HomePage() {
           </Badge>
         </div>
         <p className="text-sm text-muted-foreground">
-          统一承载经营驾驶舱、订单与项目毛利核算及用友 YonSuite
-          独立镜像库同步调度。待迁移历史页面已归档至{" "}
-          <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
-            web/src/legacy-pages/
-          </code>
-          。
+          统一承载经营驾驶舱与应收催收、订单毛利分析、MRP
+          与项目毛利、综合经营分析、数字员工 FDE 及用友 YonSuite
+          独立镜像库同步调度，全面运行于标准化前后端分离架构。
         </p>
       </div>
 
@@ -155,8 +152,8 @@ export default function HomePage() {
             </CardAction>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            门户壳子与路由骨架已就绪，其余 4 个核心业务模块正按{" "}
-            <code>AGENTS.md</code> 规范逐一脱钩迁移。
+            全部 6 大核心业务工作台与 Casdoor OIDC 统一认证已按{" "}
+            <code>AGENTS.md</code> 规范完成标准化迁移上线。
           </CardContent>
         </Card>
       </div>
@@ -196,11 +193,6 @@ export default function HomePage() {
                 </CardHeader>
                 <CardContent className="flex-1 text-xs leading-relaxed text-muted-foreground">
                   <p>{item.description}</p>
-                  {item.legacyDir && (
-                    <p className="mt-2 truncate font-mono text-[11px]">
-                      参考源：{item.legacyDir}
-                    </p>
-                  )}
                 </CardContent>
                 <CardFooter className="justify-between">
                   <span className="text-xs text-muted-foreground">

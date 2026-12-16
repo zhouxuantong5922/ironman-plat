@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { authFetch } from "../lib/auth-http";
 
 export type AgingBucketKey =
   | "not_due"
@@ -274,7 +275,7 @@ export function buildReceivablesExportUrl(
 export async function fetchReceivablesOverview(
   signal?: AbortSignal,
 ): Promise<ReceivablesOverviewData> {
-  const res = await fetch("/api/cockpit/receivables/overview", { signal });
+  const res = await authFetch("/api/cockpit/receivables/overview", { signal });
   const body = await parseJsonOrThrow<{ data: ReceivablesOverviewData }>(res);
   return body.data;
 }
@@ -282,7 +283,7 @@ export async function fetchReceivablesOverview(
 export async function fetchReceivablesFilterOptions(
   signal?: AbortSignal,
 ): Promise<ReceivablesFilterOptions> {
-  const res = await fetch("/api/cockpit/receivables/filter-options", {
+  const res = await authFetch("/api/cockpit/receivables/filter-options", {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: ReceivablesFilterOptions }>(res);
@@ -298,7 +299,7 @@ export async function fetchReceivablesLedgers(
     page_size: String(Math.min(100, Math.max(1, params.page_size))),
   });
   appendFilterParams(sp, params);
-  const res = await fetch(`/api/cockpit/receivables/ledgers?${sp.toString()}`, {
+  const res = await authFetch(`/api/cockpit/receivables/ledgers?${sp.toString()}`, {
     signal,
   });
   return parseJsonOrThrow<ReceivablesLedgerPageResponse>(res);
@@ -308,7 +309,7 @@ export async function fetchReceivablesLedgerDetail(
   ledgerId: string,
   signal?: AbortSignal,
 ): Promise<ReceivablesLedgerDetailData> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/cockpit/receivables/ledgers/${encodeURIComponent(ledgerId)}`,
     { signal },
   );
@@ -322,7 +323,7 @@ export async function fetchReceivablesRemindTemplate(
   ledgerId: string,
   signal?: AbortSignal,
 ): Promise<ReceivablesRemindTemplateData> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/cockpit/receivables/ledgers/${encodeURIComponent(ledgerId)}/remind-template`,
     { signal },
   );
@@ -336,7 +337,7 @@ export async function createReceivablesActionApi(
   ledgerId: string,
   payload: ReceivablesActionCreateRequest,
 ): Promise<ReceivablesActionCreateData> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/cockpit/receivables/ledgers/${encodeURIComponent(ledgerId)}/actions`,
     {
       method: "POST",
@@ -354,7 +355,7 @@ export async function updateReceivablesFlagsApi(
   ledgerId: string,
   payload: ReceivablesFlagsUpdateRequest,
 ): Promise<ReceivablesFlagsUpdateData> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/cockpit/receivables/ledgers/${encodeURIComponent(ledgerId)}/flags`,
     {
       method: "PATCH",

@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { authFetch, downloadWithAuth } from "../lib/auth-http";
 
 export type RolePerspectiveKey =
   | "executive"
@@ -475,12 +476,7 @@ export function buildMrpMaterialSourcesExportUrl(
 }
 
 export function triggerBrowserDownload(href: string): void {
-  const link = document.createElement("a");
-  link.href = href;
-  link.download = "";
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  void downloadWithAuth(href, "mrp_export.csv");
 }
 
 // ==================== Fetchers (19 endpoints) ====================
@@ -495,7 +491,7 @@ export async function fetchMrpOverview(
     time_bucket: params.time_bucket ?? "month",
   });
   appendOverviewParams(sp, params);
-  const res = await fetch(`/api/mrp/overview?${sp.toString()}`, { signal });
+  const res = await authFetch(`/api/mrp/overview?${sp.toString()}`, { signal });
   const body = await parseJsonOrThrow<{ data: MrpOverviewData }>(res);
   return body.data;
 }
@@ -511,7 +507,7 @@ export async function fetchMrpDrilldown(
     margin_redline_pct: String(marginRedlinePct),
     labor_overhead_pct: String(laborOverheadPct),
   });
-  const res = await fetch(`/api/mrp/drilldown?${sp.toString()}`, { signal });
+  const res = await authFetch(`/api/mrp/drilldown?${sp.toString()}`, { signal });
   const body = await parseJsonOrThrow<{ data: MrpDrilldownData }>(res);
   return body.data;
 }
@@ -519,7 +515,7 @@ export async function fetchMrpDrilldown(
 export async function refreshMrpCacheApi(
   dryRun = false,
 ): Promise<MrpCacheRefreshData> {
-  const res = await fetch("/api/mrp/cache/refresh", {
+  const res = await authFetch("/api/mrp/cache/refresh", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ dryRun }),
@@ -533,7 +529,7 @@ export async function archiveMrpProjectApi(
   archived: boolean,
   archiveNote?: string,
 ): Promise<Record<string, unknown>> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/mrp/projects/${encodeURIComponent(targetKey)}/archive`,
     {
       method: "POST",
@@ -553,7 +549,7 @@ export async function archiveMrpProjectsBatchApi(
   archived: boolean,
   archiveNote?: string,
 ): Promise<Record<string, unknown>> {
-  const res = await fetch("/api/mrp/projects/archive-batch", {
+  const res = await authFetch("/api/mrp/projects/archive-batch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -591,7 +587,7 @@ export async function fetchBomRelations(
     sp.set("component_code", params.component_code.trim());
   }
   if (params.search?.trim()) sp.set("search", params.search.trim());
-  const res = await fetch(`/api/mrp/bom-relations?${sp.toString()}`, {
+  const res = await authFetch(`/api/mrp/bom-relations?${sp.toString()}`, {
     signal,
   });
   return parseJsonOrThrow<{
@@ -603,7 +599,7 @@ export async function fetchBomRelations(
 export async function fetchBomSnapshots(
   signal?: AbortSignal,
 ): Promise<readonly BomSnapshotItem[]> {
-  const res = await fetch("/api/mrp/bom-snapshots", { signal });
+  const res = await authFetch("/api/mrp/bom-snapshots", { signal });
   const body = await parseJsonOrThrow<{ data: BomSnapshotItem[] }>(res);
   return body.data;
 }
@@ -616,7 +612,7 @@ export async function createBomSnapshotApi(payload: {
   notes?: string | null;
   lines?: readonly BomSnapshotLine[];
 }): Promise<BomSnapshotItem> {
-  const res = await fetch("/api/mrp/bom-snapshots", {
+  const res = await authFetch("/api/mrp/bom-snapshots", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -632,7 +628,7 @@ export async function fetchBomSnapshotDiff(
 ): Promise<BomSnapshotDiffData> {
   const sp = new URLSearchParams({ base_snapshot_id: baseSnapshotId });
   if (targetSnapshotId) sp.set("target_snapshot_id", targetSnapshotId);
-  const res = await fetch(`/api/mrp/bom-snapshots/diff?${sp.toString()}`, {
+  const res = await authFetch(`/api/mrp/bom-snapshots/diff?${sp.toString()}`, {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: BomSnapshotDiffData }>(res);
@@ -656,7 +652,7 @@ export async function fetchMrpPolicies(
   if (params.is_dedicated !== null && params.is_dedicated !== undefined) {
     sp.set("is_dedicated", String(params.is_dedicated));
   }
-  const res = await fetch(`/api/mrp/policies?${sp.toString()}`, { signal });
+  const res = await authFetch(`/api/mrp/policies?${sp.toString()}`, { signal });
   return parseJsonOrThrow<{
     data: readonly PolicyItem[];
     meta: BomRelationsMeta;
@@ -666,7 +662,7 @@ export async function fetchMrpPolicies(
 export async function upsertMrpPolicyApi(
   payload: PolicyUpsertPayload,
 ): Promise<PolicyItem> {
-  const res = await fetch("/api/mrp/policies", {
+  const res = await authFetch("/api/mrp/policies", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -679,7 +675,7 @@ export async function updateMrpPolicyApi(
   policyId: string,
   payload: Partial<PolicyUpsertPayload>,
 ): Promise<PolicyItem> {
-  const res = await fetch(`/api/mrp/policies/${encodeURIComponent(policyId)}`, {
+  const res = await authFetch(`/api/mrp/policies/${encodeURIComponent(policyId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -689,7 +685,7 @@ export async function updateMrpPolicyApi(
 }
 
 export async function deleteMrpPolicyApi(policyId: string): Promise<void> {
-  const res = await fetch(`/api/mrp/policies/${encodeURIComponent(policyId)}`, {
+  const res = await authFetch(`/api/mrp/policies/${encodeURIComponent(policyId)}`, {
     method: "DELETE",
   });
   await parseJsonOrThrow(res);
@@ -699,7 +695,7 @@ export async function inferMrpPoliciesApi(
   dryRun: boolean,
   limit = 30,
 ): Promise<PolicyInferData> {
-  const res = await fetch("/api/mrp/policies/infer", {
+  const res = await authFetch("/api/mrp/policies/infer", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ dryRun, limit }),
@@ -721,7 +717,7 @@ export async function fetchMrpReservations(
     sp.set("material_code", params.material_code.trim());
   }
   const qs = sp.toString();
-  const res = await fetch(`/api/mrp/reservations${qs ? `?${qs}` : ""}`, {
+  const res = await authFetch(`/api/mrp/reservations${qs ? `?${qs}` : ""}`, {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: ReservationItem[] }>(res);
@@ -737,7 +733,7 @@ export async function createMrpReservationApi(payload: {
   priority: number;
   notes?: string | null;
 }): Promise<ReservationItem> {
-  const res = await fetch("/api/mrp/reservations", {
+  const res = await authFetch("/api/mrp/reservations", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -755,7 +751,7 @@ export async function updateMrpReservationApi(
     notes?: string | null;
   },
 ): Promise<ReservationItem> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/mrp/reservations/${encodeURIComponent(reservationId)}`,
     {
       method: "PATCH",
@@ -770,7 +766,7 @@ export async function updateMrpReservationApi(
 export async function deleteMrpReservationApi(
   reservationId: string,
 ): Promise<void> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/mrp/reservations/${encodeURIComponent(reservationId)}`,
     { method: "DELETE" },
   );
@@ -780,7 +776,7 @@ export async function deleteMrpReservationApi(
 export async function runMrpSimulationApi(
   payload: MrpSimulatePayload,
 ): Promise<MrpRunDetailData> {
-  const res = await fetch("/api/mrp/simulate", {
+  const res = await authFetch("/api/mrp/simulate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -793,7 +789,7 @@ export async function fetchMrpRuns(
   limit = 30,
   signal?: AbortSignal,
 ): Promise<readonly RecentRunSummary[]> {
-  const res = await fetch(`/api/mrp/runs?limit=${limit}`, { signal });
+  const res = await authFetch(`/api/mrp/runs?limit=${limit}`, { signal });
   const body = await parseJsonOrThrow<{ data: RecentRunSummary[] }>(res);
   return body.data;
 }
@@ -802,7 +798,7 @@ export async function fetchMrpRunDetail(
   runId: string,
   signal?: AbortSignal,
 ): Promise<MrpRunDetailData> {
-  const res = await fetch(`/api/mrp/runs/${encodeURIComponent(runId)}`, {
+  const res = await authFetch(`/api/mrp/runs/${encodeURIComponent(runId)}`, {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: MrpRunDetailData }>(res);

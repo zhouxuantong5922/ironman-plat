@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { authFetch } from "../lib/auth-http";
 
 export interface CockpitSummaryData {
   readonly sync: {
@@ -29,7 +30,7 @@ export interface CockpitSummaryData {
 export async function fetchCockpitSummary(
   signal?: AbortSignal,
 ): Promise<CockpitSummaryData> {
-  const res = await fetch("/api/cockpit/summary", { signal });
+  const res = await authFetch("/api/cockpit/summary", { signal });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }

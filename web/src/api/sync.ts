@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { authFetch } from "../lib/auth-http";
 
 export interface SyncStatusSummary {
   readonly watermarks_count: number;
@@ -356,7 +357,7 @@ export function fmtDateTime(val: string | null | undefined): string {
 export async function fetchSyncStatus(
   signal?: AbortSignal,
 ): Promise<SyncStatusResponse> {
-  const res = await fetch("/api/sync/status", { signal });
+  const res = await authFetch("/api/sync/status", { signal });
   return parseJsonOrThrow<SyncStatusResponse>(res);
 }
 
@@ -368,7 +369,7 @@ export async function fetchWatermarks(
   if (params?.domain) sp.set("domain", params.domain);
   if (params?.status && params.status !== "all") sp.set("status", params.status);
   const qs = sp.toString();
-  const res = await fetch(`/api/sync/watermarks${qs ? `?${qs}` : ""}`, {
+  const res = await authFetch(`/api/sync/watermarks${qs ? `?${qs}` : ""}`, {
     signal,
   });
   return parseJsonOrThrow<SyncWatermarkListResponse>(res);
@@ -377,7 +378,7 @@ export async function fetchWatermarks(
 export async function fetchUnitConfigs(
   signal?: AbortSignal,
 ): Promise<readonly SyncUnitConfigItem[]> {
-  const res = await fetch("/api/sync/unit-configs", { signal });
+  const res = await authFetch("/api/sync/unit-configs", { signal });
   const body = await parseJsonOrThrow<{ data: SyncUnitConfigItem[] }>(res);
   return body.data;
 }
@@ -386,7 +387,7 @@ export async function updateUnitConfigApi(
   unitKey: string,
   payload: SyncUnitConfigUpdateRequest,
 ): Promise<SyncUnitConfigItem> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/sync/unit-configs/${encodeURIComponent(unitKey)}`,
     {
       method: "PATCH",
@@ -401,7 +402,7 @@ export async function updateUnitConfigApi(
 export async function fetchSyncSettings(
   signal?: AbortSignal,
 ): Promise<SyncSettingsItem> {
-  const res = await fetch("/api/sync/settings", { signal });
+  const res = await authFetch("/api/sync/settings", { signal });
   const body = await parseJsonOrThrow<{ data: SyncSettingsItem }>(res);
   return body.data;
 }
@@ -409,7 +410,7 @@ export async function fetchSyncSettings(
 export async function updateSyncSettingsApi(
   payload: SyncSettingsUpdateRequest,
 ): Promise<SyncSettingsItem> {
-  const res = await fetch("/api/sync/settings", {
+  const res = await authFetch("/api/sync/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -437,7 +438,7 @@ export async function fetchSyncLogs(
   if (params.domain && params.domain !== "all") sp.set("domain", params.domain);
   if (params.status && params.status !== "all") sp.set("status", params.status);
   if (params.mode && params.mode !== "all") sp.set("mode", params.mode);
-  const res = await fetch(`/api/sync/logs?${sp.toString()}`, { signal });
+  const res = await authFetch(`/api/sync/logs?${sp.toString()}`, { signal });
   return parseJsonOrThrow<SyncLogPageResponse>(res);
 }
 
@@ -474,14 +475,14 @@ export async function fetchSyncAnomalies(
     sp.set("project_code", params.project_code.trim());
   }
   if (params.search?.trim()) sp.set("search", params.search.trim());
-  const res = await fetch(`/api/sync/anomalies?${sp.toString()}`, { signal });
+  const res = await authFetch(`/api/sync/anomalies?${sp.toString()}`, { signal });
   return parseJsonOrThrow<SyncAnomalyPageResponse>(res);
 }
 
 export async function resolveAnomalyApi(
   anomalyId: string,
 ): Promise<SyncAnomalyItem> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/sync/anomalies/${encodeURIComponent(anomalyId)}/resolve`,
     { method: "PATCH" },
   );
@@ -497,7 +498,7 @@ export async function fetchBackfillJobs(
   if (params?.status && params.status !== "all") sp.set("status", params.status);
   if (params?.limit) sp.set("limit", String(params.limit));
   const qs = sp.toString();
-  const res = await fetch(`/api/sync/backfill-jobs${qs ? `?${qs}` : ""}`, {
+  const res = await authFetch(`/api/sync/backfill-jobs${qs ? `?${qs}` : ""}`, {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: SyncBackfillJobItem[] }>(res);
@@ -507,7 +508,7 @@ export async function fetchBackfillJobs(
 export async function startBackfillJobApi(
   payload: SyncBackfillStartRequest,
 ): Promise<SyncBackfillJobItem> {
-  const res = await fetch("/api/sync/backfill-jobs/start", {
+  const res = await authFetch("/api/sync/backfill-jobs/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -519,7 +520,7 @@ export async function startBackfillJobApi(
 export async function retryBackfillJobApi(
   jobId: string,
 ): Promise<SyncBackfillJobItem> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/sync/backfill-jobs/${encodeURIComponent(jobId)}/retry`,
     { method: "POST" },
   );
@@ -558,21 +559,21 @@ export async function fetchSyncRecords(
   if (params.doc_code?.trim()) sp.set("doc_code", params.doc_code.trim());
   if (params.search?.trim()) sp.set("search", params.search.trim());
   if (params.include_raw_payload) sp.set("include_raw_payload", "true");
-  const res = await fetch(`/api/sync/records?${sp.toString()}`, { signal });
+  const res = await authFetch(`/api/sync/records?${sp.toString()}`, { signal });
   return parseJsonOrThrow<SyncRecordPageResponse>(res);
 }
 
 export async function fetchSyncTopology(
   signal?: AbortSignal,
 ): Promise<SyncTopologyResponse> {
-  const res = await fetch("/api/sync/topology", { signal });
+  const res = await authFetch("/api/sync/topology", { signal });
   return parseJsonOrThrow<SyncTopologyResponse>(res);
 }
 
 export async function fetchJoinExportPresets(
   signal?: AbortSignal,
 ): Promise<readonly JoinExportPresetMeta[]> {
-  const res = await fetch("/api/sync/join-export/presets", { signal });
+  const res = await authFetch("/api/sync/join-export/presets", { signal });
   const body = await parseJsonOrThrow<{ data: JoinExportPresetMeta[] }>(res);
   return body.data;
 }
@@ -580,7 +581,7 @@ export async function fetchJoinExportPresets(
 export async function previewJoinExportApi(
   payload: JoinExportPreviewRequest,
 ): Promise<JoinExportPreviewData> {
-  const res = await fetch("/api/sync/join-export/preview", {
+  const res = await authFetch("/api/sync/join-export/preview", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -618,7 +619,7 @@ export async function triggerSyncDomainApi(
   domain: string,
   payload?: SyncTriggerRequest,
 ): Promise<SyncTriggerResponse> {
-  const res = await fetch(`/api/sync/trigger/${encodeURIComponent(domain)}`, {
+  const res = await authFetch(`/api/sync/trigger/${encodeURIComponent(domain)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload ?? { mode: "incremental" }),

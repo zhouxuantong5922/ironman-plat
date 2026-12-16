@@ -1,4 +1,5 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { authFetch, downloadWithAuth } from "../lib/auth-http";
 
 export type AnalyticsDomainKey =
   | "all"
@@ -182,7 +183,7 @@ export interface SupplierPriceDrilldownParams {
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     headers: { Accept: "application/json" },
   });
   if (!response.ok) {
@@ -201,22 +202,7 @@ async function fetchJson<T>(url: string): Promise<T> {
 }
 
 async function triggerCsvDownload(url: string, fallbackName: string): Promise<void> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`导出失败 (${response.status})`);
-  }
-  const blob = await response.blob();
-  const disposition = response.headers.get("Content-Disposition") ?? "";
-  const match = /filename="?([^";]+)"?/i.exec(disposition);
-  const filename = match?.[1] ?? fallbackName;
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = objectUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
+  await downloadWithAuth(url, fallbackName);
 }
 
 function buildOverviewSearch(params: AnalyticsOverviewParams): string {

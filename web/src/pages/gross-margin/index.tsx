@@ -8,6 +8,7 @@ import {
   Users,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
+import { downloadWithAuth } from "../../lib/auth-http";
 import {
   buildGrossMarginExportUrl,
   type GmBasis,
@@ -246,12 +247,7 @@ export default function GrossMarginPage() {
             size="sm"
             disabled={!data || data.total === 0}
             onClick={() => {
-              const link = document.createElement("a");
-              link.href = exportUrl;
-              link.download = "";
-              document.body.appendChild(link);
-              link.click();
-              document.body.removeChild(link);
+              void downloadWithAuth(exportUrl, "gross_margin_orders.csv");
             }}
           >
             <Download className="size-3.5" aria-hidden />

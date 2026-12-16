@@ -12,6 +12,7 @@ import {
   previewJoinExportApi,
   useJoinExportPresetsQuery,
 } from "../../api/sync";
+import { downloadWithAuth } from "../../lib/auth-http";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Button } from "#components/ui/button";
 import {
@@ -98,12 +99,7 @@ function JoinExportDialogBody({
       part: partNum,
       partSize,
     });
-    const link = document.createElement("a");
-    link.href = href;
-    link.download = "";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    void downloadWithAuth(href, `ys_join_${preset}_part${partNum}.csv`);
   };
 
   return (
