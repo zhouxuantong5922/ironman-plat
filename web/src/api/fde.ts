@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { authFetch } from "../lib/auth-http";
 
 export type FdeTaskStatus =
   | "draft"
@@ -112,7 +113,7 @@ export interface FdeDevlogListResponse {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     ...init,
     headers: {
       Accept: "application/json",

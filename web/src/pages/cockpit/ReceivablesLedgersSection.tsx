@@ -7,6 +7,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { fmtMoney } from "../../api/gross-margin";
+import { downloadWithAuth } from "../../lib/auth-http";
 import {
   type AgingBucketKey,
   buildReceivablesExportUrl,
@@ -72,12 +73,7 @@ export function ReceivablesLedgersSection({
 }) {
   const handleExport = () => {
     const href = buildReceivablesExportUrl(filters);
-    const link = document.createElement("a");
-    link.href = href;
-    link.download = "";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    void downloadWithAuth(href, "cockpit_receivables.csv");
   };
 
   return (

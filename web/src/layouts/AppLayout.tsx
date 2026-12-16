@@ -7,11 +7,15 @@ import {
   Database,
   Gauge,
   LayoutDashboard,
+  LogOut,
   RefreshCw,
+  ShieldCheck,
   TrendingUp,
+  UserCheck,
 } from "lucide-react";
-import { Link, Outlet, useLocation } from "react-router";
+import { Link, Outlet, useLocation, useNavigate } from "react-router";
 import { useHealthQuery } from "../api/health";
+import { useAuth } from "../contexts/AuthContext";
 import { Badge } from "#components/ui/badge";
 import {
   Breadcrumb,
@@ -54,25 +58,22 @@ export interface PortalNavItem {
   description: string;
   icon: LucideIcon;
   migrated: boolean;
-  legacyDir?: string;
 }
 
 export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
   {
     path: "/",
     label: "工作台首页",
-    description: "双库健康监控、架构基线与业务模块迁移进度总览",
+    description: "双库健康监控、统一认证状态与六大核心业务工作台总览",
     icon: LayoutDashboard,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/home",
   },
   {
     path: "/cockpit",
-    label: "经营驾驶舱",
-    description: "集团营收、利润达成、现金流与核心经营指标全景看板",
+    label: "经营驾驶舱与应收催收",
+    description: "集团营收、利润达成、现金流看板与应收账款催收跟进台账",
     icon: Gauge,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/cockpit",
   },
   {
     path: "/gross-margin",
@@ -80,15 +81,13 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     description: "销售订单维度收入、BOM 成本穿透与毛利率偏差分析",
     icon: TrendingUp,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/gross-margin",
   },
   {
     path: "/mrp",
     label: "MRP 与项目毛利",
-    description: "物料需求计划运算跟踪、齐套性预警与项目级毛利核算",
+    description: "物料需求计划运算跟踪、BOM 快照对比与项目级三阶段毛利核算",
     icon: Boxes,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/mrp",
   },
   {
     path: "/analytics",
@@ -96,7 +95,6 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     description: "跨毛利/采购/应收/MRP 实时聚合、供应商采购比价钻取与 CSV 导出",
     icon: BarChart3,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/analytics",
   },
   {
     path: "/digital-human",
@@ -104,15 +102,13 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     description: "四大数字员工协同、FDE 研发任务幂等派发与按日研发日志检索",
     icon: Bot,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/digital-human",
   },
   {
     path: "/sync",
     label: "用友数据同步中心",
-    description: "YonSuite 独立镜像库增量同步调度、限流监控与任务日志",
+    description: "YonSuite 独立镜像库增量同步调度、限流监控、拓扑治理与联表导出",
     icon: RefreshCw,
     migrated: true,
-    legacyDir: "web/src/legacy-pages/sync",
   },
 ];
 
@@ -166,7 +162,14 @@ function DbStatusLight({
 
 export default function AppLayout() {
   const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const { user, logout } = useAuth();
   const { data, isLoading, isError, isFetching, refetch } = useHealthQuery();
+
+  const handleLogout = async () => {
+    await logout();
+    navigate("/login", { replace: true });
+  };
 
   const currentNav =
     PORTAL_NAV_ITEMS.find((item) =>
@@ -241,9 +244,44 @@ export default function AppLayout() {
           </SidebarContent>
 
           <SidebarFooter className="border-t border-sidebar-border p-3 group-data-[collapsible=icon]:hidden">
+            {user && (
+              <div className="mb-2 flex flex-col gap-1.5 rounded-lg border border-sidebar-border/80 bg-sidebar-accent/40 p-2 text-xs">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex items-center gap-1 truncate font-medium">
+                    <UserCheck className="size-3.5 shrink-0 text-primary" />
+                    <span className="truncate">{user.name}</span>
+                  </span>
+                  <Badge
+                    variant={user.is_admin ? "default" : "secondary"}
+                    data-size="sm"
+                  >
+                    {user.is_admin ? "管理员" : (user.roles[0] ?? "员工")}
+                  </Badge>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground">
+                  <span className="flex items-center gap-1">
+                    <ShieldCheck className="size-3" />
+                    {user.auth_mode === "dev_bypass"
+                      ? "开发免登"
+                      : "Casdoor OIDC"}
+                  </span>
+                  {user.auth_mode !== "dev_bypass" && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-5 px-1.5 text-[11px]"
+                      onClick={() => void handleLogout()}
+                    >
+                      <LogOut className="size-3" />
+                      退出
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>前后端分离架构</span>
-              <span className="font-mono">v0.1.0</span>
+              <span className="font-mono">v1.0.0</span>
             </div>
           </SidebarFooter>
 

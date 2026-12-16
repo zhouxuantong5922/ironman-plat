@@ -1,4 +1,5 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { authFetch } from "../lib/auth-http";
 
 export type GmBasis = "order" | "realized";
 export type GmTimeGranularity = "month" | "quarter" | "year";
@@ -268,7 +269,7 @@ export async function fetchGrossMarginOverview(
   sp.set("page", String(params.page));
   sp.set("page_size", String(params.pageSize));
 
-  const res = await fetch(`/api/gross-margin/overview?${sp.toString()}`, {
+  const res = await authFetch(`/api/gross-margin/overview?${sp.toString()}`, {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: GmOverviewData }>(res);
@@ -281,7 +282,7 @@ export async function fetchGrossMarginSelectionSummary(
   basis: GmBasis,
   signal?: AbortSignal,
 ): Promise<GmSelectionSummaryData> {
-  const res = await fetch("/api/gross-margin/selection-summary", {
+  const res = await authFetch("/api/gross-margin/selection-summary", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -304,7 +305,7 @@ export async function fetchGrossMarginDrilldown(
     order_no: orderNo,
     labor_overhead_pct: String(laborOverheadPct),
   });
-  const res = await fetch(`/api/gross-margin/drilldown?${sp.toString()}`, {
+  const res = await authFetch(`/api/gross-margin/drilldown?${sp.toString()}`, {
     signal,
   });
   const body = await parseJsonOrThrow<{ data: GmDrilldownData }>(res);

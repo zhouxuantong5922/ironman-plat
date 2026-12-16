@@ -48,7 +48,40 @@ class Settings(BaseSettings):
     # Casdoor OIDC 统一认证
     OIDC_ISSUER: str = ""
     OIDC_CLIENT_ID: str = ""
+    OIDC_CLIENT_SECRET: str = ""
+    OIDC_JWKS_URL: str = ""
+    OIDC_AUDIENCE: str = ""
+    OIDC_ADMIN_ROLES: str = "admin,super_admin,owner"
+    OIDC_ADMIN_USERS: str = ""
     AUTH_DEV_BYPASS: bool = True
+
+    @property
+    def auth_dev_bypass_active(self) -> bool:
+        """生产环境硬锁：NODE_ENV=production 时严禁免登。"""
+        return bool(self.AUTH_DEV_BYPASS and self.NODE_ENV != "production")
+
+    @property
+    def oidc_jwks_url_effective(self) -> str:
+        if self.OIDC_JWKS_URL.strip():
+            return self.OIDC_JWKS_URL.strip()
+        issuer = self.OIDC_ISSUER.strip().rstrip("/")
+        if issuer:
+            return f"{issuer}/.well-known/jwks"
+        return ""
+
+    @property
+    def oidc_audience_effective(self) -> str:
+        if self.OIDC_AUDIENCE.strip():
+            return self.OIDC_AUDIENCE.strip()
+        return self.OIDC_CLIENT_ID.strip()
+
+    @property
+    def oidc_admin_role_set(self) -> set[str]:
+        return {r.strip().lower() for r in self.OIDC_ADMIN_ROLES.split(",") if r.strip()}
+
+    @property
+    def oidc_admin_user_set(self) -> set[str]:
+        return {u.strip().lower() for u in self.OIDC_ADMIN_USERS.split(",") if u.strip()}
 
     @property
     def main_db_url(self) -> str:

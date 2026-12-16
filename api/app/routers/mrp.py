@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_roles
 from app.db.database import get_main_db
 from app.schemas.mrp import (
     BomRelationsResponse,
@@ -165,7 +165,7 @@ async def export_mrp_margins_csv(
 async def refresh_mrp_cache(
     payload: MrpCacheRefreshRequest | None = None,
     db: AsyncSession = Depends(get_main_db),
-    _user: dict = Depends(get_current_user),
+    _user: dict = Depends(require_roles("admin")),
 ) -> MrpCacheRefreshResponse:
     req = payload or MrpCacheRefreshRequest()
     data = await margins.refresh_margins_cache(db, dry_run=req.dryRun)
