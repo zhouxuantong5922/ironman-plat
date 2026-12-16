@@ -12,7 +12,7 @@ import {
   TrendingUp,
   Wallet,
 } from "lucide-react";
-import { Link, useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { useCockpitSummaryQuery } from "../../api/cockpit";
 import { fmtMoney, fmtPct } from "../../api/gross-margin";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
@@ -28,6 +28,8 @@ import {
   CardTitle,
 } from "#components/ui/card";
 import { Skeleton } from "#components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "#components/ui/tabs";
+import { ReceivablesTab } from "./ReceivablesTab";
 
 const COCKPIT_CAPABILITIES = [
   {
@@ -48,11 +50,11 @@ const COCKPIT_CAPABILITIES = [
   },
   {
     name: "红灯预警与应收催办台账",
-    status: "planned" as const,
-    to: "/sync",
-    actionLabel: "查看 YS 应收同步底座",
+    status: "live" as const,
+    to: "/cockpit?tab=receivables",
+    actionLabel: "进入应收催收工作台",
     detail:
-      "超预算采购、逾期未核销回款自动上浮风险卡，点击直接下钻对应 YS 原始单据或触发催办动作。",
+      "超预算采购、逾期未核销回款自动上浮风险卡，支持逾期账龄透视、质保/争议标记、多渠道催收话术与跟进留痕闭环。",
   },
   {
     name: "多团队分角色数据隔离",
@@ -74,12 +76,26 @@ function fmtWan(n: number | null | undefined): string {
 
 export default function CockpitPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab =
+    searchParams.get("tab") === "receivables" ? "receivables" : "overview";
+
   const { data, isLoading, isError, error, isFetching, refetch } =
     useCockpitSummaryQuery();
 
   const sync = data?.sync;
   const gm = data?.grossMargin;
   const ar = data?.receivables;
+
+  const handleTabChange = (next: string) => {
+    const sp = new URLSearchParams(searchParams);
+    if (next === "receivables") {
+      sp.set("tab", "receivables");
+    } else {
+      sp.delete("tab");
+    }
+    setSearchParams(sp);
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -138,8 +154,26 @@ export default function CockpitPage() {
         </div>
       </div>
 
-      {/* 接口异常告警兜底 */}
-      {isError && (
+      {/* 顶部视图 Tabs：经营概览 / 应收催收 */}
+      <Tabs value={activeTab} onValueChange={handleTabChange}>
+        <TabsList>
+          <TabsTrigger value="overview">经营概览</TabsTrigger>
+          <TabsTrigger value="receivables">
+            应收催收
+            {ar && ar.overdueCount > 0 && (
+              <Badge
+                variant="destructive"
+                className="ml-1 h-4 px-1.5 text-[10px]"
+              >
+                {ar.overdueCount}
+              </Badge>
+            )}
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="overview" className="mt-4 space-y-6">
+          {/* 接口异常告警兜底 */}
+          {isError && (
         <Alert variant="destructive">
           <AlertCircle />
           <AlertTitle>驾驶舱汇总指标加载失败</AlertTitle>
@@ -227,9 +261,18 @@ export default function CockpitPage() {
                   {fmtWan(ar?.overdueUnpaidAmt)}
                 </CardTitle>
               </CardHeader>
-              <CardContent className="text-xs text-muted-foreground">
-                逾期 {ar?.overdueCount ?? 0} 笔 ｜ 未收总额{" "}
-                {fmtMoney(ar?.unpaidTotalAmt)}（共 {ar?.ledgerCount ?? 0} 笔）
+              <CardContent className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>
+                  逾期 {ar?.overdueCount ?? 0} 笔 ｜ 未收总额{" "}
+                  {fmtMoney(ar?.unpaidTotalAmt)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleTabChange("receivables")}
+                  className="font-medium text-primary hover:underline"
+                >
+                  去催收 →
+                </button>
               </CardContent>
             </Card>
 
@@ -390,6 +433,12 @@ export default function CockpitPage() {
           ))}
         </div>
       </div>
+        </TabsContent>
+
+        <TabsContent value="receivables" className="mt-4">
+          <ReceivablesTab />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }
