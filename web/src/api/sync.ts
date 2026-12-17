@@ -18,6 +18,10 @@ export interface SyncStatusSummary {
   readonly contracts_count: number;
   readonly purchase_orders_count: number;
   readonly cost_ledgers_count: number;
+  readonly running_units?: number;
+  readonly queued_units?: number;
+  readonly partial_units?: number;
+  readonly failed_units?: number;
 }
 
 export interface SyncStatusResponse {
@@ -40,9 +44,33 @@ export interface SyncWatermarkItem {
   readonly last_synced_at: string | null;
   readonly status: string;
   readonly record_count: number;
+  readonly remote_total: number | null;
+  readonly deleted_count?: number;
+  readonly doc_count?: number | null;
   readonly last_error: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly backfill_done?: boolean | null;
+  readonly backfill_next_page?: number | null;
+  readonly auto_sync_enabled?: boolean | null;
+  readonly interval_minutes?: number | null;
+  readonly next_run_at?: string | null;
+  readonly last_run_message?: string | null;
+  readonly live_supported?: boolean;
+  readonly diff_state?: string;
+  readonly diff_rows?: number | null;
+  readonly sync_hint?: string;
+  readonly recommended_mode?: string;
+  readonly current_slice_month?: string | null;
+  readonly slice_capable?: boolean;
+  readonly slice_range_start?: string | null;
+  readonly slice_range_end?: string | null;
+  readonly sync_phase?: string | null;
+  readonly sync_started_at?: string | null;
+  readonly progress_pages?: number | null;
+  readonly progress_total_pages?: number | null;
+  readonly progress_rows?: number | null;
+  readonly eta_seconds?: number | null;
 }
 
 export interface SyncWatermarkListResponse {
@@ -295,6 +323,25 @@ export interface JoinExportPartRange {
   readonly row_count: number;
 }
 
+export interface JoinExportOrderReconcileSummary {
+  readonly unique_order_count: number;
+  readonly matched_order_count: number;
+  readonly missing_order_count: number;
+  readonly missing_sample_orders: readonly {
+    readonly doc_code?: string;
+    readonly doc_date?: string;
+    readonly status?: string;
+    readonly partner_name?: string;
+    readonly project_code?: string;
+    readonly project_name?: string;
+    readonly dept_name?: string;
+    readonly owner_name?: string;
+    readonly material_code?: string;
+    readonly material_name?: string;
+    readonly amount?: number;
+  }[];
+}
+
 export interface JoinExportPreviewData {
   readonly preset: JoinExportPresetKey;
   readonly column_count: number;
@@ -306,13 +353,67 @@ export interface JoinExportPreviewData {
   readonly total_pages: number;
   readonly total_parts: number;
   readonly parts: readonly JoinExportPartRange[];
+  readonly reconciliation?: JoinExportOrderReconcileSummary | null;
+}
+
+export interface JoinExportGeneratedFile {
+  readonly file_key: string;
+  readonly kind: "volume" | "reconcile";
+  readonly part: number | null;
+  readonly filename: string;
+  readonly from_row: number;
+  readonly to_row: number;
+  readonly row_count: number;
+  readonly size_bytes: number;
+}
+
+export interface JoinExportJobData {
+  readonly job_id: string;
+  readonly preset: JoinExportPresetKey;
+  readonly preset_title: string;
+  readonly status: "running" | "completed" | "failed";
+  readonly progress_pct: number;
+  readonly stage_label: string;
+  readonly part_size: number;
+  readonly column_count: number;
+  readonly left_count: number;
+  readonly matched_left_count: number;
+  readonly unmatched_left_count: number;
+  readonly total_rows: number;
+  readonly completed_parts: number;
+  readonly total_parts: number;
+  readonly generated_rows: number;
+  readonly files: readonly JoinExportGeneratedFile[];
+  readonly reconciliation?: JoinExportOrderReconcileSummary | null;
+  readonly error?: string | null;
+  readonly created_at: string;
+  readonly finished_at?: string | null;
 }
 
 export interface SyncTriggerRequest {
-  readonly mode?: "incremental" | "full" | "range";
+  readonly mode?: "incremental" | "full" | "range" | "diff";
   readonly startTime?: string;
   readonly endTime?: string;
   readonly maxPages?: number;
+  readonly max_pages?: number;
+  readonly sliceStartMonth?: string;
+  readonly sliceEndMonth?: string;
+  readonly background?: boolean;
+}
+
+export interface SyncConfirmBackfillResponse {
+  readonly domain: string;
+  readonly backfill_done: boolean;
+  readonly local_total: number;
+  readonly remote_total: number | null;
+  readonly cursor: string | null;
+  readonly message: string;
+}
+
+export interface SyncStopResponse {
+  readonly domain: string;
+  readonly stopped: boolean;
+  readonly message: string;
 }
 
 export interface SyncTriggerResponse {
@@ -322,6 +423,9 @@ export interface SyncTriggerResponse {
   readonly synced_pages: number;
   readonly fetched_rows: number;
   readonly upserted_rows: number;
+  readonly has_more?: boolean;
+  readonly local_total?: number;
+  readonly remote_total?: number | null;
   readonly batch_no: string;
   readonly status: string;
   readonly message: string;
@@ -347,9 +451,19 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
 
 export function fmtDateTime(val: string | null | undefined): string {
   if (!val) return "—";
-  const d = new Date(val);
+  const trimmed = val.trim();
+  // PostgreSQL timestamp without time zone 存储为 UTC 无时区字符串，补齐 Z 后按北京时间 (CST, UTC+8) 渲染
+  const normalized = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(
+    trimmed,
+  )
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const d = new Date(normalized);
   if (Number.isNaN(d.getTime())) return val;
-  return d.toLocaleString("zh-CN");
+  return d.toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+  });
 }
 
 // --- Query fetchers ---
@@ -615,16 +729,73 @@ export function buildJoinExportDownloadUrl(params: {
   return `/api/sync/join-export/download?${sp.toString()}`;
 }
 
+export async function startJoinExportJobApi(
+  payload: JoinExportPreviewRequest,
+): Promise<JoinExportJobData> {
+  const res = await authFetch("/api/sync/join-export/jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await parseJsonOrThrow<{ data: JoinExportJobData }>(res);
+  return body.data;
+}
+
+export async function fetchJoinExportJobApi(
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<JoinExportJobData> {
+  const res = await authFetch(
+    `/api/sync/join-export/jobs/${encodeURIComponent(jobId)}`,
+    { signal },
+  );
+  const body = await parseJsonOrThrow<{ data: JoinExportJobData }>(res);
+  return body.data;
+}
+
+export function buildJoinExportJobFileUrl(
+  jobId: string,
+  fileKey: string,
+): string {
+  return `/api/sync/join-export/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(fileKey)}`;
+}
+
 export async function triggerSyncDomainApi(
   domain: string,
   payload?: SyncTriggerRequest,
+  signal?: AbortSignal,
 ): Promise<SyncTriggerResponse> {
   const res = await authFetch(`/api/sync/trigger/${encodeURIComponent(domain)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload ?? { mode: "incremental" }),
+    signal,
   });
   return parseJsonOrThrow<SyncTriggerResponse>(res);
+}
+
+// --- TanStack Query hooks ---
+
+export async function stopUnitSyncApi(
+  unitKey: string,
+  signal?: AbortSignal,
+): Promise<SyncStopResponse> {
+  const res = await authFetch(`/api/sync/units/${encodeURIComponent(unitKey)}/stop`, {
+    method: "POST",
+    signal,
+  });
+  return parseJsonOrThrow<SyncStopResponse>(res);
+}
+
+export async function confirmUnitBackfillApi(
+  unitKey: string,
+  signal?: AbortSignal,
+): Promise<SyncConfirmBackfillResponse> {
+  const res = await authFetch(
+    `/api/sync/units/${encodeURIComponent(unitKey)}/confirm-backfill`,
+    { method: "POST", signal },
+  );
+  return parseJsonOrThrow<SyncConfirmBackfillResponse>(res);
 }
 
 // --- TanStack Query hooks ---
@@ -634,18 +805,38 @@ export function useSyncStatusQuery() {
     queryKey: ["sync", "status"],
     queryFn: ({ signal }) => fetchSyncStatus(signal),
     retry: 1,
+    // 总览统计改为水位线行数汇总，5s 轮询开销极低，保证同步过程中的统计展示实时完整
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
   });
 }
 
-export function useWatermarksQuery(params?: {
-  domain?: string;
-  status?: string;
-}) {
+export function useWatermarksQuery(
+  params?: {
+    domain?: string;
+    status?: string;
+  },
+  options?: {
+    polling?: boolean;
+  },
+) {
   return useQuery({
     queryKey: ["sync", "watermarks", params],
     queryFn: ({ signal }) => fetchWatermarks(params, signal),
     placeholderData: keepPreviousData,
     retry: 1,
+    refetchInterval: (query) => {
+      if (options?.polling) return 2500;
+      const list = query.state.data?.data ?? [];
+      if (
+        list.some(
+          (item) => item.status === "running" || item.status === "queued",
+        )
+      ) {
+        return 2500;
+      }
+      return false;
+    },
   });
 }
 
@@ -726,10 +917,32 @@ export function useTriggerSyncMutation() {
     mutationFn: ({
       domain,
       payload,
+      signal,
     }: {
       domain: string;
       payload?: SyncTriggerRequest;
-    }) => triggerSyncDomainApi(domain, payload),
+      signal?: AbortSignal;
+    }) => triggerSyncDomainApi(domain, payload, signal),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync"] });
+    },
+  });
+}
+
+export function useStopUnitSyncMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (domain: string) => stopUnitSyncApi(domain),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync"] });
+    },
+  });
+}
+
+export function useConfirmUnitBackfillMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (domain: string) => confirmUnitBackfillApi(domain),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["sync"] });
     },
@@ -786,6 +999,75 @@ export function useStartBackfillMutation() {
       void qc.invalidateQueries({ queryKey: ["sync", "backfill-jobs"] });
       void qc.invalidateQueries({ queryKey: ["sync", "status"] });
       void qc.invalidateQueries({ queryKey: ["sync", "watermarks"] });
+    },
+  });
+}
+
+export async function fetchDeletedSyncRecords(
+  params: {
+    page: number;
+    page_size: number;
+    unit_key?: string;
+    search?: string;
+  },
+  signal?: AbortSignal,
+): Promise<SyncRecordPageResponse> {
+  const sp = new URLSearchParams({
+    page: String(params.page),
+    page_size: String(params.page_size),
+  });
+  if (params.unit_key && params.unit_key !== "all") {
+    sp.set("unit_key", params.unit_key);
+  }
+  if (params.search?.trim()) sp.set("search", params.search.trim());
+  const res = await authFetch(`/api/sync/deleted-records?${sp.toString()}`, {
+    signal,
+  });
+  return parseJsonOrThrow<SyncRecordPageResponse>(res);
+}
+
+export async function purgeDeletedSyncRecordsApi(payload: {
+  ids?: string[];
+  unit_key?: string;
+  purge_all?: boolean;
+}): Promise<{ deleted_count: number; message: string }> {
+  const res = await authFetch("/api/sync/deleted-records/purge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{ deleted_count: number; message: string }>(res);
+}
+
+export function useDeletedSyncRecordsQuery(
+  params: {
+    page: number;
+    page_size: number;
+    unit_key?: string;
+    search?: string;
+  },
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: ["sync", "deleted-records", params],
+    queryFn: ({ signal }) => fetchDeletedSyncRecords(params, signal),
+    enabled,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function usePurgeDeletedRecordsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: {
+      ids?: string[];
+      unit_key?: string;
+      purge_all?: boolean;
+    }) => purgeDeletedSyncRecordsApi(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync", "deleted-records"] });
+      void qc.invalidateQueries({ queryKey: ["sync", "watermarks"] });
+      void qc.invalidateQueries({ queryKey: ["sync", "status"] });
     },
   });
 }

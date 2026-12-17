@@ -1,14 +1,16 @@
 from datetime import date
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user, require_roles
 from app.db.database import get_main_db
 from app.schemas.sync import (
+    JoinExportJobResponse,
     JoinExportPresetKey,
     JoinExportPresetsResponse,
     JoinExportPreviewRequest,
@@ -18,12 +20,16 @@ from app.schemas.sync import (
     SyncBackfillJobListResponse,
     SyncBackfillJobResponse,
     SyncBackfillStartRequest,
+    SyncConfirmBackfillResponse,
+    SyncDeletedRecordsPurgeRequest,
+    SyncDeletedRecordsPurgeResponse,
     SyncLogPageResponse,
     SyncOrgMemberPageResponse,
     SyncRecordPageResponse,
     SyncSettingsResponse,
     SyncSettingsUpdateRequest,
     SyncStatusResponse,
+    SyncStopResponse,
     SyncTopologyResponse,
     SyncTriggerRequest,
     SyncTriggerResponse,
@@ -32,8 +38,13 @@ from app.schemas.sync import (
     SyncUnitConfigUpdateRequest,
     SyncWatermarkListResponse,
 )
-from app.services import sync_service
-from app.sync.ys_sync import YsMirrorSyncRunner, assert_sync_enabled
+from app.services import join_export_service, sync_service
+from app.sync.ys_sync import (
+    YsMirrorSyncRunner,
+    assert_sync_enabled,
+    launch_background_unit_sync,
+    request_stop_domain,
+)
 
 router = APIRouter(prefix="/api/sync", tags=["ys-sync"])
 
@@ -251,6 +262,51 @@ async def list_sync_records(
 
 
 @router.get(
+    "/deleted-records",
+    response_model=SyncRecordPageResponse,
+    summary="分页查询已软删除（status=DELETED）的本地镜像记录",
+)
+async def list_deleted_records(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    unit_key: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=120),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncRecordPageResponse:
+    items, meta = await sync_service.list_deleted_sync_records(
+        db,
+        page=page,
+        page_size=page_size,
+        unit_key=unit_key,
+        search=search,
+    )
+    return SyncRecordPageResponse(data=items, meta=meta)
+
+
+@router.post(
+    "/deleted-records/purge",
+    response_model=SyncDeletedRecordsPurgeResponse,
+    summary="物理彻底删除本地已软删记录（仅限管理员，严禁触碰正常有效数据）",
+)
+async def purge_deleted_records(
+    payload: SyncDeletedRecordsPurgeRequest,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(require_roles("admin")),
+) -> SyncDeletedRecordsPurgeResponse:
+    deleted = await sync_service.purge_deleted_sync_records(
+        db,
+        ids=payload.ids,
+        unit_key=payload.unit_key,
+        purge_all=payload.purge_all,
+    )
+    return SyncDeletedRecordsPurgeResponse(
+        deleted_count=deleted,
+        message=f"已彻底清理 {deleted} 条本地软删记录。",
+    )
+
+
+@router.get(
     "/org-members",
     response_model=SyncOrgMemberPageResponse,
     summary="分页查询组织成员与角色映射 (sync_ys_org_members)",
@@ -355,6 +411,64 @@ async def download_join_export_csv(
     )
 
 
+@router.post(
+    "/join-export/jobs",
+    response_model=JoinExportJobResponse,
+    summary="启动多卷关联导出文件生成任务（自动按 45,000 行切分生成多个 CSV + 关联核对报告）",
+)
+async def create_join_export_job(
+    payload: JoinExportPreviewRequest,
+    _user: dict = Depends(get_current_user),
+) -> JoinExportJobResponse:
+    job = await join_export_service.start_join_export_job(
+        preset=payload.preset,
+        date_from=payload.date_from,
+        date_to=payload.date_to,
+        project_code=payload.project_code,
+        search=payload.search,
+        join_mode=payload.join_mode,
+        part_size=payload.part_size,
+    )
+    return JoinExportJobResponse(data=job)
+
+
+@router.get(
+    "/join-export/jobs/{job_id}",
+    response_model=JoinExportJobResponse,
+    summary="查询多卷关联导出任务实时生成进度与已产生文件列表",
+)
+async def get_join_export_job_status(
+    job_id: str,
+    _user: dict = Depends(get_current_user),
+) -> JoinExportJobResponse:
+    job = join_export_service.get_join_export_job(job_id)
+    return JoinExportJobResponse(data=job)
+
+
+@router.get(
+    "/join-export/jobs/{job_id}/files/{file_key}",
+    summary="下载已生成的多卷关联导出 CSV 或关联差异核对文件",
+    responses={200: {"content": {"text/csv": {}}}},
+)
+async def download_join_export_job_file(
+    job_id: str,
+    file_key: str,
+    _user: dict = Depends(get_current_user),
+) -> FileResponse:
+    disk_path, dl_filename = join_export_service.resolve_join_export_job_file(job_id, file_key)
+    ascii_fallback = f"ys_join_{file_key}.csv"
+    encoded_utf8 = quote(dl_filename)
+    return FileResponse(
+        path=disk_path,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}"
+            )
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # 二、触发外部用友 API 拉取与回补接口（严格执行 YS_SYNC_ENABLED 硬熔断守卫）
 # ---------------------------------------------------------------------------
@@ -373,6 +487,19 @@ async def trigger_sync(
 ) -> SyncTriggerResponse:
     assert_sync_enabled()
     req = payload or SyncTriggerRequest()
+    if req.background:
+        result = await launch_background_unit_sync(
+            db,
+            domain=domain,
+            sync_strategy=req.mode,
+            start_time=req.start_time,
+            end_time=req.end_time,
+            max_pages=req.max_pages,
+            operator_id=str(user.get("sub") or "unknown"),
+            slice_start_month=req.slice_start_month,
+            slice_end_month=req.slice_end_month,
+        )
+        return SyncTriggerResponse(**result)
     runner = YsMirrorSyncRunner()
     result = await runner.run_unit_sync(
         db,
@@ -382,6 +509,8 @@ async def trigger_sync(
         end_time=req.end_time,
         max_pages=req.max_pages,
         operator_id=str(user.get("sub") or "unknown"),
+        slice_start_month=req.slice_start_month,
+        slice_end_month=req.slice_end_month,
     )
     return SyncTriggerResponse(**result)
 
@@ -399,6 +528,19 @@ async def trigger_unit_sync(
 ) -> SyncTriggerResponse:
     assert_sync_enabled()
     req = payload or SyncTriggerRequest()
+    if req.background:
+        result = await launch_background_unit_sync(
+            db,
+            domain=unit_key,
+            sync_strategy=req.mode,
+            start_time=req.start_time,
+            end_time=req.end_time,
+            max_pages=req.max_pages,
+            operator_id=str(user.get("sub") or "unknown"),
+            slice_start_month=req.slice_start_month,
+            slice_end_month=req.slice_end_month,
+        )
+        return SyncTriggerResponse(**result)
     runner = YsMirrorSyncRunner()
     result = await runner.run_unit_sync(
         db,
@@ -408,8 +550,49 @@ async def trigger_unit_sync(
         end_time=req.end_time,
         max_pages=req.max_pages,
         operator_id=str(user.get("sub") or "unknown"),
+        slice_start_month=req.slice_start_month,
+        slice_end_month=req.slice_end_month,
     )
     return SyncTriggerResponse(**result)
+
+
+@router.post(
+    "/units/{unit_key}/stop",
+    response_model=SyncStopResponse,
+    summary="请求停止当前进程内正在执行的后台同步任务（保留断点）",
+)
+async def stop_unit_sync(
+    unit_key: str,
+    _user: dict = Depends(require_roles("admin")),
+) -> SyncStopResponse:
+    stopped = request_stop_domain(unit_key)
+    return SyncStopResponse(
+        domain=unit_key,
+        stopped=stopped,
+        message=(
+            f"{unit_key} 已发送停止信号，当前页完成后退出并保留断点"
+            if stopped
+            else f"{unit_key} 当前无本进程内运行中的后台任务"
+        ),
+    )
+
+
+@router.post(
+    "/units/{unit_key}/confirm-backfill",
+    response_model=SyncConfirmBackfillResponse,
+    summary="确认单元首次同步完成（后续仅水位增量，不再参与全量/按月切片）",
+)
+async def confirm_unit_backfill(
+    unit_key: str,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncConfirmBackfillResponse:
+    result = await sync_service.confirm_unit_backfill(
+        db,
+        unit_key,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncConfirmBackfillResponse(**result)
 
 
 @router.post(
@@ -449,11 +632,15 @@ async def retry_backfill_job(
 ) -> SyncBackfillJobResponse:
     assert_sync_enabled()
     existing = (
-        await db.execute(
-            text("SELECT * FROM sync_ys_backfill_jobs WHERE id = :id"),
-            {"id": job_id},
+        (
+            await db.execute(
+                text("SELECT * FROM sync_ys_backfill_jobs WHERE id = :id"),
+                {"id": job_id},
+            )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     if not existing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

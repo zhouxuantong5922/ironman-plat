@@ -3,8 +3,11 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import re
 import time
 import uuid
+import zlib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,10 +18,316 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.db.database import MainSessionLocal, main_engine
 
-SYNC_CIRCUIT_BREAKER_DETAIL = (
-    "当前环境已熔断用友 API 同步，仅允许只读查询或从生产库回刷数据"
-)
+logger = logging.getLogger("ironman.sync.ys")
+
+# 活跃后台同步任务注册表（按 domain 去重）与全局并发信号量（最多同时运行 4 个后台同步，大表不阻塞小表）
+_ACTIVE_SYNC_TASKS: dict[str, asyncio.Task[Any]] = {}
+_ACTIVE_CANCEL_EVENTS: dict[str, asyncio.Event] = {}
+_BG_SYNC_SEMAPHORE = asyncio.Semaphore(4)
+_BG_SYNC_MAX_RUNTIME_SECONDS = 1800.0
+SLICE_MIN_MONTH = "2024-01"
+SLICE_MARKER_PREFIX = "S|"
+FULL_MARKER_PREFIX = "F|"
+INC_MARKER_PREFIX = "inc|"
+FMT_DT = "%Y-%m-%d %H:%M:%S"
+_TOKEN_RE = re.compile(r"(access_token=)[^&\s'\"\)]+", re.IGNORECASE)
+
+
+def redact_sensitive(text: str | None) -> str:
+    """屏蔽日志/错误信息中的用友 access_token，避免凭证泄漏到同步日志表。"""
+    if not text:
+        return ""
+    return _TOKEN_RE.sub(r"\1***", str(text))
+
+
+def parse_slice_marker(raw: str | None) -> dict[str, Any] | None:
+    """解析按月切片断点：新格式 S|startedAt|YYYY-MM|N，兼容旧格式 startedAt|YYYY-MM|N。"""
+    if not raw:
+        return None
+    if raw.startswith(SLICE_MARKER_PREFIX):
+        parts = raw.split("|")
+        if (
+            len(parts) == 4
+            and re.match(r"^\d{4}-\d{2}-\d{2}", parts[1])
+            and re.match(r"^\d{4}-\d{2}$", parts[2])
+        ):
+            return {
+                "started_at": parts[1][:19],
+                "month": parts[2],
+                "empty_streak": int(parts[3]) if parts[3].isdigit() else 0,
+                "legacy": False,
+            }
+        return None
+    parts = raw.split("|")
+    if (
+        len(parts) >= 2
+        and re.match(r"^\d{4}-\d{2}-\d{2}", parts[0])
+        and re.match(r"^\d{4}-\d{2}$", parts[1])
+    ):
+        return {
+            "started_at": parts[0][:19],
+            "month": parts[1],
+            "empty_streak": int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0,
+            "legacy": True,
+        }
+    return None
+
+
+def encode_slice_marker(started_at: str, month: str, empty_streak: int) -> str:
+    return f"{SLICE_MARKER_PREFIX}{started_at[:19]}|{month}|{min(9, max(0, empty_streak))}"
+
+
+def parse_full_marker(raw: str | None) -> datetime | None:
+    """解析顺序全量回填起始时间（F|YYYY-MM-DD HH:MM:SS，兼容旧纯时间戳）。"""
+    if not raw:
+        return None
+    candidate = raw
+    if raw.startswith(FULL_MARKER_PREFIX):
+        candidate = raw[len(FULL_MARKER_PREFIX) :]
+    elif not re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", raw):
+        return None
+    try:
+        return datetime.strptime(candidate[:19].replace("T", " "), FMT_DT)
+    except ValueError:
+        return None
+
+
+def parse_reconcile_marker(raw: str | None) -> tuple[str, int] | None:
+    """解析全量扫描完成但远端统计与本地仍未对齐的标记：R|YYYYMMDDHHMMSS|remote_total。"""
+    if not raw or not raw.startswith("R|"):
+        return None
+    parts = raw.split("|")
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        return parts[1], int(parts[2])
+    return None
+
+
+def _prev_month_ym(ym: str) -> str:
+    try:
+        year, month = (int(p) for p in ym.split("-")[:2])
+    except (ValueError, TypeError):
+        year, month = 2026, 12
+    month -= 1
+    if month < 1:
+        month = 12
+        year -= 1
+    return f"{year:04d}-{month:02d}"
+
+
+def _next_month_start(ym: str) -> str:
+    try:
+        year, month = (int(p) for p in ym.split("-")[:2])
+    except (ValueError, TypeError):
+        year, month = 2026, 12
+    month += 1
+    if month > 12:
+        month = 1
+        year += 1
+    return f"{year:04d}-{month:02d}-01 00:00:00"
+
+
+def is_live_supported(domain: str) -> bool:
+    return domain in UNIT_API_CONFIG_MAP and domain not in LEGACY_SUMMARY_DOMAINS
+
+
+def compute_watermark_diff(
+    *,
+    domain: str,
+    mode: str,
+    record_count: int,
+    remote_total: int | None,
+    doc_count: int | None,
+    backfill_done: bool | None,
+    backfill_next_page: int | None,
+    backfill_started_at: str | None,
+    api_style: str = "",
+    status: str | None = None,
+    last_error: str | None = None,
+    slice_capable: bool = False,
+    slice_range: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """生成服务端统一差异口径，供前端展示并决定同步动作，避免仅按本地/远端行数误判。"""
+    supported = is_live_supported(domain)
+    slice_meta = parse_slice_marker(backfill_started_at)
+    slice_month = str(slice_meta["month"]) if slice_meta else None
+    base = {
+        "live_supported": supported,
+        "current_slice_month": slice_month,
+        "slice_capable": slice_capable,
+        "slice_range_start": slice_range[0] if slice_range else None,
+        "slice_range_end": slice_range[1] if slice_range else None,
+        "diff_rows": None,
+        "recommended_mode": "none",
+    }
+    if not supported:
+        return {
+            **base,
+            "diff_state": "unsupported",
+            "sync_hint": "未配置用友直连 API（或为遗留汇总域），仅保留本地镜像，不执行自动同步",
+        }
+    if mode == "mock":
+        return {
+            **base,
+            "diff_state": "mock",
+            "sync_hint": "当前为 mock 模拟模式，不校验远端差异",
+        }
+    if backfill_done is False:
+        if slice_capable:
+            if slice_month and slice_range:
+                progress_desc = (
+                    f"按月切片 {slice_range[0]}~{slice_range[1]}：当前月份 {slice_month}"
+                )
+            elif slice_month:
+                progress_desc = f"按月切片：当前月份 {slice_month}"
+            else:
+                progress_desc = "需指定切片月份范围或确认首次同步完成（不再自动全量切片）"
+        elif slice_month:
+            progress_desc = f"按月切片续拉：当前月份 {slice_month}"
+        else:
+            next_page = max(1, int(backfill_next_page or 1))
+            progress_desc = f"从第 {next_page} 页续拉（断点续传）"
+        diff_rows = (remote_total - record_count) if remote_total is not None else None
+        if status == "running":
+            return {
+                **base,
+                "diff_state": "backfilling",
+                "diff_rows": diff_rows,
+                "sync_hint": f"正在后台回填（{progress_desc}）",
+                "recommended_mode": "none",
+            }
+        if status == "queued":
+            return {
+                **base,
+                "diff_state": "backfill_queued",
+                "diff_rows": diff_rows,
+                "sync_hint": f"已排队等待后台回填（{progress_desc}）",
+                "recommended_mode": "none",
+            }
+        if status == "failed":
+            err = (last_error or "上次回填中断").strip()[:120]
+            return {
+                **base,
+                "diff_state": "backfill_pending",
+                "diff_rows": diff_rows,
+                "sync_hint": f"历史回填未完成（当前未运行，上次失败：{err}；{progress_desc}）",
+                "recommended_mode": "diff",
+            }
+        return {
+            **base,
+            "diff_state": "backfill_pending",
+            "diff_rows": diff_rows,
+            "sync_hint": (
+                f"历史回填未完成（当前未运行：{progress_desc}）"
+                if slice_capable
+                else f"历史回填未完成（当前未运行，待续拉：{progress_desc}）"
+            ),
+            "recommended_mode": "diff",
+        }
+    doc_expanded = (
+        api_style == "voucher_pager"
+        and remote_total is not None
+        and doc_count is not None
+        and doc_count >= remote_total
+        and record_count >= remote_total
+    )
+    if remote_total is None:
+        return {
+            **base,
+            "diff_state": "incremental_only",
+            "sync_hint": "该接口不返回远端总行数，按水位增量同步（无法做行数差异对账）",
+            "recommended_mode": "incremental",
+        }
+    reconcile_meta = parse_reconcile_marker(backfill_started_at)
+    if (
+        reconcile_meta is not None
+        and record_count != remote_total
+        and reconcile_meta[1] == remote_total
+    ):
+        delta = remote_total - record_count
+        if delta > 0:
+            hint = (
+                f"已完整全量扫描，本地 {record_count} 行仍比远端统计少 {delta} 行"
+                "（疑似远端重复计数/过滤口径差异），无需重复全扫"
+            )
+        else:
+            hint = (
+                f"已确认首次同步完成，本地 {record_count} 行比远端统计多 {abs(delta)} 行"
+                "（疑似历史重复/远端删单口径），后续仅水位增量，无需重复全扫"
+            )
+        return {
+            **base,
+            "diff_state": "count_mismatch",
+            "diff_rows": delta,
+            "sync_hint": hint,
+            "recommended_mode": "none",
+        }
+    if doc_expanded or record_count == remote_total:
+        return {
+            **base,
+            "diff_state": "aligned",
+            "diff_rows": 0,
+            "sync_hint": "本地有效行数已与远端总量对齐",
+        }
+    if record_count < remote_total:
+        missing = remote_total - record_count
+        return {
+            **base,
+            "diff_state": "missing",
+            "diff_rows": missing,
+            "sync_hint": (
+                f"本地少 {missing} 行：先执行水位增量；如需补历史请指定按月切片范围"
+                "（不再自动全量切片）"
+                if slice_capable
+                else f"本地少 {missing} 行：先执行水位增量，仍缺则自动转断点全量补扫"
+            ),
+            "recommended_mode": "diff",
+        }
+    extra = record_count - remote_total
+    return {
+        **base,
+        "diff_state": "extra",
+        "diff_rows": remote_total - record_count,
+        "sync_hint": (
+            f"本地比远端多 {extra} 行（可能远端已删单或历史重复）；"
+            "仅按水位增量同步，如需清理请手动全量对账"
+        ),
+        "recommended_mode": "incremental",
+    }
+
+
+def _flatten_tree_records(items: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+
+    def _walk(arr: list[Any]) -> None:
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            children = item.get("children")
+            out.append({k: v for k, v in item.items() if k != "children"})
+            if isinstance(children, list) and children:
+                _walk(children)
+
+    _walk(items)
+    return out
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def is_background_sync_active(domain: str) -> bool:
+    task = _ACTIVE_SYNC_TASKS.get(domain)
+    return task is not None and not task.done()
+
+
+SYNC_CIRCUIT_BREAKER_DETAIL = "当前环境已熔断用友 API 同步，仅允许只读查询或从生产库回刷数据"
 
 UNIT_DOMAIN_GROUP_MAP: dict[str, tuple[str, str]] = {
     "org_unit": ("org", "业务单元"),
@@ -58,6 +367,273 @@ UNIT_DOMAIN_GROUP_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+# 已实测验证的用友 YonSuite 只读查询网关路径与入参风格
+UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
+    "org_unit": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/orgunit/querytree",
+        "style": "empty",
+    },
+    "org_dept": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/admindept/tree",
+        "style": "external_data",
+    },
+    "org_staff": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/staff/list",
+        "style": "paged",
+    },
+    "org_role": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/role/getTenantRoles",
+        "style": "tree_post",
+        "extra_body": {"systemCode": "diwork"},
+        "uses_tenant_id": True,
+    },
+    "master_project": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/basedoc/project/batchQueryDetail",
+        "style": "paged",
+    },
+    "master_material": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/product/listproductbycondition",
+        "style": "paged",
+    },
+    "master_customer": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/merchant/newlist",
+        "style": "paged",
+    },
+    "master_vendor": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/vendor/queryByPage",
+        "style": "page_pager",
+    },
+    "master_warehouse": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/warehouse/batchQueryDetail",
+        "style": "paged",
+    },
+    "sales_order": {
+        "path": "/iuap-api-gateway/yonbip/sd/voucherorder/list",
+        "style": "paged",
+    },
+    "sales_delivery": {
+        "path": "/iuap-api-gateway/yonbip/sd/voucherdelivery/list",
+        "style": "paged",
+    },
+    "sales_out": {
+        "path": "/iuap-api-gateway/yonbip/scm/salesout/list",
+        "style": "paged",
+    },
+    "sales_invoice": {
+        "path": "/iuap-api-gateway/yonbip/sd/vouchersaleinvoice/list",
+        "style": "paged",
+    },
+    "scm_apply": {
+        "path": "/iuap-api-gateway/yonbip/scm/applyorder/list",
+        "style": "paged",
+    },
+    "scm_purchase_order": {
+        "path": "/iuap-api-gateway/yonbip/scm/purchaseorder/list",
+        "style": "paged",
+    },
+    "scm_arrival": {
+        "path": "/iuap-api-gateway/yonbip/scm/arrivalorder/list",
+        "style": "paged",
+    },
+    "scm_pur_in": {
+        "path": "/iuap-api-gateway/yonbip/scm/purinrecord/list",
+        "style": "paged",
+    },
+    "scm_material_out": {
+        "path": "/iuap-api-gateway/yonbip/scm/materialout/list",
+        "style": "paged",
+    },
+    "scm_product_in": {
+        "path": "/iuap-api-gateway/yonbip/scm/storeprorecord/list",
+        "style": "paged",
+    },
+    "scm_current_stock": {
+        "path": "/iuap-api-gateway/yonbip/scm/stock/QueryCurrentStocksByCondition",
+        "style": "paged",
+    },
+    "scm_pur_invoice": {
+        "path": "/iuap-api-gateway/yonbip/scm/purinvoice/list",
+        "style": "paged",
+    },
+    "mfg_bom": {
+        "path": "/iuap-api-gateway/yonbip/mfg/v1.0/bom/list",
+        "style": "paged",
+        "slice_backfill_by_month": True,
+    },
+    "mfg_sales_forecast": {
+        "path": "/iuap-api-gateway/yonbip/MFC/api/salesForecast/list",
+        "style": "paged",
+    },
+    "mfg_plan_order": {
+        "path": "/iuap-api-gateway/yonbip/mfg/requirementsplanning/getPlanOrderList",
+        "style": "data_paged",
+        "default_org_id": "2346337077946220610",
+    },
+    "mfg_production_order": {
+        "path": "/iuap-api-gateway/yonbip/mfg/productionorder/list",
+        "style": "paged",
+    },
+    "mfg_subcontract_order": {
+        "path": "/iuap-api-gateway/yonbip/mfg/subcontractorder/list",
+        "style": "paged",
+    },
+    "mfg_inspect_order": {
+        "path": "/iuap-api-gateway/yonbip/QMS_QIT/inspectorder/list",
+        "style": "paged",
+    },
+    "fin_ar_event": {
+        "path": "/iuap-api-gateway/yonbip/EFI/arPublicEvent/list",
+        "style": "efi_paged",
+        "slice_backfill_by_month": True,
+    },
+    "fin_collection": {
+        "path": "/iuap-api-gateway/yonbip/EFI/collection/list",
+        "style": "paged",
+    },
+    "fin_ap_event": {
+        "path": "/iuap-api-gateway/yonbip/EFI/apPublicEvent/list",
+        "style": "efi_paged",
+        "slice_backfill_by_month": True,
+    },
+    "fin_payment": {
+        "path": "/iuap-api-gateway/yonbip/EFI/payment/list",
+        "style": "paged",
+    },
+    "fin_gl_voucher": {
+        "path": "/iuap-api-gateway/yonbip/fi/ficloud/openapi/voucher/queryVouchers",
+        "style": "voucher_pager",
+        "accbook_code": "0001",
+    },
+    "fin_inventory_cost": {
+        "path": "/iuap-api-gateway/yonbip/EFI/fieia/queryBalance",
+        "style": "inventory_cost_upstream",
+        "accentity": "2346337077946220610",
+        "accbook": "2354504628299628544",
+        "accpurpose": "2346330721421885729",
+    },
+    "fin_subject_balance": {
+        "path": "/iuap-api-gateway/yonbip/fi/fipub/basedoc/querybd",
+        "style": "paged",
+    },
+}
+
+# 一期遗留汇总镜像域（数据已由 sync_ys_records 对应能力单元承载，不直连 OpenAPI）
+LEGACY_SUMMARY_DOMAINS: dict[str, str] = {
+    "sales_contracts": "已由 sales_order 等能力单元承载",
+    "purchase_orders": "已由 scm_purchase_order 等能力单元承载",
+    "cost_ledgers": "已由 fin_inventory_cost / scm_material_out 承载",
+}
+
+# 下游单元首次同步依赖的上游单元（上游完成并确认首同步后，下游无需反复全量/按月切片）
+UNIT_UPSTREAM_DEPS: dict[str, tuple[str, ...]] = {
+    "mfg_bom": ("sales_order",),
+    "sales_delivery": ("sales_order",),
+    "sales_out": ("sales_delivery", "sales_order"),
+    "sales_invoice": ("sales_out", "sales_order"),
+    "scm_arrival": ("scm_purchase_order",),
+    "scm_pur_in": ("scm_purchase_order",),
+    "scm_material_out": ("mfg_production_order", "scm_purchase_order"),
+    "scm_product_in": ("mfg_production_order",),
+    "mfg_production_order": ("sales_order", "mfg_bom"),
+    "mfg_subcontract_order": ("scm_purchase_order",),
+    "fin_ar_event": ("sales_invoice",),
+    "fin_collection": ("fin_ar_event",),
+    "fin_ap_event": ("scm_pur_invoice", "scm_purchase_order"),
+    "fin_payment": ("fin_ap_event",),
+}
+
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def normalize_slice_range(start_month: str | None, end_month: str | None) -> tuple[str, str] | None:
+    start = (start_month or "").strip()[:7]
+    end = (end_month or "").strip()[:7]
+    if not start and not end:
+        return None
+    if start and not _MONTH_RE.match(start):
+        start = ""
+    if end and not _MONTH_RE.match(end):
+        end = ""
+    if not start and not end:
+        return None
+    if not start:
+        start = end
+    if not end:
+        end = start
+    if start > end:
+        start, end = end, start
+    return start, end
+
+
+def parse_slice_range_extra(raw: str | None) -> tuple[str, str] | None:
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    meta = obj.get("slice_range")
+    if not isinstance(meta, dict):
+        return None
+    return normalize_slice_range(
+        str(meta.get("start") or ""),
+        str(meta.get("end") or ""),
+    )
+
+
+def update_extra_params(
+    raw: str | None,
+    *,
+    slice_range: tuple[str, str] | None = None,
+    clear_slice_range: bool = False,
+) -> str | None:
+    try:
+        obj = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        obj = {}
+    if not isinstance(obj, dict):
+        obj = {}
+    if clear_slice_range:
+        obj.pop("slice_range", None)
+    if slice_range is not None:
+        obj["slice_range"] = {"start": slice_range[0], "end": slice_range[1]}
+    return json.dumps(obj, ensure_ascii=False) if obj else None
+
+
+def is_slice_capable_domain(domain: str) -> bool:
+    cfg = UNIT_API_CONFIG_MAP.get(domain) or {}
+    return bool(cfg.get("slice_backfill_by_month")) and str(cfg.get("style") or "") in (
+        "paged",
+        "efi_paged",
+    )
+
+
+def _later_cursor(existing: str | None, candidate: str) -> str:
+    if existing and existing >= candidate:
+        return existing
+    return candidate
+
+
+async def _upstream_completed(db: AsyncSession, domain: str) -> bool:
+    deps = UNIT_UPSTREAM_DEPS.get(domain)
+    if not deps:
+        return True
+    rows = (
+        (
+            await db.execute(
+                text("SELECT id, backfill_done FROM sync_ys_unit_configs WHERE id = ANY(:deps)"),
+                {"deps": list(deps)},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    done_map = {str(r["id"]): bool(r["backfill_done"]) for r in rows}
+    return all(done_map.get(dep, False) for dep in deps)
+
+
 def utc_now_naive() -> datetime:
     """PG timestamp(3) without time zone 统一写入 UTC 无时区时间戳。"""
     return datetime.now(UTC).replace(tzinfo=None)
@@ -79,8 +655,167 @@ def resolve_unit_meta(domain: str) -> tuple[str, str]:
     return (prefix, domain)
 
 
+def _first_non_empty(item: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        val = item.get(k)
+        if val is None or isinstance(val, (dict, list)):
+            continue
+        # 用友部分接口将行号返回为浮点数（10.0），统一归一为整数字符串，与 NocoBase 存量行键（::10）保持一致，
+        # 避免同一明细行被写成 ::10 与 ::10.0 两行导致“本地多于远端”。
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)
+        s = str(val).strip()
+        if s:
+            return s
+    return ""
+
+
+def to_cst_str(dt_utc: datetime) -> str:
+    """UTC naive 时间转换为用友 pubts 使用的北京时间字符串。"""
+    return (dt_utc + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _build_unit_row_identity(
+    domain: str, item: dict[str, Any], fallback_id: str
+) -> tuple[str, str, str]:
+    """严格对齐原 NocoBase ys-catalog 各业务单元的主单键与明细行键规则，消除重复插行与多行折叠。"""
+    if domain == "mfg_bom":
+        doc_id = _first_non_empty(item, ("id", "bomId", "BomComponent_bomId")) or fallback_id
+        line_id = _first_non_empty(item, ("BomComponent_id", "bomComponentId", "lineno"))
+    elif domain in ("mfg_production_order", "mfg_subcontract_order"):
+        doc_id = _first_non_empty(item, ("id", "OrderProduct_orderId")) or fallback_id
+        line_id = _first_non_empty(item, ("orderProduct_id", "uniquekey", "lineno"))
+    elif domain == "mfg_sales_forecast":
+        doc_id = _first_non_empty(item, ("id",)) or fallback_id
+        line_id = _first_non_empty(item, ("salesForecastDetailId", "lineno"))
+    elif domain == "sales_delivery":
+        doc_id = _first_non_empty(item, ("deliveryId", "id")) or fallback_id
+        line_id = _first_non_empty(item, ("orderDetailIdKey", "deliveryDetailId", "lineno"))
+    elif domain == "sales_order":
+        doc_id = _first_non_empty(item, ("orderId", "id")) or fallback_id
+        line_id = _first_non_empty(item, ("idKey", "orderDetailIdKey", "orderDetailId", "lineno"))
+    elif domain == "scm_pur_in":
+        doc_id = _first_non_empty(item, ("id", "mainid")) or fallback_id
+        line_id = _first_non_empty(
+            item, ("purInRecordsDefineCharacter__id", "purInRecords_id", "lineno")
+        )
+    elif domain == "scm_purchase_order":
+        doc_id = _first_non_empty(item, ("id", "mainid")) or fallback_id
+        line_id = _first_non_empty(item, ("purchaseOrders_id", "lineno"))
+    elif domain == "scm_material_out":
+        doc_id = _first_non_empty(item, ("id", "mainid")) or fallback_id
+        line_id = _first_non_empty(
+            item, ("materialOutsDefineCharacter__id", "materialOuts_id", "lineno")
+        )
+    elif domain in (
+        "sales_invoice",
+        "sales_out",
+        "scm_apply",
+        "scm_arrival",
+        "scm_product_in",
+        "scm_pur_invoice",
+    ):
+        doc_id = _first_non_empty(item, ("id", "mainid")) or fallback_id
+        line_id = _first_non_empty(item, ("lineno", "upLineno", "firstlineno", "rowno"))
+    elif domain in ("fin_ap_event", "fin_ar_event"):
+        # 对齐 NocoBase：主单 id + 孙表分录 id（同一事务单多条分录各占一行）
+        doc_id = _first_non_empty(item, ("id", "headerId")) or fallback_id
+        line_id = _first_non_empty(item, ("bodyItem_grandsonItem_id", "bodyItem_id", "bodyItemId"))
+    elif domain in ("fin_payment", "fin_collection"):
+        # 对齐 NocoBase：主单 id + 表体 bodyItem_id（远端 recordCount 按表体行计数）
+        doc_id = _first_non_empty(item, ("id", "headerId")) or fallback_id
+        line_id = _first_non_empty(item, ("bodyItem_id", "bodyItemId"))
+    elif domain == "fin_gl_voucher":
+        head = item.get("head") or item.get("header") or {}
+        line = item.get("line") or {}
+        if not isinstance(head, dict):
+            head = {}
+        if not isinstance(line, dict):
+            line = {}
+        doc_id = (
+            _first_non_empty(head, ("id",))
+            or _first_non_empty(item, ("id", "voucherId"))
+            or fallback_id
+        )
+        line_id = _first_non_empty(line, ("id",)) or _first_non_empty(
+            item, ("detailId", "entryId", "recordId", "rowno")
+        )
+    else:
+        doc_id = _first_non_empty(item, ("id", "orgid", "roleCode")) or fallback_id
+        line_id = ""
+
+    row_uid = f"{doc_id}::{line_id}" if line_id else f"{doc_id}::L1"
+    return row_uid, doc_id, line_id
+
+
+async def _reserve_global_rate_slot(min_interval: float) -> float:
+    """跨进程/多任务全局原子时间槽：返回需要等待的秒数，确保所有同步任务合计不超 QPS。"""
+    try:
+        async with MainSessionLocal() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            """
+                        INSERT INTO sync_ys_rate_limit (id, next_allowed_at, updated_at)
+                        VALUES (
+                            'global',
+                            (clock_timestamp() AT TIME ZONE 'UTC')
+                                + make_interval(secs => :interval),
+                            (clock_timestamp() AT TIME ZONE 'UTC')
+                        )
+                        ON CONFLICT (id) DO UPDATE SET
+                            next_allowed_at = GREATEST(
+                                sync_ys_rate_limit.next_allowed_at,
+                                (clock_timestamp() AT TIME ZONE 'UTC')
+                            ) + make_interval(secs => :interval),
+                            updated_at = (clock_timestamp() AT TIME ZONE 'UTC')
+                        RETURNING EXTRACT(EPOCH FROM (
+                            next_allowed_at
+                            - make_interval(secs => :interval)
+                            - (clock_timestamp() AT TIME ZONE 'UTC')
+                        )) AS wait_sec
+                        """
+                        ),
+                        {"interval": float(min_interval)},
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            await session.commit()
+            return max(0.0, float(row["wait_sec"] or 0.0))
+    except Exception:
+        logger.warning("全局限流槽位读写失败，降级为本地串行间隔保护", exc_info=True)
+        return float(min_interval)
+
+
+async def _penalize_global_rate_slot(penalty_seconds: float) -> None:
+    """429 / 310504 等限流信号触发全局冷却，避免多任务轮番撞限流。"""
+    try:
+        async with MainSessionLocal() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE sync_ys_rate_limit
+                    SET next_allowed_at = GREATEST(
+                            next_allowed_at,
+                            (clock_timestamp() AT TIME ZONE 'UTC')
+                                + make_interval(secs => :penalty)
+                        ),
+                        updated_at = (clock_timestamp() AT TIME ZONE 'UTC')
+                    WHERE id = 'global'
+                    """
+                ),
+                {"penalty": float(max(0.0, penalty_seconds))},
+            )
+            await session.commit()
+    except Exception:
+        logger.warning("全局限流冷却写入失败", exc_info=True)
+
+
 class AsyncQpsLimiter:
-    """异步 QPS 限流器（并发信号量 + 最小请求时间间隔控制）。"""
+    """异步 QPS 限流器（支持进程内串行与 PG 全局时间槽两种模式）。"""
 
     def __init__(
         self,
@@ -88,17 +823,27 @@ class AsyncQpsLimiter:
         *,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        db_global: bool = False,
     ) -> None:
         self.qps_limit = max(1, int(qps_limit))
-        self._min_interval = 1.0 / self.qps_limit
+        # 当配置为 1 req/s（对应单接口免费标准 60 次/分钟）时，采用 1.1s 间隔（≈54 次/分钟），
+        # 预留 10% 安全余量保障白天业务系统正常调用不触发用友 429 限流惩罚。
+        self._min_interval = 1.1 if self.qps_limit == 1 else (1.0 / self.qps_limit)
         self._semaphore = asyncio.Semaphore(self.qps_limit)
         self._lock = asyncio.Lock()
         self._last_acquire = 0.0
         self._clock = clock_fn
         self._sleep = sleep_fn
+        self._db_global = db_global
         self.sleep_calls: list[float] = []
 
     async def acquire(self) -> None:
+        if self._db_global:
+            wait_sec = await _reserve_global_rate_slot(self._min_interval)
+            if wait_sec > 0:
+                self.sleep_calls.append(wait_sec)
+                await self._sleep(wait_sec)
+            return
         async with self._lock:
             now = self._clock()
             if self._last_acquire > 0:
@@ -109,6 +854,12 @@ class AsyncQpsLimiter:
                     await self._sleep(wait_sec)
                     now = self._clock()
             self._last_acquire = now
+
+    async def penalize_global(self, delay_seconds: float) -> bool:
+        if not self._db_global:
+            return False
+        await _penalize_global_rate_slot(delay_seconds)
+        return True
 
     async def run(self, coro_factory: Callable[[], Awaitable[Any]]) -> Any:
         async with self._semaphore:
@@ -156,7 +907,7 @@ class YonSuiteTokenManager:
 
             ts = str(int(time.time() * 1000))
             sign = self._build_signature(settings.YS_APP_KEY, settings.YS_APP_SECRET, ts)
-            url = f"{settings.YS_BASE_URL.rstrip('/')}/open-auth/selfAppAuth/getAccessToken"
+            url = f"{settings.YS_BASE_URL.rstrip('/')}/iuap-api-auth/open-auth/selfAppAuth/getAccessToken"
             resp = await client.get(
                 url,
                 params={
@@ -185,10 +936,11 @@ async def request_with_retry(
     limiter: AsyncQpsLimiter | None = None,
     max_retries: int = 3,
     base_backoff: float = 0.5,
+    retry_codes: set[str] | None = None,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     **kwargs: Any,
 ) -> httpx.Response:
-    """带 QPS 限流与 HTTP 429/5xx/网络异常指数退避重试的只读请求封装。"""
+    """带 QPS 限流与 HTTP 429/5xx/310504/网络异常指数退避重试的只读请求封装。"""
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
@@ -199,14 +951,30 @@ async def request_with_retry(
             else:
                 resp = await client.request(method, url, **kwargs)
 
-            if (resp.status_code == 429 or 500 <= resp.status_code < 600) and attempt < max_retries:
+            retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
+            if not retryable and retry_codes:
+                try:
+                    body_json = resp.json()
+                except Exception:  # noqa: BLE001
+                    body_json = None
+                if isinstance(body_json, dict) and str(body_json.get("code") or "") in retry_codes:
+                    retryable = True
+
+            if retryable and attempt < max_retries:
                 retry_after = resp.headers.get("Retry-After")
                 delay = (
                     float(retry_after)
                     if retry_after and retry_after.replace(".", "", 1).isdigit()
                     else base_backoff * (2**attempt)
                 )
-                await sleep_fn(delay)
+                delay = min(delay, 60.0)
+                penalized = False
+                if limiter is not None:
+                    penalize = getattr(limiter, "penalize_global", None)
+                    if penalize is not None:
+                        penalized = bool(await penalize(delay))
+                if not penalized:
+                    await sleep_fn(delay)
                 continue
             resp.raise_for_status()
             return resp
@@ -253,11 +1021,14 @@ class YsMirrorSyncRunner:
         cursor: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
+        pubts_start: str | None = None,
+        pubts_end_lt: str | None = None,
+        db: AsyncSession | None = None,
     ) -> dict[str, Any]:
         if self.mode == "mock":
             # Mock 模式严禁发起任何外网请求
             now_str = utc_now_naive().strftime("%Y-%m-%d %H:%M:%S")
-            doc_date = (start_time or now_str)[:10]
+            doc_date = (start_time or pubts_start or now_str)[:10]
             records = [
                 {
                     "row_uid": f"mock::{domain}::p{page}::1",
@@ -293,6 +1064,9 @@ class YsMirrorSyncRunner:
                 "records": records,
                 "has_more": False,
                 "cursor": now_str,
+                "remote_total": None,
+                "page_count": 1,
+                "remote_page_size": page_size,
                 "mode": "mock",
             }
 
@@ -300,42 +1074,382 @@ class YsMirrorSyncRunner:
             raise RuntimeError("Live 模式必须提供有效的 httpx.AsyncClient")
         token = await self.token_manager.get_token(client, mode=self.mode)
         base = settings.YS_BASE_URL.rstrip("/")
-        url = f"{base}/iuap-api-gateway/yonbip/digitalModel/{domain}/list"
-        payload: dict[str, Any] = {
-            "pageIndex": page,
-            "pageSize": page_size,
-        }
-        if cursor:
-            payload["pubts"] = cursor
-        if start_time:
-            payload["startTime"] = start_time
-        if end_time:
-            payload["endTime"] = end_time
+        api_cfg = UNIT_API_CONFIG_MAP.get(domain)
+        if api_cfg is None:
+            raise RuntimeError(
+                f"同步单元 {domain} 尚未配置用友 OpenAPI 路径映射，暂不支持直接 live 拉取"
+            )
+
+        url = f"{base}{api_cfg['path']}"
+        style = str(api_cfg.get("style", "paged"))
+        extra_body = api_cfg.get("extra_body")
+        base_payload: dict[str, Any] = dict(extra_body) if isinstance(extra_body, dict) else {}
+        if api_cfg.get("uses_tenant_id") and settings.YS_TENANT_ID:
+            base_payload["tenantId"] = settings.YS_TENANT_ID
+
+        stock_rows: list[Any] = []
+        if style == "empty":
+            payload: dict[str, Any] = {**base_payload}
+        elif style == "external_data":
+            payload = {**base_payload, "externalData": {}}
+        elif style == "tree_post":
+            payload = {**base_payload}
+        elif style == "data_paged":
+            now_date = (utc_now_naive() + timedelta(hours=8)).strftime("%Y-%m-%d")
+            start_date = (
+                start_time[:10]
+                if start_time
+                else (cursor[:10] if cursor and len(cursor) >= 10 else "2025-01-01")
+            )
+            inner: dict[str, Any] = {
+                "orgId": str(api_cfg.get("default_org_id") or "2346337077946220610"),
+                "startDate": start_date,
+                "endDate": (end_time[:10] if end_time else now_date),
+                "pageIndex": page,
+                "pageSize": page_size,
+            }
+            payload = {**base_payload, "data": inner}
+        elif style == "voucher_pager":
+            payload = {
+                **base_payload,
+                "accbookCode": str(api_cfg.get("accbook_code") or "0001"),
+                "pager": {"pageIndex": page, "pageSize": page_size},
+            }
+        elif style == "efi_paged":
+            now_cst = utc_now_naive() + timedelta(hours=8)
+            if pubts_start and pubts_end_lt:
+                try:
+                    end_exclusive = datetime.strptime(pubts_end_lt[:19], FMT_DT)
+                    range_end = (end_exclusive - timedelta(seconds=1)).strftime(FMT_DT)
+                except ValueError:
+                    range_end = pubts_end_lt
+                range_start = pubts_start
+            else:
+                # 增量时以水位下界起拉；全量时覆盖全部历史（不再只拉最近 30 天导致永远追不平）
+                range_start = start_time or cursor or "2000-01-01 00:00:00"
+                range_end = end_time or now_cst.strftime("%Y-%m-%d 23:59:59")
+            payload = {
+                **base_payload,
+                "pageIndex": page,
+                "pageSize": page_size,
+                "pubts": f"{range_start}~{range_end}",
+            }
+        elif style == "inventory_cost_upstream":
+            if db is None:
+                raise RuntimeError("fin_inventory_cost 需结合上游 scm_current_stock 批次查询")
+            offset = (page - 1) * page_size
+            stock_rows = (
+                (
+                    await db.execute(
+                        text(
+                            """
+                        SELECT raw_payload FROM sync_ys_records
+                        WHERE unit_key = 'scm_current_stock'
+                          AND is_mock = false
+                          AND COALESCE(status, '') <> 'DELETED'
+                        ORDER BY id ASC
+                        LIMIT :lim OFFSET :off
+                        """
+                        ),
+                        {"lim": page_size, "off": offset},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not stock_rows:
+                return {
+                    "page": page,
+                    "records": [],
+                    "has_more": False,
+                    "cursor": cursor,
+                    "remote_total": None,
+                    "page_count": None,
+                    "remote_page_size": page_size,
+                    "mode": "live",
+                }
+            accentity = str(api_cfg.get("accentity") or "2346337077946220610")
+            accbook = str(api_cfg.get("accbook") or "2354504628299628544")
+            accpurpose = str(api_cfg.get("accpurpose") or "2346330721421885729")
+            batch_params: list[dict[str, Any]] = []
+            for raw in stock_rows:
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                mat_id = obj.get("product") or obj.get("materialId")
+                if not mat_id:
+                    continue
+                entry: dict[str, Any] = {
+                    "accBook": accbook,
+                    "accpurpose": accpurpose,
+                    "stockOrg": str(obj.get("org") or accentity),
+                    "materialId": str(mat_id),
+                }
+                if obj.get("warehouse"):
+                    entry["warehouse"] = str(obj["warehouse"])
+                if obj.get("batchno"):
+                    entry["batchNo"] = str(obj["batchno"])
+                batch_params.append(entry)
+            if not batch_params:
+                return {
+                    "page": page,
+                    "records": [],
+                    "has_more": len(stock_rows) >= page_size,
+                    "cursor": cursor,
+                    "remote_total": None,
+                    "page_count": None,
+                    "remote_page_size": page_size,
+                    "mode": "live",
+                }
+            payload = {
+                "dataType": 0,
+                "accentity": accentity,
+                "date": (
+                    end_time[:10]
+                    if end_time
+                    else (utc_now_naive() + timedelta(hours=8)).strftime("%Y-%m-%d")
+                ),
+                "params": batch_params,
+            }
+        elif style == "page_pager":
+            payload = {
+                **base_payload,
+                "page": {"pageIndex": page, "pageSize": page_size},
+            }
+            if pubts_start and pubts_end_lt:
+                payload["simpleVOs"] = [
+                    {"field": "pubts", "op": "egt", "value1": pubts_start},
+                    {"field": "pubts", "op": "lt", "value1": pubts_end_lt},
+                ]
+            elif cursor and len(cursor) >= 10:
+                payload["simpleVOs"] = [{"field": "pubts", "op": "egt", "value1": cursor}]
+            if start_time:
+                payload["startTime"] = start_time
+            if end_time:
+                payload["endTime"] = end_time
+        else:
+            payload = {
+                **base_payload,
+                "pageIndex": page,
+                "pageSize": page_size,
+            }
+            if pubts_start and pubts_end_lt:
+                payload["simpleVOs"] = [
+                    {"field": "pubts", "op": "egt", "value1": pubts_start},
+                    {"field": "pubts", "op": "lt", "value1": pubts_end_lt},
+                ]
+            elif cursor and len(cursor) >= 10:
+                payload["simpleVOs"] = [{"field": "pubts", "op": "egt", "value1": cursor}]
+            if start_time:
+                payload["startTime"] = start_time
+            if end_time:
+                payload["endTime"] = end_time
 
         resp = await request_with_retry(
             client,
             "POST",
             url,
             limiter=self.limiter,
+            max_retries=4,
+            base_backoff=1.0,
+            retry_codes={"310504"},
             sleep_fn=self._sleep,
             params={"access_token": token},
             json=payload,
         )
         body = resp.json()
-        data_obj = body.get("data") or {}
-        raw_list = data_obj.get("recordList") or data_obj.get("list") or []
-        total_pages = int(data_obj.get("pageCount") or 1)
+        resp_code = str(body.get("code") or "")
+        if resp_code and resp_code not in ("200", "00000"):
+            raise RuntimeError(
+                f"用友接口返回业务错误 [{resp_code}]: {redact_sensitive(body.get('message') or '') or 'unknown error'}"
+            )
+
+        data_obj = body.get("data")
+        remote_total: int | None = None
+        remote_page_size = 0
+        page_count: int | None = None
+        fetched_item_count = 0
+
+        if style == "inventory_cost_upstream":
+            raw_list: list[Any] = []
+            if isinstance(data_obj, dict):
+                outer_list = data_obj.get("dataList") or []
+                for grp in outer_list:
+                    if not isinstance(grp, dict):
+                        continue
+                    inner_items = grp.get("dataList") or []
+                    if inner_items:
+                        for sub in inner_items:
+                            if isinstance(sub, dict):
+                                merged = {**grp, **sub}
+                                merged.pop("dataList", None)
+                                raw_list.append(merged)
+                    else:
+                        raw_list.append(grp)
+            fetched_item_count = len(raw_list)
+        elif isinstance(data_obj, list):
+            raw_list = (
+                _flatten_tree_records(data_obj)
+                if style in ("empty", "external_data", "tree_post")
+                else data_obj
+            )
+            fetched_item_count = len(raw_list)
+        elif isinstance(data_obj, dict):
+            raw_list = []
+            if style == "voucher_pager":
+                candidate = (
+                    data_obj.get("recordList") or data_obj.get("list") or data_obj.get("data")
+                )
+                if isinstance(candidate, list):
+                    raw_list = candidate
+            else:
+                for key in ("recordList", "list", "rows", "content", "records", "details"):
+                    candidate = data_obj.get(key)
+                    if isinstance(candidate, list):
+                        raw_list = candidate
+                        break
+                if not raw_list and isinstance(data_obj.get("data"), list):
+                    raw_list = data_obj["data"]
+                if raw_list and style in ("empty", "external_data", "tree_post"):
+                    raw_list = _flatten_tree_records(raw_list)
+            fetched_item_count = len(raw_list)
+
+            raw_total = (
+                data_obj.get("recordCount")
+                if data_obj.get("recordCount") is not None
+                else data_obj.get("totalCount")
+                if data_obj.get("totalCount") is not None
+                else data_obj.get("total")
+            )
+            remote_page_size = _as_int(data_obj.get("pageSize")) or 0
+            raw_page_count = _as_int(data_obj.get("pageCount"))
+            is_filtered = bool(cursor or start_time or end_time or pubts_start or pubts_end_lt)
+            total_int = _as_int(raw_total)
+            if raw_page_count is not None and raw_page_count > 0:
+                page_count = raw_page_count
+            elif total_int is not None and total_int > 0:
+                ps = remote_page_size or page_size
+                if ps > 0:
+                    page_count = max(1, (total_int + ps - 1) // ps)
+            remote_total = total_int if (total_int is not None and not is_filtered) else None
+        else:
+            raw_list = []
+            fetched_item_count = 0
+
+        # 总账凭证：按分录展开为独立行（与 NocoBase head/line 存量结构一致）
+        if style == "voucher_pager":
+            expanded: list[dict[str, Any]] = []
+            for v in raw_list:
+                if not isinstance(v, dict):
+                    continue
+                head = v.get("header") or v.get("head") or {}
+                body_items = v.get("body") or []
+                lines = (
+                    [b for b in body_items if isinstance(b, dict)]
+                    if isinstance(body_items, list)
+                    else []
+                )
+                for ln in lines or [{}]:
+                    expanded.append({"head": head, "line": ln})
+            raw_list = expanded
+
         normalized: list[dict[str, Any]] = []
         now_str = utc_now_naive().strftime("%Y-%m-%d %H:%M:%S")
         for idx, item in enumerate(raw_list):
-            row_id = str(item.get("id") or f"{domain}-{page}-{idx}")
+            if not isinstance(item, dict):
+                continue
+            if style == "inventory_cost_upstream":
+                mat_id = str(item.get("materialId") or item.get("productCode") or "").strip()
+                wh_id = str(item.get("warehouse") or item.get("warehouseCode") or "").strip()
+                batch_code = str(item.get("batchCode") or item.get("batchNo") or "").strip()
+                doc_id = batch_code or (
+                    f"{mat_id}-{wh_id}" if (mat_id or wh_id) else f"{domain}-{page}-{idx}"
+                )
+                line_id = wh_id or "L1"
+                row_uid = (
+                    f"{mat_id}::{wh_id}::{batch_code}" if batch_code else f"{doc_id}::{line_id}"
+                )
+                doc_code = batch_code or str(item.get("productCode") or doc_id)
+                qty_val = float(item.get("num") or item.get("qty") or 0.0)
+                amt_val = float(item.get("money") or item.get("amount") or 0.0)
+                normalized.append(
+                    {
+                        "row_uid": row_uid,
+                        "doc_id": doc_id,
+                        "line_id": line_id,
+                        "doc_code": doc_code,
+                        "doc_date": str(item.get("date") or now_str[:10])[:32],
+                        "pubts": now_str,
+                        "status": "SYNCED",
+                        "org_name": None,
+                        "partner_name": None,
+                        "project_code": None,
+                        "owner_name": None,
+                        "material_code": str(item.get("productCode") or mat_id)[:128] or None,
+                        "material_name": str(item.get("productName") or "")[:255] or None,
+                        "qty": qty_val,
+                        "amount": amt_val,
+                        "raw_payload": json.dumps(item, ensure_ascii=False),
+                    }
+                )
+                continue
+
+            row_uid, doc_id, line_id = _build_unit_row_identity(
+                domain, item, f"{domain}-{page}-{idx}"
+            )
+            if style == "voucher_pager":
+                head = item.get("head") or {}
+                doc_code_val = str(
+                    head.get("displaybillcode")
+                    or head.get("code")
+                    or head.get("billcode")
+                    or doc_id
+                )
+            elif domain == "org_role":
+                doc_code_val = str(
+                    item.get("roleCode") or item.get("code") or item.get("userCode") or doc_id
+                )
+            elif domain == "mfg_bom":
+                doc_code_val = str(
+                    item.get("productCode") or item.get("code") or item.get("wbsCode") or doc_id
+                )
+            else:
+                doc_code_val = str(item.get("code") or doc_id)
+            material_name_raw = (
+                (
+                    item.get("roleName")
+                    or item.get("userName")
+                    or item.get("product_cName")
+                    or item.get("materialName")
+                    or ""
+                )
+                if domain == "org_role"
+                else (
+                    item.get("product_cName")
+                    or item.get("productName")
+                    or item.get("skuName")
+                    or item.get("bomComponent_productName")
+                    or item.get("OrderProduct_productName")
+                    or item.get("materialName")
+                    or ""
+                )
+            )
             normalized.append(
                 {
-                    "row_uid": row_id,
-                    "doc_id": str(item.get("id") or ""),
-                    "line_id": str(item.get("lineId") or item.get("detailId") or ""),
-                    "doc_code": str(item.get("code") or row_id),
-                    "doc_date": str(item.get("vouchdate") or item.get("docDate") or "")[:32]
+                    "row_uid": row_uid,
+                    "doc_id": doc_id,
+                    "line_id": line_id,
+                    "doc_code": doc_code_val,
+                    "doc_date": str(
+                        item.get("vouchdate")
+                        or item.get("docDate")
+                        or item.get("auditTime")
+                        or item.get("createTime")
+                        or ""
+                    )[:32]
                     or None,
                     "pubts": str(item.get("pubts") or now_str)[:32],
                     "status": str(item.get("status") or item.get("verifystate") or "")[:64] or None,
@@ -344,39 +1458,129 @@ class YsMirrorSyncRunner:
                     "partner_name": str(
                         item.get("agentId_name")
                         or item.get("vendor_name")
+                        or item.get("invoiceVendor_name")
                         or item.get("partnerName")
                         or ""
                     )[:200]
                     or None,
-                    "project_code": str(item.get("project_code") or item.get("projectCode") or "")[
-                        :128
-                    ]
+                    "project_code": str(
+                        item.get("project_code")
+                        or item.get("projectCode")
+                        or item.get("projectId_code")
+                        or item.get("purchaseOrders_project_code")
+                        or item.get("OrderProduct_projectCode")
+                        or item.get("wbsCode")
+                        or item.get("OrderProduct_wbsCode")
+                        or ""
+                    )[:128]
                     or None,
-                    "owner_name": str(item.get("corpContact_name") or item.get("ownerName") or "")[
-                        :100
-                    ]
+                    "owner_name": str(
+                        item.get("corpContact_name")
+                        or item.get("corpContactUserName")
+                        or item.get("ownerName")
+                        or item.get("creator")
+                        or ""
+                    )[:100]
                     or None,
-                    "material_code": str(item.get("product_cCode") or item.get("materialCode") or "")[
-                        :128
-                    ]
+                    "material_code": str(
+                        item.get("product_cCode")
+                        or item.get("productCode")
+                        or item.get("skuCode")
+                        or item.get("bomComponent_productCode")
+                        or item.get("OrderProduct_productCode")
+                        or item.get("materialCode")
+                        or ""
+                    )[:128]
                     or None,
-                    "material_name": str(item.get("product_cName") or item.get("materialName") or "")[
-                        :255
-                    ]
-                    or None,
-                    "qty": float(item.get("qty") or item.get("subQty") or 0.0),
-                    "amount": float(item.get("natMoney") or item.get("amount") or 0.0),
+                    "material_name": str(material_name_raw)[:255] or None,
+                    "qty": float(
+                        item.get("qty")
+                        or item.get("subQty")
+                        or item.get("BomComponent_quantity")
+                        or item.get("OrderProduct_quantity")
+                        or 0.0
+                    ),
+                    "amount": float(
+                        item.get("natMoney")
+                        or item.get("oriSum")
+                        or item.get("payMoney")
+                        or item.get("listOriSum")
+                        or item.get("amount")
+                        or 0.0
+                    ),
                     "raw_payload": json.dumps(item, ensure_ascii=False),
                 }
             )
         next_cursor = normalized[-1]["pubts"] if normalized else (cursor or now_str)
+        if style in ("empty", "external_data", "tree_post"):
+            has_more = False
+        elif style == "inventory_cost_upstream":
+            has_more = len(stock_rows) >= page_size
+        elif page_count is not None:
+            has_more = page < page_count and len(normalized) > 0
+        else:
+            effective_ps = remote_page_size or page_size
+            has_more = fetched_item_count >= effective_ps and len(normalized) > 0
         return {
             "page": page,
             "records": normalized,
-            "has_more": page < total_pages and len(normalized) > 0,
+            "has_more": has_more,
             "cursor": next_cursor,
+            "remote_total": remote_total,
+            "page_count": page_count,
+            "remote_page_size": remote_page_size,
             "mode": "live",
         }
+
+    async def probe_remote_total(self, client: httpx.AsyncClient | None, domain: str) -> int | None:
+        """以 pageSize=1 的不带过滤请求获取远端真实总行数（单次请求，失败时返回 None 不影响同步）。"""
+        if self.mode != "live" or client is None:
+            return None
+        api_cfg = UNIT_API_CONFIG_MAP.get(domain) or {}
+        style = str(api_cfg.get("style", "paged"))
+        if style not in ("paged", "efi_paged", "page_pager"):
+            return None
+        try:
+            token = await self.token_manager.get_token(client, mode=self.mode)
+            url = f"{settings.YS_BASE_URL.rstrip('/')}{api_cfg['path']}"
+            extra_body = api_cfg.get("extra_body")
+            payload: dict[str, Any] = dict(extra_body) if isinstance(extra_body, dict) else {}
+            if api_cfg.get("uses_tenant_id") and settings.YS_TENANT_ID:
+                payload["tenantId"] = settings.YS_TENANT_ID
+            if style == "page_pager":
+                payload["page"] = {"pageIndex": 1, "pageSize": 1}
+            else:
+                payload["pageIndex"] = 1
+                payload["pageSize"] = 1
+            if style == "efi_paged":
+                now_cst = utc_now_naive() + timedelta(hours=8)
+                payload["pubts"] = f"2000-01-01 00:00:00~{now_cst.strftime('%Y-%m-%d 23:59:59')}"
+            resp = await request_with_retry(
+                client,
+                "POST",
+                url,
+                limiter=self.limiter,
+                max_retries=3,
+                base_backoff=1.0,
+                retry_codes={"310504"},
+                sleep_fn=self._sleep,
+                params={"access_token": token},
+                json=payload,
+            )
+            data_obj = resp.json().get("data")
+            if not isinstance(data_obj, dict):
+                return None
+            for key in ("recordCount", "totalCount", "total"):
+                val = _as_int(data_obj.get(key))
+                if val is not None:
+                    return val
+        except Exception as exc:  # noqa: BLE001  探测失败不得中断已完成的增量落库
+            logger.warning(
+                "probe remote total failed for %s: %s",
+                domain,
+                redact_sensitive(str(exc)),
+            )
+        return None
 
     async def run_unit_sync(
         self,
@@ -388,207 +1592,1519 @@ class YsMirrorSyncRunner:
         end_time: str | None = None,
         max_pages: int | None = None,
         operator_id: str | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        slice_start_month: str | None = None,
+        slice_end_month: str | None = None,
     ) -> dict[str, Any]:
-        """执行单域同步（带环境级硬熔断、水位线幂等 Upsert 与日志落库）。"""
+        """执行单域同步：跨进程域级互斥锁 + 断点续拉 + 差异驱动策略。"""
         assert_sync_enabled()
+        if self.mode != "live":
+            return await self._run_unit_sync_core(
+                db,
+                domain=domain,
+                sync_strategy=sync_strategy,
+                start_time=start_time,
+                end_time=end_time,
+                max_pages=max_pages,
+                operator_id=operator_id,
+                should_stop=should_stop,
+                slice_start_month=slice_start_month,
+                slice_end_month=slice_end_month,
+            )
 
+        k1 = zlib.crc32(f"ys-sync:{domain}".encode()) & 0x7FFFFFFF
+        k2 = 0x5953
+        # 必须使用显式 Connection 持有会话级 advisory lock：
+        # Session.commit() 会把连接归还连接池，随后 unlock 可能落到另一条连接上导致锁永久泄漏。
+        async with main_engine.connect() as lock_conn:
+            acquired = bool(
+                (
+                    await lock_conn.execute(
+                        text("SELECT pg_try_advisory_lock(:k1, :k2)"),
+                        {"k1": k1, "k2": k2},
+                    )
+                ).scalar()
+            )
+            await lock_conn.commit()
+            if not acquired:
+                current_now = utc_now_naive()
+                skip_batch_no = (
+                    f"YS-{current_now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+                )
+                return {
+                    "domain": domain,
+                    "mode": self.mode,
+                    "sync_strategy": sync_strategy,
+                    "synced_pages": 0,
+                    "fetched_rows": 0,
+                    "upserted_rows": 0,
+                    "has_more": True,
+                    "local_total": 0,
+                    "remote_total": None,
+                    "batch_no": skip_batch_no,
+                    "status": "running",
+                    "message": f"[{self.mode}] {domain} 正在由其他任务同步中，已跳过重复触发",
+                }
+            try:
+                return await self._run_unit_sync_core(
+                    db,
+                    domain=domain,
+                    sync_strategy=sync_strategy,
+                    start_time=start_time,
+                    end_time=end_time,
+                    max_pages=max_pages,
+                    operator_id=operator_id,
+                    should_stop=should_stop,
+                    slice_start_month=slice_start_month,
+                    slice_end_month=slice_end_month,
+                )
+            finally:
+                try:
+                    await lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:k1, :k2)"),
+                        {"k1": k1, "k2": k2},
+                    )
+                    await lock_conn.commit()
+                except Exception:
+                    logger.warning("释放域级同步锁失败: %s", domain, exc_info=True)
+
+    async def _run_unit_sync_core(
+        self,
+        db: AsyncSession,
+        *,
+        domain: str,
+        sync_strategy: str = "incremental",
+        start_time: str | None = None,
+        end_time: str | None = None,
+        max_pages: int | None = None,
+        operator_id: str | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        slice_start_month: str | None = None,
+        slice_end_month: str | None = None,
+    ) -> dict[str, Any]:
         started = time.monotonic()
         now = utc_now_naive()
         domain_group, domain_title = resolve_unit_meta(domain)
-        page_limit = min(max_pages or self.max_pages, max(1, settings.YS_SYNC_MAX_PAGES))
+        mode = self.mode
+        is_live = mode == "live"
+        batch_no = f"YS-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
 
-        # 读取已有水位游标
+        # 未配置直连 API 或一期遗留汇总域：安全跳过（绝不抛错阻断 worker/批量任务）
+        if is_live and (domain in LEGACY_SUMMARY_DOMAINS or domain not in UNIT_API_CONFIG_MAP):
+            local_total = int(
+                (
+                    await db.execute(
+                        text(
+                            "SELECT COUNT(*) FROM sync_ys_records "
+                            "WHERE unit_key = :domain AND is_mock = false "
+                            "AND COALESCE(status, '') <> 'DELETED'"
+                        ),
+                        {"domain": domain},
+                    )
+                ).scalar()
+                or 0
+            )
+            reason = LEGACY_SUMMARY_DOMAINS.get(domain, "未配置用友 OpenAPI 路径映射")
+            return {
+                "domain": domain,
+                "mode": mode,
+                "sync_strategy": sync_strategy,
+                "synced_pages": 0,
+                "fetched_rows": 0,
+                "upserted_rows": 0,
+                "has_more": False,
+                "local_total": local_total,
+                "remote_total": None,
+                "batch_no": batch_no,
+                "status": "succeeded",
+                "message": f"[{mode}] {domain} 跳过同步：{reason}",
+            }
+
+        # 读取数据库全局同步设置；有效 QPS 取环境变量与库表配置的较小值，强制全局限速优先
+        db_cfg = (
+            (
+                await db.execute(
+                    text(
+                        "SELECT qps_limit, max_pages_per_run, page_size FROM sync_ys_settings "
+                        "ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
+                    )
+                )
+            )
+            .mappings()
+            .first()
+        )
+        env_qps = max(1, int(settings.YS_SYNC_QPS_LIMIT or 1))
+        if db_cfg:
+            db_qps = max(1, min(10, int(db_cfg["qps_limit"] or env_qps)))
+            effective_qps = max(1, min(db_qps, env_qps))
+            db_max_pages = max(1, int(db_cfg["max_pages_per_run"] or self.max_pages))
+            db_page_size = int(db_cfg["page_size"] or 50)
+        else:
+            effective_qps = max(1, min(self.qps_limit, env_qps))
+            db_max_pages = max(1, min(self.max_pages, settings.YS_SYNC_MAX_PAGES))
+            db_page_size = 100 if is_live else 50
+        if effective_qps != self.qps_limit or getattr(self.limiter, "_db_global", False) != is_live:
+            self.qps_limit = effective_qps
+            self.limiter = AsyncQpsLimiter(effective_qps, sleep_fn=self._sleep, db_global=is_live)
+
+        page_limit = (
+            min(max(1, int(max_pages)), 200)
+            if max_pages is not None
+            else min(max(1, db_max_pages), 200)
+        )
+        effective_page_size = max(10, min(200, db_page_size)) if is_live else 50
+
         wm_res = await db.execute(
-            text("SELECT cursor FROM sync_ys_watermarks WHERE domain = :domain"),
+            text("SELECT cursor, record_count FROM sync_ys_watermarks WHERE domain = :domain"),
             {"domain": domain},
         )
         wm_row = wm_res.mappings().first()
         current_cursor: str | None = wm_row["cursor"] if wm_row else None
 
+        uc_res = await db.execute(
+            text(
+                "SELECT backfill_next_page, backfill_done, remote_total, backfill_started_at, "
+                "extra_params FROM sync_ys_unit_configs WHERE id = :domain"
+            ),
+            {"domain": domain},
+        )
+        uc_row = uc_res.mappings().first()
+        known_remote_total: int | None = (
+            int(uc_row["remote_total"])
+            if (uc_row is not None and uc_row["remote_total"] is not None)
+            else None
+        )
+        api_cfg = UNIT_API_CONFIG_MAP.get(domain) or {}
+        api_style = str(api_cfg.get("style") or "")
+        is_slice_capable = bool(api_cfg.get("slice_backfill_by_month")) and api_style in (
+            "paged",
+            "efi_paged",
+        )
+        uc_exists = uc_row is not None
+        backfill_done = bool(uc_row["backfill_done"]) if uc_row is not None else (not is_live)
+        backfill_next_page = (
+            max(1, int(uc_row["backfill_next_page"] or 1)) if uc_row is not None else 1
+        )
+        bf_marker = str(uc_row["backfill_started_at"] or "") if uc_row is not None else ""
+        extra_params_raw = str(uc_row["extra_params"] or "") if uc_row is not None else ""
+        stored_slice_range = parse_slice_range_extra(extra_params_raw)
+        explicit_slice_range = normalize_slice_range(slice_start_month, slice_end_month)
+        run_start_cst = to_cst_str(now)
+
+        count_sql = (
+            "SELECT COUNT(*) FROM sync_ys_records "
+            "WHERE unit_key = :domain AND is_mock = false AND COALESCE(status, '') <> 'DELETED'"
+            if is_live
+            else "SELECT COUNT(*) FROM sync_ys_records "
+            "WHERE unit_key = :domain AND COALESCE(status, '') <> 'DELETED'"
+        )
+        baseline_local_rows = int(
+            (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
+        )
+        local_count = baseline_local_rows
+
+        # 首次同步自动确认：上游均已完成且本地有效行数已覆盖远端总量时，标记完成并转入水位增量，
+        # 避免已覆盖的数据反复参与全量/按月切片。
+        auto_confirm_note = ""
+        if (
+            is_live
+            and uc_exists
+            and not backfill_done
+            and baseline_local_rows > 0
+            and known_remote_total is not None
+            and baseline_local_rows >= known_remote_total
+            and (is_slice_capable or backfill_next_page <= 1)
+            and await _upstream_completed(db, domain)
+        ):
+            marker_confirm = (
+                f"R|{now.strftime('%Y%m%d%H%M%S')}|{known_remote_total}"
+                if baseline_local_rows != known_remote_total
+                else None
+            )
+            cleaned_extra = update_extra_params(extra_params_raw, clear_slice_range=True)
+            confirm_msg = (
+                f"首次同步自动确认完成：本地 {baseline_local_rows} / "
+                f"远端 {known_remote_total}，后续仅按水位增量，不再参与全量/按月切片"
+            )
+            await db.execute(
+                text(
+                    """
+                    UPDATE sync_ys_unit_configs
+                    SET backfill_done = true,
+                        backfill_next_page = 1,
+                        backfill_started_at = :marker,
+                        extra_params = :extra,
+                        last_run_message = :msg,
+                        last_run_at = :now,
+                        updated_at = :now
+                    WHERE id = :domain
+                    """
+                ),
+                {
+                    "marker": marker_confirm,
+                    "extra": cleaned_extra,
+                    "msg": confirm_msg,
+                    "now": now,
+                    "domain": domain,
+                },
+            )
+            await db.commit()
+            backfill_done = True
+            backfill_next_page = 1
+            bf_marker = marker_confirm or ""
+            extra_params_raw = cleaned_extra or ""
+            stored_slice_range = None
+            current_cursor = _later_cursor(current_cursor, run_start_cst)
+            auto_confirm_note = (
+                "首次同步已自动确认完成（上游已完成且本地覆盖达标），后续仅水位增量；"
+            )
+
+        phase = "incremental"
+        explicit_range = bool(start_time or end_time)
+        start_page = 1
+        incremental_cursor: str | None = None
+        fast_incremental = False
+        is_backfill_phase = False
+        slice_state: dict[str, Any] | None = None
+        full_start: datetime | None = None
+        reconcile_soft_delete = False
+        diff_escalate = False
+        skip_reason: str | None = None
+        slice_supplement = False
+        slice_range_start: str | None = None
+        slice_range_end: str | None = None
+
+        def _init_non_slice_backfill(reset: bool) -> None:
+            nonlocal phase, start_page, full_start, is_backfill_phase, reconcile_soft_delete
+            phase = "backfill"
+            is_backfill_phase = True
+            if reset:
+                start_page = 1
+                full_start = now
+                reconcile_soft_delete = True
+            else:
+                start_page = backfill_next_page
+                fm = parse_full_marker(bf_marker)
+                if fm is not None:
+                    full_start = fm
+                    reconcile_soft_delete = True
+                elif start_page == 1:
+                    full_start = now
+                    reconcile_soft_delete = True
+                else:
+                    full_start = None
+                    reconcile_soft_delete = False
+
+        def _init_slice_backfill(
+            reset: bool,
+            range_override: tuple[str | None, str | None] | None = None,
+            supplement: bool = False,
+        ) -> None:
+            nonlocal phase, slice_state, start_page, is_backfill_phase
+            nonlocal slice_supplement, slice_range_start, slice_range_end
+            phase = "slice_backfill"
+            is_backfill_phase = True
+            slice_supplement = supplement
+            parsed = None if reset else parse_slice_marker(bf_marker)
+            requested = (
+                normalize_slice_range(*range_override)
+                if range_override is not None
+                else explicit_slice_range
+            )
+            if requested is None and parsed is not None and not reset:
+                requested = stored_slice_range or (parsed["month"], parsed["month"])
+            if requested is None:
+                current_cst = to_cst_str(now)
+                current_month = current_cst[:7]
+                requested = stored_slice_range or (current_month, current_month)
+            range_start_m, range_end_m = requested
+            if (
+                parsed is not None
+                and not reset
+                and not range_override
+                and range_start_m <= str(parsed["month"]) <= range_end_m
+            ):
+                start_month_val = str(parsed["month"])
+                started_at = str(parsed["started_at"])
+                streak = int(parsed["empty_streak"])
+                page_in_month = 1 if parsed["legacy"] else max(1, backfill_next_page)
+            else:
+                started_at = (
+                    str(parsed["started_at"])
+                    if (parsed is not None and not reset and range_override is None)
+                    else to_cst_str(now)
+                )
+                start_month_val = range_end_m
+                streak = 0
+                page_in_month = 1
+            slice_state = {
+                "started_at": started_at,
+                "month": start_month_val,
+                "empty_streak": streak,
+                "page": page_in_month,
+                "range_start": range_start_m,
+                "range_end": range_end_m,
+            }
+            slice_range_start = range_start_m
+            slice_range_end = range_end_m
+            start_page = int(page_in_month)
+
+        def _setup_incremental(escalate: bool = False) -> None:
+            nonlocal phase, fast_incremental, incremental_cursor, start_page, diff_escalate
+            phase = "incremental"
+            diff_escalate = escalate
+            if api_style in ("paged", "efi_paged"):
+                fast_incremental = True
+                inc_lower: str | None = None
+                inc_page = 1
+                resumed = False
+                if bf_marker.startswith(INC_MARKER_PREFIX):
+                    parts = bf_marker.split("|")
+                    if len(parts) == 3 and parts[2].isdigit() and parts[1]:
+                        inc_lower = parts[1]
+                        inc_page = max(1, int(parts[2]))
+                        resumed = True
+                if resumed and inc_lower and current_cursor:
+                    try:
+                        low_dt = datetime.strptime(inc_lower[:19], FMT_DT)
+                        cur_dt = datetime.strptime(current_cursor[:19], FMT_DT)
+                        if low_dt < cur_dt - timedelta(days=1):
+                            resumed = False
+                    except ValueError:
+                        pass
+                if resumed and inc_lower:
+                    incremental_cursor = inc_lower
+                    start_page = inc_page
+                else:
+                    base_dt: datetime | None = None
+                    if current_cursor:
+                        try:
+                            base_dt = datetime.strptime(current_cursor[:19], FMT_DT)
+                        except ValueError:
+                            base_dt = None
+                    if base_dt is None:
+                        base_dt = now + timedelta(hours=8) - timedelta(days=3)
+                    incremental_cursor = (base_dt - timedelta(days=1)).strftime(FMT_DT)
+                    start_page = 1
+            else:
+                if current_cursor:
+                    try:
+                        cur_dt = datetime.strptime(current_cursor[:19], FMT_DT)
+                        incremental_cursor = (cur_dt - timedelta(minutes=5)).strftime(FMT_DT)
+                    except ValueError:
+                        incremental_cursor = None
+                start_page = 1
+
+        if not is_live:
+            if explicit_range:
+                phase = "range"
+            elif sync_strategy == "full":
+                phase = "backfill"
+            else:
+                phase = "incremental"
+        elif explicit_range:
+            phase = "range"
+        elif is_slice_capable and stored_slice_range is not None and explicit_slice_range is None:
+            # 继续中断的显式切片月份范围；补采场景保持 backfill_done 不变
+            _init_slice_backfill(
+                reset=False,
+                range_override=stored_slice_range,
+                supplement=backfill_done,
+            )
+        elif sync_strategy == "full":
+            if is_slice_capable:
+                if explicit_slice_range is not None:
+                    _init_slice_backfill(
+                        reset=True,
+                        range_override=explicit_slice_range,
+                        supplement=backfill_done,
+                    )
+                elif backfill_done:
+                    # 首次同步已确认完成：后续仅按水位增量，不再自动全量按月切片
+                    _setup_incremental(escalate=False)
+                else:
+                    slice_meta = parse_slice_marker(bf_marker)
+                    resumed_range = stored_slice_range or (
+                        (slice_meta["month"], slice_meta["month"]) if slice_meta else None
+                    )
+                    if resumed_range is not None:
+                        _init_slice_backfill(
+                            reset=False, range_override=resumed_range, supplement=False
+                        )
+                    else:
+                        skip_reason = (
+                            "按月切片需先指定切片月份范围（sliceStartMonth/sliceEndMonth）"
+                            "或确认首次同步完成，不再自动全量切片"
+                        )
+            elif backfill_done:
+                _init_non_slice_backfill(reset=True)
+            else:
+                _init_non_slice_backfill(reset=False)
+        elif sync_strategy == "incremental":
+            if not backfill_done:
+                if is_slice_capable:
+                    slice_meta = parse_slice_marker(bf_marker)
+                    if explicit_slice_range is not None:
+                        _init_slice_backfill(
+                            reset=True, range_override=explicit_slice_range, supplement=False
+                        )
+                    elif stored_slice_range is not None:
+                        _init_slice_backfill(
+                            reset=False, range_override=stored_slice_range, supplement=False
+                        )
+                    elif slice_meta is not None:
+                        _init_slice_backfill(
+                            reset=False,
+                            range_override=(slice_meta["month"], slice_meta["month"]),
+                            supplement=False,
+                        )
+                    else:
+                        # 不再自动全量按月切片：先按水位增量，等待确认首同步或显式切片范围
+                        _setup_incremental(escalate=False)
+                else:
+                    _init_non_slice_backfill(reset=False)
+            elif domain == "fin_inventory_cost":
+                skip_reason = (
+                    "上游现存量联动快照域已完成回填，常规增量跳过；如需刷新请手动触发 full"
+                )
+            else:
+                _setup_incremental(escalate=False)
+        else:  # diff 或未知模式按差异驱动策略处理
+            if explicit_slice_range is not None and is_slice_capable:
+                _init_slice_backfill(
+                    reset=True,
+                    range_override=explicit_slice_range,
+                    supplement=backfill_done,
+                )
+            elif not backfill_done:
+                if is_slice_capable:
+                    slice_meta = parse_slice_marker(bf_marker)
+                    if stored_slice_range is not None:
+                        _init_slice_backfill(
+                            reset=False, range_override=stored_slice_range, supplement=False
+                        )
+                    elif slice_meta is not None:
+                        _init_slice_backfill(
+                            reset=False,
+                            range_override=(slice_meta["month"], slice_meta["month"]),
+                            supplement=False,
+                        )
+                    else:
+                        _setup_incremental(escalate=False)
+                else:
+                    _init_non_slice_backfill(reset=False)
+            elif domain == "fin_inventory_cost":
+                skip_reason = (
+                    "上游现存量联动快照域已完成回填，diff 模式跳过；如需刷新请手动触发 full"
+                )
+            elif (
+                api_style == "voucher_pager"
+                or known_remote_total is None
+                or local_count == known_remote_total
+            ):
+                _setup_incremental()
+            elif local_count < known_remote_total:
+                _setup_incremental(escalate=not is_slice_capable)
+            else:
+                # 本地多/历史重复：只做水位增量，不再自动全量切片/全表对账（需手动 full 才清理）
+                _setup_incremental()
+
+        if skip_reason:
+            return {
+                "domain": domain,
+                "mode": mode,
+                "sync_strategy": sync_strategy,
+                "synced_pages": 0,
+                "fetched_rows": 0,
+                "upserted_rows": 0,
+                "has_more": False,
+                "local_total": local_count,
+                "remote_total": known_remote_total,
+                "batch_no": batch_no,
+                "status": "succeeded",
+                "message": f"[{mode}] {domain} {skip_reason}",
+            }
+
         synced_pages = 0
         fetched_rows = 0
         upserted_rows = 0
+        soft_deleted_rows = 0
+        completed_all_pages = False
+        last_page_processed = start_page - 1
         latest_cursor = current_cursor
+        latest_remote_total: int | None = None
+        needs_full_rescan = False
+        last_pp: int | None = None
+        last_ptp: int | None = None
+        last_pr: int | None = 0
+        last_eta: int | None = None
+        slice_state_final: dict[str, Any] | None = None
 
-        client_cm = (
-            None
-            if self.mode == "mock"
-            else httpx.AsyncClient(timeout=settings.YS_TIMEOUT_SECONDS, trust_env=False)
-        )
-        client = await client_cm.__aenter__() if client_cm is not None else None
-        try:
-            for page in range(1, page_limit + 1):
-                page_data = await self.fetch_page(
-                    client,
-                    domain,
-                    page,
-                    cursor=current_cursor if sync_strategy == "incremental" else None,
-                    start_time=start_time,
-                    end_time=end_time,
+        # 初始化/续传断点状态
+        if is_live and uc_exists:
+            if phase == "backfill":
+                marker_save = (
+                    f"{FULL_MARKER_PREFIX}{full_start.strftime(FMT_DT)}"
+                    if full_start is not None
+                    else None
                 )
-                synced_pages += 1
-                records: list[dict[str, Any]] = page_data.get("records") or []
-                fetched_rows += len(records)
-                if page_data.get("cursor"):
-                    latest_cursor = str(page_data["cursor"])
-
-                for rec in records:
-                    rec_id = f"ysr-{uuid.uuid4().hex[:24]}"
-                    await db.execute(
-                        text(
-                            """
-                            INSERT INTO sync_ys_records (
-                                id, domain_group, unit_key, row_uid, doc_id, line_id,
-                                doc_code, doc_date, pubts, status, org_name, partner_name,
-                                project_code, owner_name, material_code, material_name,
-                                qty, amount, is_mock, raw_payload, synced_at
-                            ) VALUES (
-                                :id, :domain_group, :unit_key, :row_uid, :doc_id, :line_id,
-                                :doc_code, :doc_date, :pubts, :status, :org_name, :partner_name,
-                                :project_code, :owner_name, :material_code, :material_name,
-                                :qty, :amount, :is_mock, :raw_payload, :synced_at
-                            )
-                            ON CONFLICT (unit_key, row_uid) DO UPDATE SET
-                                doc_code = EXCLUDED.doc_code,
-                                doc_date = EXCLUDED.doc_date,
-                                pubts = EXCLUDED.pubts,
-                                status = EXCLUDED.status,
-                                org_name = EXCLUDED.org_name,
-                                partner_name = EXCLUDED.partner_name,
-                                project_code = EXCLUDED.project_code,
-                                owner_name = EXCLUDED.owner_name,
-                                material_code = EXCLUDED.material_code,
-                                material_name = EXCLUDED.material_name,
-                                qty = EXCLUDED.qty,
-                                amount = EXCLUDED.amount,
-                                is_mock = EXCLUDED.is_mock,
-                                raw_payload = EXCLUDED.raw_payload,
-                                synced_at = EXCLUDED.synced_at
-                            """
-                        ),
-                        {
-                            "id": rec_id,
-                            "domain_group": domain_group,
-                            "unit_key": domain,
-                            "row_uid": rec["row_uid"],
-                            "doc_id": rec.get("doc_id"),
-                            "line_id": rec.get("line_id"),
-                            "doc_code": rec["doc_code"],
-                            "doc_date": rec.get("doc_date"),
-                            "pubts": rec.get("pubts"),
-                            "status": rec.get("status"),
-                            "org_name": rec.get("org_name"),
-                            "partner_name": rec.get("partner_name"),
-                            "project_code": rec.get("project_code"),
-                            "owner_name": rec.get("owner_name"),
-                            "material_code": rec.get("material_code"),
-                            "material_name": rec.get("material_name"),
-                            "qty": rec.get("qty", 0.0),
-                            "amount": rec.get("amount", 0.0),
-                            "is_mock": self.mode == "mock",
-                            "raw_payload": rec.get("raw_payload"),
-                            "synced_at": now,
-                        },
-                    )
-                    upserted_rows += 1
-
-                if not page_data.get("has_more"):
-                    break
-        finally:
-            if client_cm is not None:
-                await client_cm.__aexit__(None, None, None)
-
-        total_unit_rows = int(
-            (
                 await db.execute(
-                    text("SELECT COUNT(*) FROM sync_ys_records WHERE unit_key = :domain"),
-                    {"domain": domain},
+                    text(
+                        """
+                        UPDATE sync_ys_unit_configs
+                        SET backfill_next_page = :np,
+                            backfill_done = false,
+                            backfill_started_at = :marker,
+                            updated_at = :now
+                        WHERE id = :domain
+                        """
+                    ),
+                    {"np": start_page, "marker": marker_save, "now": now, "domain": domain},
                 )
-            ).scalar()
-            or 0
-        )
+            elif phase == "slice_backfill" and slice_state is not None:
+                marker_save = encode_slice_marker(
+                    str(slice_state["started_at"]),
+                    str(slice_state["month"]),
+                    int(slice_state["empty_streak"]),
+                )
+                slice_extra = update_extra_params(
+                    extra_params_raw,
+                    slice_range=(
+                        str(slice_range_start or slice_state["range_start"]),
+                        str(slice_range_end or slice_state["range_end"]),
+                    ),
+                )
+                extra_params_raw = slice_extra or ""
+                await db.execute(
+                    text(
+                        """
+                        UPDATE sync_ys_unit_configs
+                        SET backfill_next_page = :np,
+                            backfill_done = :done_flag,
+                            backfill_started_at = :marker,
+                            extra_params = :extra,
+                            updated_at = :now
+                        WHERE id = :domain
+                        """
+                    ),
+                    {
+                        "np": int(slice_state["page"]),
+                        "done_flag": bool(backfill_done) if slice_supplement else False,
+                        "marker": marker_save,
+                        "extra": slice_extra,
+                        "now": now,
+                        "domain": domain,
+                    },
+                )
+            elif phase == "incremental" and fast_incremental and incremental_cursor:
+                marker_inc = f"{INC_MARKER_PREFIX}{incremental_cursor}|{start_page}"
+                await db.execute(
+                    text(
+                        """
+                        UPDATE sync_ys_unit_configs
+                        SET backfill_started_at = :marker, updated_at = :now
+                        WHERE id = :domain
+                        """
+                    ),
+                    {"marker": marker_inc, "now": now, "domain": domain},
+                )
 
-        # 幂等更新水位线表 sync_ys_watermarks
+        # 开始拉取前立即标记水位状态为 running（后台同步中），让前端轮询实时感知进度
         await db.execute(
             text(
                 """
-                INSERT INTO sync_ys_watermarks (
-                    id, domain, domain_title, sync_mode, cursor, last_synced_at,
-                    status, record_count, last_error, created_at, updated_at
-                ) VALUES (
-                    :id, :domain, :domain_title, :sync_mode, :cursor, :last_synced_at,
-                    :status, :record_count, NULL, :created_at, :updated_at
-                )
-                ON CONFLICT (domain) DO UPDATE SET
-                    sync_mode = EXCLUDED.sync_mode,
-                    cursor = COALESCE(EXCLUDED.cursor, sync_ys_watermarks.cursor),
-                    last_synced_at = EXCLUDED.last_synced_at,
-                    status = EXCLUDED.status,
-                    record_count = EXCLUDED.record_count,
+                UPDATE sync_ys_watermarks
+                SET sync_mode = :mode,
+                    status = 'running',
                     last_error = NULL,
-                    updated_at = EXCLUDED.updated_at
+                    sync_started_at = :started_at,
+                    sync_phase = :phase,
+                    progress_pages = NULL,
+                    progress_total_pages = NULL,
+                    progress_rows = 0,
+                    eta_seconds = NULL,
+                    updated_at = :now
+                WHERE domain = :domain
                 """
             ),
             {
-                "id": f"wm-{domain}"[:64],
+                "mode": mode,
+                "started_at": now,
+                "phase": phase,
+                "now": now,
                 "domain": domain,
-                "domain_title": domain_title,
-                "sync_mode": self.mode,
-                "cursor": latest_cursor,
-                "last_synced_at": now,
-                "status": "succeeded",
-                "record_count": total_unit_rows,
-                "created_at": now,
-                "updated_at": now,
-            },
-        )
-
-        duration_ms = max(1, int((time.monotonic() - started) * 1000))
-        batch_no = f"YS-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
-        idem_key = f"{domain}:{sync_strategy}:{batch_no}"
-        msg = (
-            f"[{self.mode}] {domain} ({sync_strategy}) 同步完成："
-            f"{synced_pages} 页，拉取 {fetched_rows} 条，幂等写入 {upserted_rows} 条"
-        )
-        await db.execute(
-            text(
-                """
-                INSERT INTO sync_ys_logs (
-                    id, batch_no, domain, mode, idempotency_key,
-                    record_count, duration_ms, status, message, operator_id, created_at
-                ) VALUES (
-                    :id, :batch_no, :domain, :mode, :idempotency_key,
-                    :record_count, :duration_ms, :status, :message, :operator_id, :created_at
-                )
-                """
-            ),
-            {
-                "id": f"log-{uuid.uuid4().hex[:24]}",
-                "batch_no": batch_no,
-                "domain": domain,
-                "mode": self.mode,
-                "idempotency_key": idem_key,
-                "record_count": upserted_rows,
-                "duration_ms": duration_ms,
-                "status": "succeeded",
-                "message": msg,
-                "operator_id": operator_id,
-                "created_at": now,
             },
         )
         await db.commit()
 
-        return {
-            "domain": domain,
-            "mode": self.mode,
-            "sync_strategy": sync_strategy,
-            "synced_pages": synced_pages,
-            "fetched_rows": fetched_rows,
-            "upserted_rows": upserted_rows,
-            "batch_no": batch_no,
-            "status": "succeeded",
-            "message": msg,
-        }
+        upsert_stmt = text(
+            """
+            INSERT INTO sync_ys_records (
+                id, domain_group, unit_key, row_uid, doc_id, line_id,
+                doc_code, doc_date, pubts, status, org_name, partner_name,
+                project_code, owner_name, material_code, material_name,
+                qty, amount, is_mock, raw_payload, synced_at
+            ) VALUES (
+                :id, :domain_group, :unit_key, :row_uid, :doc_id, :line_id,
+                :doc_code, :doc_date, :pubts, :status, :org_name, :partner_name,
+                :project_code, :owner_name, :material_code, :material_name,
+                :qty, :amount, :is_mock, :raw_payload, :synced_at
+            )
+            ON CONFLICT (unit_key, row_uid) DO UPDATE SET
+                doc_code = EXCLUDED.doc_code,
+                doc_date = EXCLUDED.doc_date,
+                pubts = EXCLUDED.pubts,
+                status = EXCLUDED.status,
+                org_name = EXCLUDED.org_name,
+                partner_name = EXCLUDED.partner_name,
+                project_code = EXCLUDED.project_code,
+                owner_name = EXCLUDED.owner_name,
+                material_code = EXCLUDED.material_code,
+                material_name = EXCLUDED.material_name,
+                qty = EXCLUDED.qty,
+                amount = EXCLUDED.amount,
+                is_mock = EXCLUDED.is_mock,
+                raw_payload = EXCLUDED.raw_payload,
+                synced_at = EXCLUDED.synced_at
+            """
+        )
+
+        async def _apply_records(records: list[dict[str, Any]]) -> tuple[int, int]:
+            deduped_batch: dict[str, dict[str, Any]] = {}
+            for rec in records:
+                deduped_batch[rec["row_uid"]] = {
+                    "id": f"ysr-{uuid.uuid4().hex[:24]}",
+                    "domain_group": domain_group,
+                    "unit_key": domain,
+                    "row_uid": rec["row_uid"],
+                    "doc_id": rec.get("doc_id"),
+                    "line_id": rec.get("line_id"),
+                    "doc_code": rec["doc_code"],
+                    "doc_date": rec.get("doc_date"),
+                    "pubts": rec.get("pubts"),
+                    "status": rec.get("status"),
+                    "org_name": rec.get("org_name"),
+                    "partner_name": rec.get("partner_name"),
+                    "project_code": rec.get("project_code"),
+                    "owner_name": rec.get("owner_name"),
+                    "material_code": rec.get("material_code"),
+                    "material_name": rec.get("material_name"),
+                    "qty": rec.get("qty", 0.0),
+                    "amount": rec.get("amount", 0.0),
+                    "is_mock": mode == "mock",
+                    "raw_payload": rec.get("raw_payload"),
+                    "synced_at": now,
+                }
+            if not deduped_batch:
+                return 0, 0
+            uids = list(deduped_batch.keys())
+            existing_live = set(
+                (
+                    await db.execute(
+                        text(
+                            "SELECT row_uid FROM sync_ys_records "
+                            "WHERE unit_key = :domain AND row_uid = ANY(:uids) "
+                            "AND COALESCE(status, '') <> 'DELETED'"
+                        ),
+                        {"domain": domain, "uids": uids},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            new_live = sum(1 for uid in uids if uid not in existing_live)
+            batch_params = list(deduped_batch.values())
+            await db.execute(upsert_stmt, batch_params)
+            return new_live, len(batch_params)
+
+        async def _update_running_watermark(
+            *,
+            now_dt: datetime,
+            phase_now: str,
+            started_at: datetime,
+            record_count: int,
+            pp: int | None,
+            ptp: int | None,
+            pr: int | None,
+            eta: int | None,
+        ) -> None:
+            await db.execute(
+                text(
+                    """
+                    UPDATE sync_ys_watermarks
+                    SET sync_mode = :mode,
+                        last_synced_at = :now,
+                        status = 'running',
+                        record_count = :record_count,
+                        sync_started_at = :started_at,
+                        sync_phase = :phase,
+                        progress_pages = :pp,
+                        progress_total_pages = :ptp,
+                        progress_rows = :pr,
+                        eta_seconds = :eta,
+                        updated_at = :now
+                    WHERE domain = :domain
+                    """
+                ),
+                {
+                    "mode": mode,
+                    "now": now_dt,
+                    "record_count": record_count,
+                    "started_at": started_at,
+                    "phase": phase_now,
+                    "pp": pp,
+                    "ptp": ptp,
+                    "pr": pr,
+                    "eta": eta,
+                    "domain": domain,
+                },
+            )
+
+        client_cm = (
+            None
+            if mode == "mock"
+            else httpx.AsyncClient(timeout=settings.YS_TIMEOUT_SECONDS, trust_env=False)
+        )
+        client = await client_cm.__aenter__() if client_cm is not None else None
+
+        try:
+            if is_live and phase == "slice_backfill" and slice_state is not None:
+                month = str(slice_state["month"])
+                streak = int(slice_state["empty_streak"])
+                slice_page = max(1, int(slice_state["page"]))
+                slice_started = str(slice_state["started_at"])
+                slice_range_begin = str(
+                    slice_state.get("range_start") or slice_range_start or SLICE_MIN_MONTH
+                )
+                slice_reached_end = False
+                while synced_pages < page_limit:
+                    if should_stop is not None and should_stop():
+                        break
+                    pubts_start = f"{month}-01 00:00:00"
+                    pubts_end_lt = _next_month_start(month)
+                    page_data = await self.fetch_page(
+                        client,
+                        domain,
+                        slice_page,
+                        page_size=effective_page_size,
+                        pubts_start=pubts_start,
+                        pubts_end_lt=pubts_end_lt,
+                        db=db,
+                    )
+                    synced_pages += 1
+                    last_page_processed = slice_page
+                    records: list[dict[str, Any]] = page_data.get("records") or []
+                    fetched_rows += len(records)
+                    new_live, batch_len = await _apply_records(records)
+                    if batch_len:
+                        local_count += new_live
+                        upserted_rows += batch_len
+                    page_now = utc_now_naive()
+                    has_more_page = bool(page_data.get("has_more"))
+                    remote_ps = int(page_data.get("remote_page_size") or 0)
+                    expected_ps = (
+                        min(effective_page_size, remote_ps)
+                        if remote_ps > 0
+                        else effective_page_size
+                    )
+                    slice_finished = (
+                        (not has_more_page) or (len(records) < expected_ps) or not records
+                    )
+                    if slice_finished:
+                        if not records and slice_page == 1:
+                            streak += 1
+                        else:
+                            streak = 0
+                        prev_m = _prev_month_ym(month)
+                        if prev_m < slice_range_begin:
+                            slice_reached_end = True
+                        else:
+                            month = prev_m
+                            slice_page = 1
+                    else:
+                        slice_page += 1
+                    last_pp = synced_pages
+                    last_ptp = None
+                    last_pr = fetched_rows
+                    last_eta = None
+                    await _update_running_watermark(
+                        now_dt=page_now,
+                        phase_now="slice_backfill",
+                        started_at=now,
+                        record_count=local_count,
+                        pp=last_pp,
+                        ptp=None,
+                        pr=last_pr,
+                        eta=None,
+                    )
+                    if uc_exists:
+                        marker_save = (
+                            None
+                            if slice_reached_end
+                            else encode_slice_marker(slice_started, month, streak)
+                        )
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_unit_configs
+                                SET backfill_next_page = :np,
+                                    backfill_done = :done_flag,
+                                    backfill_started_at = :marker,
+                                    last_run_at = :now,
+                                    updated_at = :now
+                                WHERE id = :domain
+                                """
+                            ),
+                            {
+                                "np": 1 if slice_reached_end else slice_page,
+                                "done_flag": bool(backfill_done) if slice_supplement else False,
+                                "marker": marker_save,
+                                "now": page_now,
+                                "domain": domain,
+                            },
+                        )
+                    await db.commit()
+                    if slice_reached_end:
+                        break
+                completed_all_pages = slice_reached_end
+                slice_state_final = {
+                    "month": month,
+                    "empty_streak": streak,
+                    "page": slice_page,
+                    "started_at": slice_started,
+                    "range_start": slice_range_begin,
+                    "range_end": str(slice_state.get("range_end") or slice_range_end or month),
+                    "reached_end": slice_reached_end,
+                }
+                if slice_reached_end and not slice_supplement:
+                    latest_cursor = _later_cursor(current_cursor, slice_started or run_start_cst)
+            else:
+                page = start_page
+                while synced_pages < page_limit:
+                    if should_stop is not None and should_stop():
+                        break
+                    page_data = await self.fetch_page(
+                        client,
+                        domain,
+                        page,
+                        page_size=effective_page_size,
+                        cursor=incremental_cursor,
+                        start_time=start_time,
+                        end_time=end_time,
+                        db=db,
+                    )
+                    synced_pages += 1
+                    last_page_processed = page
+                    records = page_data.get("records") or []
+                    fetched_rows += len(records)
+                    if page_data.get("remote_total") is not None:
+                        latest_remote_total = int(page_data["remote_total"])
+                    new_live, batch_len = await _apply_records(records)
+                    if batch_len:
+                        local_count += new_live
+                        upserted_rows += batch_len
+                    page_now = utc_now_naive()
+                    has_more_page = bool(page_data.get("has_more"))
+                    is_done_now = not has_more_page
+                    elapsed_sec = max(0.001, time.monotonic() - started)
+                    progress_pages_val: int | None
+                    progress_total_val: int | None
+                    if phase == "backfill":
+                        eff_remote_now = (
+                            latest_remote_total
+                            if latest_remote_total is not None
+                            else known_remote_total
+                        )
+                        total_est = None
+                        if eff_remote_now and eff_remote_now > 0 and effective_page_size > 0:
+                            total_est = max(
+                                1,
+                                (eff_remote_now + effective_page_size - 1) // effective_page_size,
+                            )
+                        progress_pages_val = last_page_processed
+                        progress_total_val = total_est
+                        if total_est and synced_pages > 0 and total_est > last_page_processed:
+                            last_eta = int(
+                                elapsed_sec / synced_pages * (total_est - last_page_processed)
+                            )
+                        else:
+                            last_eta = None
+                    else:
+                        pc = page_data.get("page_count")
+                        progress_pages_val = page
+                        progress_total_val = int(pc) if pc else None
+                        if progress_total_val and synced_pages > 0 and progress_total_val > page:
+                            last_eta = int(elapsed_sec / synced_pages * (progress_total_val - page))
+                        else:
+                            last_eta = None
+                    last_pp = progress_pages_val
+                    last_ptp = progress_total_val
+                    last_pr = fetched_rows
+                    await _update_running_watermark(
+                        now_dt=page_now,
+                        phase_now=phase,
+                        started_at=now,
+                        record_count=local_count,
+                        pp=progress_pages_val,
+                        ptp=progress_total_val,
+                        pr=fetched_rows,
+                        eta=last_eta,
+                    )
+                    if is_live and phase == "backfill" and uc_exists:
+                        marker_save = None
+                        if not is_done_now and full_start is not None:
+                            marker_save = f"{FULL_MARKER_PREFIX}{full_start.strftime(FMT_DT)}"
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_unit_configs
+                                SET backfill_next_page = :np,
+                                    backfill_done = :done,
+                                    backfill_started_at = :marker,
+                                    remote_total = COALESCE(:rt, remote_total),
+                                    last_run_at = :now,
+                                    updated_at = :now
+                                WHERE id = :domain
+                                """
+                            ),
+                            {
+                                "np": 1 if is_done_now else page + 1,
+                                "done": is_done_now,
+                                "marker": marker_save,
+                                "rt": latest_remote_total,
+                                "now": page_now,
+                                "domain": domain,
+                            },
+                        )
+                    elif is_live and fast_incremental and uc_exists:
+                        marker_inc = (
+                            None
+                            if is_done_now
+                            else f"{INC_MARKER_PREFIX}{incremental_cursor}|{page + 1}"
+                        )
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_unit_configs
+                                SET backfill_started_at = :marker,
+                                    last_run_at = :now,
+                                    updated_at = :now
+                                WHERE id = :domain
+                                """
+                            ),
+                            {"marker": marker_inc, "now": page_now, "domain": domain},
+                        )
+                    elif (
+                        is_live
+                        and latest_remote_total is not None
+                        and uc_exists
+                        and phase in ("incremental", "range")
+                    ):
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_unit_configs
+                                SET remote_total = :rt,
+                                    last_run_at = :now,
+                                    updated_at = :now
+                                WHERE id = :domain
+                                """
+                            ),
+                            {"rt": latest_remote_total, "now": page_now, "domain": domain},
+                        )
+                    await db.commit()
+                    if is_done_now:
+                        completed_all_pages = True
+                        break
+                    page += 1
+
+            if not is_live and completed_all_pages and latest_cursor is None:
+                latest_cursor = run_start_cst
+
+            # ---- 收尾：远端探测、补扫升级、软删对账、游标推进 ----
+            if is_live and fast_incremental and completed_all_pages:
+                probed_total = await self.probe_remote_total(client, domain)
+                if probed_total is not None:
+                    latest_remote_total = probed_total
+                local_after = int(
+                    (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
+                )
+                local_count = local_after
+                reconcile_meta = parse_reconcile_marker(bf_marker)
+                already_reconciled = (
+                    reconcile_meta is not None
+                    and probed_total is not None
+                    and reconcile_meta[1] == probed_total
+                )
+                if (
+                    probed_total is not None
+                    and local_after < probed_total
+                    and not already_reconciled
+                ):
+                    if is_slice_capable:
+                        # 已完成首同步的切片表不再自动转全量切片；缺行由显式切片范围补采
+                        latest_cursor = run_start_cst
+                    else:
+                        needs_full_rescan = True
+                        if uc_exists:
+                            await db.execute(
+                                text(
+                                    """
+                                    UPDATE sync_ys_unit_configs
+                                    SET backfill_done = false,
+                                        backfill_next_page = 1,
+                                        backfill_started_at = NULL,
+                                        remote_total = :rt,
+                                        updated_at = :now
+                                    WHERE id = :domain
+                                    """
+                                ),
+                                {"rt": probed_total, "now": utc_now_naive(), "domain": domain},
+                            )
+                else:
+                    latest_cursor = run_start_cst
+                await db.commit()
+            elif is_live and phase == "slice_backfill" and completed_all_pages:
+                probed_total = await self.probe_remote_total(client, domain)
+                if probed_total is not None:
+                    latest_remote_total = probed_total
+                local_now = int(
+                    (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
+                )
+                local_count = local_now
+                eff_remote = (
+                    latest_remote_total if latest_remote_total is not None else known_remote_total
+                )
+                next_done = bool(
+                    slice_supplement or (eff_remote is not None and local_now >= eff_remote)
+                )
+                cleaned_extra = update_extra_params(extra_params_raw, clear_slice_range=True)
+                extra_params_raw = cleaned_extra or ""
+                stored_slice_range = None
+                if uc_exists:
+                    await db.execute(
+                        text(
+                            """
+                            UPDATE sync_ys_unit_configs
+                            SET backfill_done = :done,
+                                backfill_next_page = 1,
+                                backfill_started_at = NULL,
+                                extra_params = :extra,
+                                remote_total = COALESCE(:rt, remote_total),
+                                updated_at = :now
+                            WHERE id = :domain
+                            """
+                        ),
+                        {
+                            "done": next_done,
+                            "extra": cleaned_extra,
+                            "rt": latest_remote_total,
+                            "now": utc_now_naive(),
+                            "domain": domain,
+                        },
+                    )
+                    await db.commit()
+                if slice_supplement:
+                    latest_cursor = current_cursor
+                elif next_done and slice_state_final is not None:
+                    latest_cursor = _later_cursor(
+                        current_cursor,
+                        str(slice_state_final.get("started_at") or run_start_cst),
+                    )
+            elif is_live and phase == "backfill":
+                if completed_all_pages:
+                    if full_start is not None:
+                        latest_cursor = to_cst_str(full_start)
+                    elif not latest_cursor:
+                        latest_cursor = run_start_cst
+                    if reconcile_soft_delete and full_start is not None:
+                        cutoff = full_start - timedelta(seconds=2)
+                        del_res = await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_records
+                                SET status = 'DELETED'
+                                WHERE unit_key = :domain
+                                  AND is_mock = false
+                                  AND synced_at < :cutoff
+                                  AND COALESCE(status, '') <> 'DELETED'
+                                """
+                            ),
+                            {"domain": domain, "cutoff": cutoff},
+                        )
+                        soft_deleted_rows = int(del_res.rowcount or 0)
+                if uc_exists:
+                    if completed_all_pages:
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_unit_configs
+                                SET backfill_done = true,
+                                    backfill_next_page = 1,
+                                    backfill_started_at = NULL,
+                                    remote_total = COALESCE(:rt, remote_total),
+                                    last_run_at = :now,
+                                    updated_at = :now
+                                WHERE id = :domain
+                                """
+                            ),
+                            {
+                                "rt": latest_remote_total,
+                                "now": utc_now_naive(),
+                                "domain": domain,
+                            },
+                        )
+                    else:
+                        marker_keep = (
+                            f"{FULL_MARKER_PREFIX}{full_start.strftime(FMT_DT)}"
+                            if full_start is not None
+                            else None
+                        )
+                        next_page_save = (
+                            last_page_processed + 1
+                            if last_page_processed >= start_page
+                            else start_page
+                        )
+                        await db.execute(
+                            text(
+                                """
+                                UPDATE sync_ys_unit_configs
+                                SET backfill_done = false,
+                                    backfill_next_page = :np,
+                                    backfill_started_at = :marker,
+                                    remote_total = COALESCE(:rt, remote_total),
+                                    last_run_at = :now,
+                                    updated_at = :now
+                                WHERE id = :domain
+                                """
+                            ),
+                            {
+                                "np": next_page_save,
+                                "marker": marker_keep,
+                                "rt": latest_remote_total,
+                                "now": utc_now_naive(),
+                                "domain": domain,
+                            },
+                        )
+                    await db.commit()
+            elif is_live and phase == "incremental":
+                if completed_all_pages:
+                    latest_cursor = run_start_cst
+                if completed_all_pages and not fast_incremental:
+                    eff_remote = (
+                        latest_remote_total
+                        if latest_remote_total is not None
+                        else known_remote_total
+                    )
+                    if eff_remote is not None:
+                        local_after = int(
+                            (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
+                        )
+                        local_count = local_after
+                        reconcile_meta = parse_reconcile_marker(bf_marker)
+                        already_reconciled = (
+                            reconcile_meta is not None and reconcile_meta[1] == eff_remote
+                        )
+                        if (
+                            local_after < eff_remote
+                            and not already_reconciled
+                            and not is_slice_capable
+                        ):
+                            needs_full_rescan = True
+                            if uc_exists:
+                                await db.execute(
+                                    text(
+                                        """
+                                        UPDATE sync_ys_unit_configs
+                                        SET backfill_done = false,
+                                            backfill_next_page = 1,
+                                            backfill_started_at = NULL,
+                                            remote_total = :rt,
+                                            updated_at = :now
+                                        WHERE id = :domain
+                                        """
+                                    ),
+                                    {"rt": eff_remote, "now": utc_now_naive(), "domain": domain},
+                                )
+                                await db.commit()
+
+            total_unit_rows = int(
+                (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
+            )
+            if (
+                is_live
+                and domain == "fin_inventory_cost"
+                and completed_all_pages
+                and total_unit_rows > 0
+            ):
+                latest_remote_total = total_unit_rows
+                if uc_exists:
+                    await db.execute(
+                        text(
+                            """
+                            UPDATE sync_ys_unit_configs
+                            SET remote_total = :rt,
+                                backfill_done = true,
+                                backfill_next_page = 1,
+                                backfill_started_at = NULL,
+                                updated_at = :now
+                            WHERE id = :domain
+                            """
+                        ),
+                        {"rt": total_unit_rows, "now": utc_now_naive(), "domain": domain},
+                    )
+
+            final_remote = (
+                latest_remote_total if latest_remote_total is not None else known_remote_total
+            )
+            if (
+                is_live
+                and uc_exists
+                and phase in ("backfill", "slice_backfill")
+                and completed_all_pages
+                and not needs_full_rescan
+            ):
+                if final_remote is not None and total_unit_rows != final_remote:
+                    marker_done_val = f"R|{utc_now_naive().strftime('%Y%m%d%H%M%S')}|{final_remote}"
+                else:
+                    marker_done_val = None
+                await db.execute(
+                    text(
+                        """
+                        UPDATE sync_ys_unit_configs
+                        SET backfill_started_at = :marker,
+                            updated_at = :now
+                        WHERE id = :domain
+                        """
+                    ),
+                    {"marker": marker_done_val, "now": utc_now_naive(), "domain": domain},
+                )
+            still_has_more = (not completed_all_pages) or needs_full_rescan
+            final_wm_status = "partial" if still_has_more else "succeeded"
+            finish_now = utc_now_naive()
+
+            if is_live and uc_exists and phase in ("incremental", "range"):
+                await db.execute(
+                    text(
+                        """
+                        UPDATE sync_ys_unit_configs
+                        SET remote_total = COALESCE(:rt, remote_total),
+                            last_run_at = :now,
+                            updated_at = :now
+                        WHERE id = :domain
+                        """
+                    ),
+                    {"rt": latest_remote_total, "now": finish_now, "domain": domain},
+                )
+
+            keep_progress = still_has_more
+            wm_phase: str | None = None
+            if keep_progress:
+                wm_phase = (
+                    "backfill_pending" if (phase == "incremental" and needs_full_rescan) else phase
+                )
+
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_watermarks (
+                        id, domain, domain_title, sync_mode, cursor, last_synced_at,
+                        status, record_count, last_error, created_at, updated_at,
+                        sync_started_at, sync_phase, progress_pages, progress_total_pages,
+                        progress_rows, eta_seconds
+                    ) VALUES (
+                        :id, :domain, :domain_title, :sync_mode, :cursor, :last_synced_at,
+                        :status, :record_count, NULL, :created_at, :updated_at,
+                        :sync_started_at, :sync_phase, :progress_pages, :progress_total_pages,
+                        :progress_rows, :eta_seconds
+                    )
+                    ON CONFLICT (domain) DO UPDATE SET
+                        sync_mode = EXCLUDED.sync_mode,
+                        cursor = COALESCE(EXCLUDED.cursor, sync_ys_watermarks.cursor),
+                        last_synced_at = EXCLUDED.last_synced_at,
+                        status = EXCLUDED.status,
+                        record_count = EXCLUDED.record_count,
+                        last_error = NULL,
+                        updated_at = EXCLUDED.updated_at,
+                        sync_started_at = EXCLUDED.sync_started_at,
+                        sync_phase = EXCLUDED.sync_phase,
+                        progress_pages = EXCLUDED.progress_pages,
+                        progress_total_pages = EXCLUDED.progress_total_pages,
+                        progress_rows = EXCLUDED.progress_rows,
+                        eta_seconds = EXCLUDED.eta_seconds
+                    """
+                ),
+                {
+                    "id": f"wm-{domain}"[:64],
+                    "domain": domain,
+                    "domain_title": domain_title,
+                    "sync_mode": mode,
+                    "cursor": latest_cursor,
+                    "last_synced_at": finish_now,
+                    "status": final_wm_status,
+                    "record_count": total_unit_rows,
+                    "created_at": now,
+                    "updated_at": finish_now,
+                    "sync_started_at": now if keep_progress else None,
+                    "sync_phase": wm_phase,
+                    "progress_pages": last_pp if keep_progress else None,
+                    "progress_total_pages": last_ptp if keep_progress else None,
+                    "progress_rows": last_pr if keep_progress else None,
+                    "eta_seconds": last_eta if keep_progress else None,
+                },
+            )
+            await db.commit()
+
+            duration_ms = max(1, int((time.monotonic() - started) * 1000))
+            elapsed_sec = duration_ms / 1000.0
+            idem_key = f"{domain}:{sync_strategy}:{batch_no}"
+            net_added = max(0, total_unit_rows - baseline_local_rows)
+            soft_del_suffix = (
+                f"，软删远端已删单/重复行 {soft_deleted_rows} 条" if soft_deleted_rows > 0 else ""
+            )
+            page_range_str = (
+                f"第 {start_page}~{last_page_processed} 页（共 {synced_pages} 页）"
+                if synced_pages > 0
+                else "0 页"
+            )
+            rem_str = f" / 远端 {final_remote}" if final_remote is not None else ""
+            if needs_full_rescan and final_remote is not None:
+                more_str = (
+                    f"（最近变更已追平，但仍缺 {final_remote - total_unit_rows} 行历史数据，"
+                    "下一轮自动转断点回填）"
+                )
+            elif still_has_more:
+                eta_str = f"，预计剩余 {last_eta} 秒" if last_eta is not None else ""
+                more_str = f"（未完成，断点已保存{eta_str}，后台/下次自动续拉）"
+            elif final_remote is not None and total_unit_rows < final_remote:
+                more_str = f"（本轮已结束，仍差 {final_remote - total_unit_rows} 行）"
+            else:
+                more_str = "（已追平）"
+            if phase == "slice_backfill" and slice_state_final is not None:
+                month_label = slice_state_final["month"]
+                range_label = (
+                    f"{slice_state_final.get('range_start')}~{slice_state_final.get('range_end')}"
+                    if slice_state_final.get("range_start")
+                    else month_label
+                )
+                strategy_str = f"按月切片 {range_label}（当前 {month_label}）"
+            elif fast_incremental:
+                strategy_str = f"增量 pubts≥{incremental_cursor}"
+            elif phase == "backfill":
+                strategy_str = "全量回填断点续拉" if start_page > 1 else "全量回填"
+            else:
+                strategy_str = sync_strategy
+            msg = (
+                f"{auto_confirm_note}[{mode}] {domain} ({strategy_str}) {page_range_str}："
+                f"拉取 {fetched_rows} 条，净新增 {net_added} 条，"
+                f"本地 {total_unit_rows}{rem_str} {more_str}{soft_del_suffix}，"
+                f"耗时 {elapsed_sec:.1f}s"
+            )
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_logs (
+                        id, batch_no, domain, mode, idempotency_key,
+                        record_count, duration_ms, status, message, operator_id, created_at
+                    ) VALUES (
+                        :id, :batch_no, :domain, :mode, :idempotency_key,
+                        :record_count, :duration_ms, :status, :message, :operator_id, :created_at
+                    )
+                    """
+                ),
+                {
+                    "id": f"log-{uuid.uuid4().hex[:24]}",
+                    "batch_no": batch_no,
+                    "domain": domain,
+                    "mode": mode,
+                    "idempotency_key": idem_key,
+                    "record_count": upserted_rows,
+                    "duration_ms": duration_ms,
+                    "status": "succeeded",
+                    "message": msg,
+                    "operator_id": operator_id,
+                    "created_at": finish_now,
+                },
+            )
+            await db.commit()
+
+            return {
+                "domain": domain,
+                "mode": mode,
+                "sync_strategy": sync_strategy,
+                "synced_pages": synced_pages,
+                "fetched_rows": fetched_rows,
+                "upserted_rows": upserted_rows,
+                "has_more": still_has_more,
+                "local_total": total_unit_rows,
+                "remote_total": final_remote,
+                "batch_no": batch_no,
+                "status": "succeeded",
+                "message": msg,
+            }
+        except BaseException as exc:
+            await db.rollback()
+            is_cancel = isinstance(exc, asyncio.CancelledError)
+            err_msg = (
+                "同步任务被取消（已保留已落库页进度，可重新触发）"
+                if is_cancel
+                else redact_sensitive(str(exc))[:500]
+            )
+            duration_ms = max(1, int((time.monotonic() - started) * 1000))
+            await db.execute(
+                text(
+                    """
+                    UPDATE sync_ys_watermarks
+                    SET sync_mode = :mode,
+                        status = 'failed',
+                        last_error = :err,
+                        sync_started_at = NULL,
+                        sync_phase = NULL,
+                        progress_pages = NULL,
+                        progress_total_pages = NULL,
+                        progress_rows = NULL,
+                        eta_seconds = NULL,
+                        updated_at = :now
+                    WHERE domain = :domain
+                    """
+                ),
+                {"mode": mode, "err": err_msg, "now": utc_now_naive(), "domain": domain},
+            )
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_logs (
+                        id, batch_no, domain, mode, idempotency_key,
+                        record_count, duration_ms, status, message, operator_id, created_at
+                    ) VALUES (
+                        :id, :batch_no, :domain, :mode, :idempotency_key,
+                        :record_count, :duration_ms, 'failed', :message, :operator_id, :created_at
+                    )
+                    """
+                ),
+                {
+                    "id": f"log-{uuid.uuid4().hex[:24]}",
+                    "batch_no": batch_no,
+                    "domain": domain,
+                    "mode": mode,
+                    "idempotency_key": f"{domain}:{sync_strategy}:{batch_no}",
+                    "record_count": upserted_rows,
+                    "duration_ms": duration_ms,
+                    "message": f"[{mode}] {domain} 同步中断: {err_msg}",
+                    "operator_id": operator_id,
+                    "created_at": utc_now_naive(),
+                },
+            )
+            await db.commit()
+            if is_cancel:
+                raise
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"{domain} 同步失败: {err_msg}",
+            ) from exc
+        finally:
+            if client_cm is not None:
+                await client_cm.__aexit__(None, None, None)
 
     async def start_and_run_backfill_job(
         self,
@@ -707,9 +3223,158 @@ class YsMirrorSyncRunner:
         await db.commit()
 
         job_row = (
-            await db.execute(
-                text("SELECT * FROM sync_ys_backfill_jobs WHERE id = :id"),
-                {"id": job_id},
+            (
+                await db.execute(
+                    text("SELECT * FROM sync_ys_backfill_jobs WHERE id = :id"),
+                    {"id": job_id},
+                )
             )
-        ).mappings().one()
+            .mappings()
+            .one()
+        )
         return dict(job_row)
+
+
+def request_stop_domain(domain: str) -> bool:
+    """请求停止当前进程内的后台同步任务（在下一页前安全退出并保留断点）。"""
+    event = _ACTIVE_CANCEL_EVENTS.get(domain)
+    if event is None or event.is_set():
+        return False
+    event.set()
+    return True
+
+
+async def launch_background_unit_sync(
+    db: AsyncSession,
+    *,
+    domain: str,
+    sync_strategy: str = "incremental",
+    start_time: str | None = None,
+    end_time: str | None = None,
+    max_pages: int | None = None,
+    operator_id: str | None = None,
+    slice_start_month: str | None = None,
+    slice_end_month: str | None = None,
+) -> dict[str, Any]:
+    """立即返回并在独立后台任务中按周期连续执行同步直至追平/断点保存/停止。"""
+    assert_sync_enabled()
+    now = utc_now_naive()
+    mode = (settings.YS_SYNC_MODE or "mock").lower()
+    batch_no = f"YS-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+
+    existing_task = _ACTIVE_SYNC_TASKS.get(domain)
+    if existing_task is not None and not existing_task.done():
+        return {
+            "domain": domain,
+            "mode": mode,
+            "sync_strategy": sync_strategy,
+            "synced_pages": 0,
+            "fetched_rows": 0,
+            "upserted_rows": 0,
+            "batch_no": batch_no,
+            "status": "running",
+            "message": f"[{mode}] {domain} 已在后台同步中，请观察行数与进度实时更新",
+        }
+
+    # 立即置为 queued（排队等待），拿到并发信号量进入 run_unit_sync 后再置为 running
+    await db.execute(
+        text(
+            """
+            UPDATE sync_ys_watermarks
+            SET sync_mode = :mode,
+                status = 'queued',
+                last_error = NULL,
+                sync_started_at = NULL,
+                sync_phase = NULL,
+                progress_pages = NULL,
+                progress_total_pages = NULL,
+                progress_rows = NULL,
+                eta_seconds = NULL,
+                updated_at = :now
+            WHERE domain = :domain
+            """
+        ),
+        {"mode": mode, "now": now, "domain": domain},
+    )
+    await db.commit()
+
+    cancel_event = asyncio.Event()
+    _ACTIVE_CANCEL_EVENTS[domain] = cancel_event
+
+    async def _worker() -> None:
+        runner = YsMirrorSyncRunner()
+        deadline = time.monotonic() + _BG_SYNC_MAX_RUNTIME_SECONDS
+        try:
+            async with _BG_SYNC_SEMAPHORE:
+                while not cancel_event.is_set():
+                    async with MainSessionLocal() as bg_db:
+                        result = await runner.run_unit_sync(
+                            bg_db,
+                            domain=domain,
+                            sync_strategy=sync_strategy,
+                            start_time=start_time,
+                            end_time=end_time,
+                            max_pages=max_pages,
+                            operator_id=operator_id,
+                            should_stop=cancel_event.is_set,
+                            slice_start_month=slice_start_month,
+                            slice_end_month=slice_end_month,
+                        )
+                    if cancel_event.is_set():
+                        break
+                    if result.get("status") == "running":
+                        # 另一进程/任务正持有域级锁：排队等待其结束，避免水位停留在 queued
+                        if time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(2.0)
+                        continue
+                    if not result.get("has_more"):
+                        break
+                    if time.monotonic() >= deadline:
+                        logger.info(
+                            "Background sync %s reached runtime budget, checkpoint kept for next run",
+                            domain,
+                        )
+                        break
+                    # 周期间隙保持 running 状态，避免前端轮询误判任务已结束
+                    try:
+                        async with MainSessionLocal() as gap_db:
+                            await gap_db.execute(
+                                text(
+                                    "UPDATE sync_ys_watermarks "
+                                    "SET status = 'running', updated_at = :now "
+                                    "WHERE domain = :domain AND status = 'partial'"
+                                ),
+                                {"now": utc_now_naive(), "domain": domain},
+                            )
+                            await gap_db.commit()
+                    except Exception:
+                        logger.warning("保留后台同步 running 状态失败: %s", domain, exc_info=True)
+                    await asyncio.sleep(1.0)
+        except HTTPException as exc:
+            logger.warning(
+                "Background sync HTTP error for %s: %s", domain, redact_sensitive(exc.detail)
+            )
+        except Exception:
+            logger.exception("Background sync unexpected error for %s", domain)
+        finally:
+            _ACTIVE_SYNC_TASKS.pop(domain, None)
+            _ACTIVE_CANCEL_EVENTS.pop(domain, None)
+
+    task = asyncio.create_task(_worker(), name=f"ys-sync-{domain}")
+    _ACTIVE_SYNC_TASKS[domain] = task
+
+    return {
+        "domain": domain,
+        "mode": mode,
+        "sync_strategy": sync_strategy,
+        "synced_pages": 0,
+        "fetched_rows": 0,
+        "upserted_rows": 0,
+        "batch_no": batch_no,
+        "status": "queued",
+        "message": (
+            f"[{mode}] {domain} 已加入后台同步队列，按差异/断点自动续拉，"
+            "页面每 2.5 秒自动刷新进度与预计剩余时间"
+        ),
+    }

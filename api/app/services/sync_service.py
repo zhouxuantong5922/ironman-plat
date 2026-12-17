@@ -1,8 +1,7 @@
-import csv
-import io
 import math
-from collections.abc import AsyncGenerator
-from datetime import datetime
+import time
+import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -11,10 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.schemas.sync import (
-    JoinExportPartRange,
-    JoinExportPresetKey,
-    JoinExportPresetMeta,
-    JoinExportPreviewData,
     PageMeta,
     SyncAnomalyItem,
     SyncBackfillJobItem,
@@ -35,7 +30,14 @@ from app.schemas.sync import (
 )
 from app.sync.ys_sync import (
     SYNC_CIRCUIT_BREAKER_DETAIL,
+    UNIT_API_CONFIG_MAP,
+    compute_watermark_diff,
+    is_background_sync_active,
+    is_slice_capable_domain,
+    parse_slice_range_extra,
     resolve_unit_meta,
+    to_cst_str,
+    update_extra_params,
     utc_now_naive,
 )
 
@@ -155,48 +157,11 @@ TOPOLOGY_EDGES: list[SyncTopologyEdge] = [
     ),
 ]
 
-JOIN_EXPORT_PRESETS: dict[JoinExportPresetKey, JoinExportPresetMeta] = {
-    "sales_order_bom": JoinExportPresetMeta(
-        key="sales_order_bom",
-        title="销售订单 × BOM 物料展开",
-        left_unit="sales_order",
-        right_units=["mfg_bom"],
-        join_rule="sales_order.project_code / material_code ↔ mfg_bom.project_code / doc_code",
-        description="将销售订单明细与最新 BOM 子件需求联表导出，供毛利测算与备料核对。",
-        column_count=16,
-        default_part_size=45000,
-    ),
-    "sales_order_project_cost": JoinExportPresetMeta(
-        key="sales_order_project_cost",
-        title="销售订单 × 实际领料/成本台账",
-        left_unit="sales_order",
-        right_units=["scm_material_out"],
-        join_rule="sales_order.project_code ↔ scm_material_out.project_code",
-        description="按项目维度关联销售订单与材料出库实发成本，供 T2 实际毛利复盘。",
-        column_count=16,
-        default_part_size=45000,
-    ),
-    "purchase_order_vendor_cost": JoinExportPresetMeta(
-        key="purchase_order_vendor_cost",
-        title="采购订单 × 存货成本基准",
-        left_unit="scm_purchase_order",
-        right_units=["fin_inventory_cost"],
-        join_rule="scm_purchase_order.material_code ↔ fin_inventory_cost.material_code",
-        description="关联采购订单明细与财务存货期间结存单价，支撑采购价差比对。",
-        column_count=16,
-        default_part_size=45000,
-    ),
-    "production_order_bom": JoinExportPresetMeta(
-        key="production_order_bom",
-        title="生产订单 × BOM 标准用料",
-        left_unit="mfg_production_order",
-        right_units=["mfg_bom"],
-        join_rule="mfg_production_order.project_code / material_code ↔ mfg_bom.project_code / doc_code",
-        description="关联生产工单与标准 BOM 子件清单，供制造齐套与领料差异分析。",
-        column_count=16,
-        default_part_size=45000,
-    ),
-}
+from app.services.join_export_service import (
+    JOIN_EXPORT_PRESETS,
+    preview_join_export,
+    stream_join_export_csv,
+)
 
 
 def _iso(dt: Any) -> str | None:
@@ -223,9 +188,10 @@ def _page_meta(page: int, page_size: int, total: int) -> PageMeta:
 
 async def get_sync_status(db: AsyncSession) -> SyncStatusResponse:
     row = (
-        await db.execute(
-            text(
-                """
+        (
+            await db.execute(
+                text(
+                    """
                 SELECT
                     (SELECT COUNT(*) FROM sync_ys_watermarks) AS watermarks_count,
                     (SELECT COUNT(*) FROM sync_ys_unit_configs) AS unit_configs_count,
@@ -233,27 +199,56 @@ async def get_sync_status(db: AsyncSession) -> SyncStatusResponse:
                     (SELECT COUNT(*) FROM sync_ys_anomalies WHERE status = 'open') AS open_anomalies_count,
                     (SELECT COUNT(*) FROM sync_ys_backfill_jobs) AS backfill_jobs_count,
                     (SELECT COUNT(*) FROM sync_ys_logs) AS logs_count,
-                    (SELECT COUNT(*) FROM sync_ys_records) AS records_count,
+                    (SELECT COALESCE(SUM(record_count), 0) FROM sync_ys_watermarks) AS records_count,
                     (SELECT COUNT(*) FROM sync_ys_org_members) AS org_members_count,
                     (SELECT COUNT(*) FROM sync_ys_sales_contracts) AS contracts_count,
                     (SELECT COUNT(*) FROM sync_ys_purchase_orders) AS purchase_orders_count,
-                    (SELECT COUNT(*) FROM sync_ys_cost_ledgers) AS cost_ledgers_count
+                    (SELECT COUNT(*) FROM sync_ys_cost_ledgers) AS cost_ledgers_count,
+                    (SELECT COUNT(*) FROM sync_ys_watermarks WHERE status = 'running') AS running_units,
+                    (SELECT COUNT(*) FROM sync_ys_watermarks WHERE status = 'queued') AS queued_units,
+                    (SELECT COUNT(*) FROM sync_ys_watermarks WHERE status = 'partial') AS partial_units,
+                    (SELECT COUNT(*) FROM sync_ys_watermarks WHERE status = 'failed') AS failed_units
                 """
+                )
             )
         )
-    ).mappings().one()
+        .mappings()
+        .one()
+    )
+
+    cfg_row = (
+        (
+            await db.execute(
+                text(
+                    "SELECT qps_limit, max_pages_per_run FROM sync_ys_settings "
+                    "ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
+                )
+            )
+        )
+        .mappings()
+        .first()
+    )
+    effective_qps = (
+        min(
+            int(cfg_row["qps_limit"]),
+            max(1, int(settings.YS_SYNC_QPS_LIMIT or 1)),
+        )
+        if cfg_row and cfg_row["qps_limit"] is not None
+        else max(1, int(settings.YS_SYNC_QPS_LIMIT or 1))
+    )
+    effective_max_pages = (
+        int(cfg_row["max_pages_per_run"])
+        if cfg_row and cfg_row["max_pages_per_run"] is not None
+        else settings.YS_SYNC_MAX_PAGES
+    )
 
     creds_ok = bool(settings.YS_BASE_URL and settings.YS_APP_KEY and settings.YS_APP_SECRET)
-    guard_msg = (
-        "外部同步通道已开启"
-        if settings.YS_SYNC_ENABLED
-        else SYNC_CIRCUIT_BREAKER_DETAIL
-    )
+    guard_msg = "外部同步通道已开启" if settings.YS_SYNC_ENABLED else SYNC_CIRCUIT_BREAKER_DETAIL
     return SyncStatusResponse(
         enabled=settings.YS_SYNC_ENABLED,
         mode=settings.YS_SYNC_MODE,
-        qps_limit=settings.YS_SYNC_QPS_LIMIT,
-        max_pages=settings.YS_SYNC_MAX_PAGES,
+        qps_limit=effective_qps,
+        max_pages=effective_max_pages,
         node_env=settings.NODE_ENV,
         credentials_configured=creds_ok,
         guard_message=guard_msg,
@@ -269,8 +264,55 @@ async def get_sync_status(db: AsyncSession) -> SyncStatusResponse:
             contracts_count=int(row["contracts_count"] or 0),
             purchase_orders_count=int(row["purchase_orders_count"] or 0),
             cost_ledgers_count=int(row["cost_ledgers_count"] or 0),
+            running_units=int(row["running_units"] or 0),
+            queued_units=int(row["queued_units"] or 0),
+            partial_units=int(row["partial_units"] or 0),
+            failed_units=int(row["failed_units"] or 0),
         ),
     )
+
+
+# 缓存各单元软删除数与去重单据数（30s TTL），避免每 2.5s 轮询全表扫描 62 万行 sync_ys_records
+_WM_STATS_CACHE: dict[str, tuple[int, int]] = {}
+_WM_STATS_CACHE_AT: float = 0.0
+_WM_STATS_TTL_SECONDS: float = 30.0
+
+
+def invalidate_watermark_stats_cache() -> None:
+    global _WM_STATS_CACHE_AT
+    _WM_STATS_CACHE_AT = 0.0
+
+
+async def _get_watermark_record_stats(db: AsyncSession) -> dict[str, tuple[int, int]]:
+    global _WM_STATS_CACHE, _WM_STATS_CACHE_AT
+    now_mono = time.monotonic()
+    if _WM_STATS_CACHE and (now_mono - _WM_STATS_CACHE_AT) < _WM_STATS_TTL_SECONDS:
+        return _WM_STATS_CACHE
+
+    stats_rows = (
+        (
+            await db.execute(
+                text(
+                    """
+                SELECT unit_key,
+                       COUNT(*) FILTER (WHERE is_mock = false AND status = 'DELETED') AS deleted_cnt,
+                       COUNT(DISTINCT doc_id) FILTER (
+                           WHERE is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                       ) AS doc_cnt
+                FROM sync_ys_records
+                GROUP BY unit_key
+                """
+                )
+            )
+        )
+        .mappings()
+        .all()
+    )
+    _WM_STATS_CACHE = {
+        str(s["unit_key"]): (int(s["deleted_cnt"] or 0), int(s["doc_cnt"] or 0)) for s in stats_rows
+    }
+    _WM_STATS_CACHE_AT = now_mono
+    return _WM_STATS_CACHE
 
 
 async def list_watermarks(
@@ -279,39 +321,158 @@ async def list_watermarks(
     domain: str | None = None,
     status_filter: str | None = None,
 ) -> list[SyncWatermarkItem]:
+    # 自动自愈僵尸 running / queued 状态：
+    # 仅对“当前进程已无活跃后台任务”且超时的孤儿任务自动解锁，绝不误杀正常排队中的后台任务。
+    stale_cutoff = utc_now_naive() - timedelta(minutes=10)
+    in_flight_rows = (
+        (
+            await db.execute(
+                text(
+                    "SELECT domain, status, updated_at FROM sync_ys_watermarks "
+                    "WHERE status IN ('running', 'queued')"
+                )
+            )
+        )
+        .mappings()
+        .all()
+    )
+    stale_domains = [
+        str(r["domain"])
+        for r in in_flight_rows
+        if not is_background_sync_active(str(r["domain"]))
+        and r["updated_at"] is not None
+        and r["updated_at"] < stale_cutoff
+    ]
+    if stale_domains:
+        await db.execute(
+            text(
+                """
+                UPDATE sync_ys_watermarks
+                SET status = 'failed',
+                    last_error = '同步因网络中断、电脑休眠或服务重启而中止，请重新触发同步',
+                    sync_started_at = NULL,
+                    sync_phase = NULL,
+                    progress_pages = NULL,
+                    progress_total_pages = NULL,
+                    progress_rows = NULL,
+                    eta_seconds = NULL,
+                    updated_at = :now
+                WHERE domain = ANY(:domains)
+                """
+            ),
+            {"now": utc_now_naive(), "domains": stale_domains},
+        )
+        await db.commit()
+
     clauses = ["1=1"]
     params: dict[str, Any] = {}
     if domain:
-        clauses.append("domain = :domain")
+        clauses.append("w.domain = :domain")
         params["domain"] = domain
     if status_filter:
-        clauses.append("status = :status_filter")
+        clauses.append("w.status = :status_filter")
         params["status_filter"] = status_filter
 
     sql = f"""
-        SELECT id, domain, domain_title, sync_mode, cursor, last_synced_at,
-               status, record_count, last_error, created_at, updated_at
-        FROM sync_ys_watermarks
-        WHERE {' AND '.join(clauses)}
-        ORDER BY domain ASC
+        SELECT w.id, w.domain, w.domain_title, w.sync_mode, w.cursor, w.last_synced_at,
+               w.status, w.record_count, uc.remote_total, w.last_error,
+               w.created_at, w.updated_at,
+               w.sync_started_at, w.sync_phase, w.progress_pages,
+               w.progress_total_pages, w.progress_rows, w.eta_seconds,
+               uc.backfill_done, uc.backfill_next_page, uc.backfill_started_at,
+               uc.auto_sync_enabled, uc.interval_minutes, uc.next_run_at,
+               uc.last_run_message, uc.extra_params
+        FROM sync_ys_watermarks w
+        LEFT JOIN sync_ys_unit_configs uc ON uc.id = w.domain
+        WHERE {" AND ".join(clauses)}
+        ORDER BY w.domain ASC
     """
     rows = (await db.execute(text(sql), params)).mappings().all()
-    return [
-        SyncWatermarkItem(
-            id=str(r["id"]),
-            domain=str(r["domain"]),
-            domain_title=str(r["domain_title"]),
-            sync_mode=str(r["sync_mode"]),
-            cursor=r["cursor"],
-            last_synced_at=_iso(r["last_synced_at"]),
-            status=str(r["status"]),
-            record_count=int(r["record_count"] or 0),
+
+    # 使用 30s TTL 缓存聚合结果，避免前端 2.5s 轮询时反复全表扫描 62 万行导致卡顿
+    stats_map = await _get_watermark_record_stats(db)
+
+    active_mode = (settings.YS_SYNC_MODE or "mock").lower()
+    items: list[SyncWatermarkItem] = []
+    for r in rows:
+        domain_key = str(r["domain"])
+        record_count = int(r["record_count"] or 0)
+        remote_total = int(r["remote_total"]) if r["remote_total"] is not None else None
+        deleted_cnt, doc_cnt = stats_map.get(domain_key, (0, 0))
+        api_style = str((UNIT_API_CONFIG_MAP.get(domain_key) or {}).get("style") or "")
+        slice_capable = is_slice_capable_domain(domain_key)
+        slice_range = parse_slice_range_extra(r["extra_params"])
+        diff = compute_watermark_diff(
+            domain=domain_key,
+            mode=active_mode,
+            record_count=record_count,
+            remote_total=remote_total,
+            doc_count=doc_cnt,
+            backfill_done=bool(r["backfill_done"]) if r["backfill_done"] is not None else None,
+            backfill_next_page=(
+                int(r["backfill_next_page"]) if r["backfill_next_page"] is not None else None
+            ),
+            backfill_started_at=r["backfill_started_at"],
+            api_style=api_style,
+            status=str(r["status"]) if r["status"] is not None else None,
             last_error=r["last_error"],
-            created_at=_iso_req(r["created_at"]),
-            updated_at=_iso_req(r["updated_at"]),
+            slice_capable=slice_capable,
+            slice_range=slice_range,
         )
-        for r in rows
-    ]
+        items.append(
+            SyncWatermarkItem(
+                id=str(r["id"]),
+                domain=domain_key,
+                domain_title=str(r["domain_title"]),
+                sync_mode=active_mode,
+                cursor=r["cursor"],
+                last_synced_at=_iso(r["last_synced_at"]),
+                status=str(r["status"]),
+                record_count=record_count,
+                remote_total=remote_total,
+                deleted_count=deleted_cnt,
+                doc_count=doc_cnt,
+                last_error=r["last_error"],
+                created_at=_iso_req(r["created_at"]),
+                updated_at=_iso_req(r["updated_at"]),
+                backfill_done=(
+                    bool(r["backfill_done"]) if r["backfill_done"] is not None else None
+                ),
+                backfill_next_page=(
+                    int(r["backfill_next_page"]) if r["backfill_next_page"] is not None else None
+                ),
+                auto_sync_enabled=(
+                    bool(r["auto_sync_enabled"]) if r["auto_sync_enabled"] is not None else None
+                ),
+                interval_minutes=(
+                    int(r["interval_minutes"]) if r["interval_minutes"] is not None else None
+                ),
+                next_run_at=_iso(r["next_run_at"]),
+                last_run_message=r["last_run_message"],
+                live_supported=bool(diff["live_supported"]),
+                diff_state=str(diff["diff_state"]),
+                diff_rows=(int(diff["diff_rows"]) if diff["diff_rows"] is not None else None),
+                sync_hint=str(diff["sync_hint"]),
+                recommended_mode=str(diff["recommended_mode"]),
+                current_slice_month=diff["current_slice_month"],
+                slice_capable=bool(diff.get("slice_capable")),
+                slice_range_start=diff.get("slice_range_start"),
+                slice_range_end=diff.get("slice_range_end"),
+                sync_phase=r["sync_phase"],
+                sync_started_at=_iso(r["sync_started_at"]),
+                progress_pages=(
+                    int(r["progress_pages"]) if r["progress_pages"] is not None else None
+                ),
+                progress_total_pages=(
+                    int(r["progress_total_pages"])
+                    if r["progress_total_pages"] is not None
+                    else None
+                ),
+                progress_rows=(int(r["progress_rows"]) if r["progress_rows"] is not None else None),
+                eta_seconds=int(r["eta_seconds"]) if r["eta_seconds"] is not None else None,
+            )
+        )
+    return items
 
 
 def _map_unit_config(r: Any) -> SyncUnitConfigItem:
@@ -334,18 +495,22 @@ def _map_unit_config(r: Any) -> SyncUnitConfigItem:
 
 async def list_unit_configs(db: AsyncSession) -> list[SyncUnitConfigItem]:
     rows = (
-        await db.execute(
-            text(
-                """
+        (
+            await db.execute(
+                text(
+                    """
                 SELECT id, auto_sync_enabled, interval_minutes, backfill_next_page,
                        backfill_done, backfill_started_at, remote_total, visible_columns,
                        extra_params, last_run_message, last_run_at, next_run_at, updated_at
                 FROM sync_ys_unit_configs
                 ORDER BY id ASC
                 """
+                )
             )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
     return [_map_unit_config(r) for r in rows]
 
 
@@ -355,11 +520,15 @@ async def update_unit_config(
     payload: SyncUnitConfigUpdateRequest,
 ) -> SyncUnitConfigItem:
     existing = (
-        await db.execute(
-            text("SELECT * FROM sync_ys_unit_configs WHERE id = :id"),
-            {"id": unit_key},
+        (
+            await db.execute(
+                text("SELECT * FROM sync_ys_unit_configs WHERE id = :id"),
+                {"id": unit_key},
+            )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     if not existing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -388,11 +557,15 @@ async def update_unit_config(
     await db.commit()
 
     refreshed = (
-        await db.execute(
-            text("SELECT * FROM sync_ys_unit_configs WHERE id = :id"),
-            {"id": unit_key},
+        (
+            await db.execute(
+                text("SELECT * FROM sync_ys_unit_configs WHERE id = :id"),
+                {"id": unit_key},
+            )
         )
-    ).mappings().one()
+        .mappings()
+        .one()
+    )
     return _map_unit_config(refreshed)
 
 
@@ -416,10 +589,10 @@ def _map_settings(r: Any) -> SyncSettingsItem:
 
 async def get_sync_settings(db: AsyncSession) -> SyncSettingsItem:
     row = (
-        await db.execute(
-            text("SELECT * FROM sync_ys_settings ORDER BY id ASC LIMIT 1")
-        )
-    ).mappings().first()
+        (await db.execute(text("SELECT * FROM sync_ys_settings ORDER BY id ASC LIMIT 1")))
+        .mappings()
+        .first()
+    )
     if not row:
         now = utc_now_naive()
         return SyncSettingsItem(
@@ -448,10 +621,10 @@ async def update_sync_settings(
 ) -> SyncSettingsItem:
     now = utc_now_naive()
     row = (
-        await db.execute(
-            text("SELECT id FROM sync_ys_settings WHERE id = 'default'")
-        )
-    ).mappings().first()
+        (await db.execute(text("SELECT id FROM sync_ys_settings WHERE id = 'default'")))
+        .mappings()
+        .first()
+    )
 
     if not row:
         await db.execute(
@@ -534,15 +707,17 @@ async def list_sync_logs(
 
     where_sql = " AND ".join(clauses)
     total = int(
-        (await db.execute(text(f"SELECT COUNT(*) FROM sync_ys_logs WHERE {where_sql}"), params))
-        .scalar()
+        (
+            await db.execute(text(f"SELECT COUNT(*) FROM sync_ys_logs WHERE {where_sql}"), params)
+        ).scalar()
         or 0
     )
     offset = (page - 1) * page_size
     rows = (
-        await db.execute(
-            text(
-                f"""
+        (
+            await db.execute(
+                text(
+                    f"""
                 SELECT id, batch_no, domain, mode, idempotency_key, record_count,
                        duration_ms, status, message, operator_id, created_at
                 FROM sync_ys_logs
@@ -550,10 +725,13 @@ async def list_sync_logs(
                 ORDER BY created_at DESC, id DESC
                 LIMIT :limit OFFSET :offset
                 """
-            ),
-            {**params, "limit": page_size, "offset": offset},
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
 
     items = [
         SyncLogItem(
@@ -649,18 +827,22 @@ async def list_anomalies(
     )
     offset = (page - 1) * page_size
     rows = (
-        await db.execute(
-            text(
-                f"""
+        (
+            await db.execute(
+                text(
+                    f"""
                 SELECT * FROM sync_ys_anomalies
                 WHERE {where_sql}
                 ORDER BY detected_at DESC, id DESC
                 LIMIT :limit OFFSET :offset
                 """
-            ),
-            {**params, "limit": page_size, "offset": offset},
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
     return [_map_anomaly(r) for r in rows], _page_meta(page, page_size, total)
 
 
@@ -722,18 +904,22 @@ async def list_backfill_jobs(
         clauses.append("status = :status_filter")
         params["status_filter"] = status_filter
     rows = (
-        await db.execute(
-            text(
-                f"""
+        (
+            await db.execute(
+                text(
+                    f"""
                 SELECT * FROM sync_ys_backfill_jobs
-                WHERE {' AND '.join(clauses)}
+                WHERE {" AND ".join(clauses)}
                 ORDER BY started_at DESC, id DESC
                 LIMIT :limit
                 """
-            ),
-            params,
+                ),
+                params,
+            )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
     return [map_backfill_job(r) for r in rows]
 
 
@@ -748,10 +934,13 @@ async def list_sync_records(
     doc_code: str | None = None,
     search: str | None = None,
     include_raw_payload: bool = False,
+    include_deleted: bool = False,
 ) -> tuple[list[SyncRecordItem], PageMeta]:
     """sync_ys_records 现有 62 万+ 行，强制分页与单页上限，默认不拉取 raw_payload 大字段。"""
     clauses = ["1=1"]
     params: dict[str, Any] = {}
+    if not include_deleted:
+        clauses.append("COALESCE(status, '') <> 'DELETED'")
     if domain_group and domain_group != "all":
         clauses.append("domain_group = :domain_group")
         params["domain_group"] = domain_group
@@ -786,9 +975,10 @@ async def list_sync_records(
     raw_col = "raw_payload" if include_raw_payload else "NULL AS raw_payload"
     offset = (page - 1) * page_size
     rows = (
-        await db.execute(
-            text(
-                f"""
+        (
+            await db.execute(
+                text(
+                    f"""
                 SELECT id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
                        doc_date, pubts, status, org_name, partner_name, project_code,
                        owner_name, material_code, material_name, qty, amount, is_mock,
@@ -798,10 +988,13 @@ async def list_sync_records(
                 ORDER BY pubts DESC NULLS LAST, id DESC
                 LIMIT :limit OFFSET :offset
                 """
-            ),
-            {**params, "limit": page_size, "offset": offset},
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
 
     items = [
         SyncRecordItem(
@@ -830,6 +1023,122 @@ async def list_sync_records(
         for r in rows
     ]
     return items, _page_meta(page, page_size, total)
+
+
+async def list_deleted_sync_records(
+    db: AsyncSession,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    unit_key: str | None = None,
+    search: str | None = None,
+) -> tuple[list[SyncRecordItem], PageMeta]:
+    """分页查询已软删除（status='DELETED'）的本地镜像记录。"""
+    clauses = ["status = 'DELETED'", "is_mock = false"]
+    params: dict[str, Any] = {}
+    if unit_key and unit_key != "all":
+        clauses.append("unit_key = :unit_key")
+        params["unit_key"] = unit_key
+    if search and search.strip():
+        clauses.append(
+            "(doc_code ILIKE :q OR COALESCE(project_code, '') ILIKE :q "
+            "OR COALESCE(partner_name, '') ILIKE :q OR COALESCE(material_name, '') ILIKE :q)"
+        )
+        params["q"] = f"%{search.strip()}%"
+
+    where_sql = " AND ".join(clauses)
+    total = int(
+        (
+            await db.execute(
+                text(f"SELECT COUNT(*) FROM sync_ys_records WHERE {where_sql}"),
+                params,
+            )
+        ).scalar()
+        or 0
+    )
+    offset = (page - 1) * page_size
+    rows = (
+        (
+            await db.execute(
+                text(
+                    f"""
+                SELECT id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code, doc_date,
+                       pubts, status, org_name, partner_name, project_code, owner_name,
+                       material_code, material_name, qty, amount, is_mock, synced_at
+                FROM sync_ys_records
+                WHERE {where_sql}
+                ORDER BY synced_at DESC, id DESC
+                LIMIT :limit OFFSET :offset
+                """
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
+        )
+        .mappings()
+        .all()
+    )
+
+    items = [
+        SyncRecordItem(
+            id=str(r["id"]),
+            domain_group=str(r["domain_group"]),
+            unit_key=str(r["unit_key"]),
+            row_uid=str(r["row_uid"]),
+            doc_id=r["doc_id"],
+            line_id=r["line_id"],
+            doc_code=str(r["doc_code"]),
+            doc_date=r["doc_date"],
+            pubts=r["pubts"],
+            status=r["status"],
+            org_name=r["org_name"],
+            partner_name=r["partner_name"],
+            project_code=r["project_code"],
+            owner_name=r["owner_name"],
+            material_code=r["material_code"],
+            material_name=r["material_name"],
+            qty=float(r["qty"]) if r["qty"] is not None else None,
+            amount=float(r["amount"]) if r["amount"] is not None else None,
+            is_mock=bool(r["is_mock"]),
+            synced_at=_iso_req(r["synced_at"]),
+            raw_payload=None,
+        )
+        for r in rows
+    ]
+    return items, _page_meta(page, page_size, total)
+
+
+async def purge_deleted_sync_records(
+    db: AsyncSession,
+    *,
+    ids: list[str] | None = None,
+    unit_key: str | None = None,
+    purge_all: bool = False,
+) -> int:
+    """物理彻底删除本地已软删（status='DELETED'）记录，绝不触碰有效在库数据。"""
+    if ids:
+        clean_ids = [str(i).strip() for i in ids if str(i).strip()]
+        if not clean_ids:
+            return 0
+        res = await db.execute(
+            text("DELETE FROM sync_ys_records WHERE status = 'DELETED' AND id = ANY(:ids)"),
+            {"ids": clean_ids},
+        )
+    elif unit_key:
+        res = await db.execute(
+            text("DELETE FROM sync_ys_records WHERE status = 'DELETED' AND unit_key = :unit_key"),
+            {"unit_key": unit_key},
+        )
+    elif purge_all:
+        res = await db.execute(text("DELETE FROM sync_ys_records WHERE status = 'DELETED'"))
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请指定要彻底删除的记录 IDs、业务单元 unit_key 或 purge_all=true",
+        )
+
+    await db.commit()
+    invalidate_watermark_stats_cache()
+    return int(res.rowcount or 0)
 
 
 async def list_org_members(
@@ -864,18 +1173,22 @@ async def list_org_members(
     )
     offset = (page - 1) * page_size
     rows = (
-        await db.execute(
-            text(
-                f"""
+        (
+            await db.execute(
+                text(
+                    f"""
                 SELECT * FROM sync_ys_org_members
                 WHERE {where_sql}
                 ORDER BY name ASC, id ASC
                 LIMIT :limit OFFSET :offset
                 """
-            ),
-            {**params, "limit": page_size, "offset": offset},
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
 
     items = [
         SyncOrgMemberItem(
@@ -902,33 +1215,42 @@ async def list_org_members(
 
 async def get_topology_overview(db: AsyncSession) -> SyncTopologyResponse:
     wm_rows = (
-        await db.execute(
-            text(
-                """
+        (
+            await db.execute(
+                text(
+                    """
                 SELECT domain, domain_title, sync_mode, status, record_count, last_synced_at
                 FROM sync_ys_watermarks
                 ORDER BY domain ASC
                 """
+                )
             )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
 
     cfg_rows = (
-        await db.execute(
-            text(
-                """
+        (
+            await db.execute(
+                text(
+                    """
                 SELECT id, auto_sync_enabled, backfill_done, remote_total
                 FROM sync_ys_unit_configs
                 """
+                )
             )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
     cfg_map = {str(r["id"]): r for r in cfg_rows}
 
     anom_rows = (
-        await db.execute(
-            text(
-                """
+        (
+            await db.execute(
+                text(
+                    """
                 SELECT
                     unit_key,
                     COUNT(*) FILTER (WHERE status = 'open') AS open_total,
@@ -941,16 +1263,18 @@ async def get_topology_overview(db: AsyncSession) -> SyncTopologyResponse:
                 FROM sync_ys_anomalies
                 GROUP BY unit_key
                 """
+                )
             )
         )
-    ).mappings().all()
+        .mappings()
+        .all()
+    )
     anom_map = {str(r["unit_key"]): r for r in anom_rows}
 
     nodes: list[SyncTopologyNode] = []
     seen_units: set[str] = set()
     domain_stats: dict[str, dict[str, int]] = {
-        k: {"unit_count": 0, "local_rows": 0, "open_anomalies": 0}
-        for k, _ in DOMAIN_LANES
+        k: {"unit_count": 0, "local_rows": 0, "open_anomalies": 0} for k, _ in DOMAIN_LANES
     }
 
     for wm in wm_rows:
@@ -973,9 +1297,7 @@ async def get_topology_overview(db: AsyncSession) -> SyncTopologyResponse:
                 domain_group=dg,
                 local_rows=local_rows,
                 remote_total=(
-                    int(cfg["remote_total"])
-                    if cfg and cfg["remote_total"] is not None
-                    else None
+                    int(cfg["remote_total"]) if cfg and cfg["remote_total"] is not None else None
                 ),
                 status=str(wm["status"]),
                 sync_mode=str(wm["sync_mode"]),
@@ -1002,9 +1324,7 @@ async def get_topology_overview(db: AsyncSession) -> SyncTopologyResponse:
         )
         for k, label in DOMAIN_LANES
     ]
-    valid_edges = [
-        e for e in TOPOLOGY_EDGES if e.source in seen_units and e.target in seen_units
-    ]
+    valid_edges = [e for e in TOPOLOGY_EDGES if e.source in seen_units and e.target in seen_units]
     return SyncTopologyResponse(
         data={
             "total_nodes": len(nodes),
@@ -1017,257 +1337,145 @@ async def get_topology_overview(db: AsyncSession) -> SyncTopologyResponse:
     )
 
 
-def _join_export_sql_parts(
-    *,
-    preset: JoinExportPresetKey,
-    date_from: str | None,
-    date_to: str | None,
-    project_code: str | None,
-    search: str | None,
-    join_mode: str,
-) -> tuple[str, str, dict[str, Any]]:
-    meta = JOIN_EXPORT_PRESETS[preset]
-    right_unit = meta.right_units[0]
-    join_kw = "INNER JOIN" if join_mode == "inner" else "LEFT JOIN"
-
-    if preset in ("sales_order_bom", "production_order_bom"):
-        join_cond = (
-            "(r.unit_key = :right_unit AND ("
-            "(l.project_code IS NOT NULL AND l.project_code <> '' AND r.project_code = l.project_code) "
-            "OR (l.material_code IS NOT NULL AND l.material_code <> '' AND r.doc_code = l.material_code)"
-            "))"
-        )
-    elif preset == "sales_order_project_cost":
-        join_cond = (
-            "(r.unit_key = :right_unit AND l.project_code IS NOT NULL "
-            "AND l.project_code <> '' AND r.project_code = l.project_code)"
-        )
-    else:
-        join_cond = (
-            "(r.unit_key = :right_unit AND l.material_code IS NOT NULL "
-            "AND l.material_code <> '' AND r.material_code = l.material_code)"
-        )
-
-    where_clauses = ["l.unit_key = :left_unit"]
-    params: dict[str, Any] = {
-        "left_unit": meta.left_unit,
-        "right_unit": right_unit,
-    }
-    if date_from:
-        where_clauses.append("SUBSTRING(COALESCE(l.doc_date, ''), 1, 10) >= :date_from")
-        params["date_from"] = date_from[:10]
-    if date_to:
-        where_clauses.append("SUBSTRING(COALESCE(l.doc_date, ''), 1, 10) <= :date_to")
-        params["date_to"] = date_to[:10]
-    if project_code and project_code.strip():
-        where_clauses.append("l.project_code = :project_code")
-        params["project_code"] = project_code.strip()
-    if search and search.strip():
-        where_clauses.append(
-            "(l.doc_code ILIKE :kw OR COALESCE(l.partner_name, '') ILIKE :kw "
-            "OR COALESCE(l.material_code, '') ILIKE :kw OR COALESCE(l.material_name, '') ILIKE :kw)"
-        )
-        params["kw"] = f"%{search.strip()}%"
-
-    from_sql = f"sync_ys_records l {join_kw} sync_ys_records r ON {join_cond}"
-    where_sql = " AND ".join(where_clauses)
-    return from_sql, where_sql, params
+__all__ = [
+    "JOIN_EXPORT_PRESETS",
+    "preview_join_export",
+    "stream_join_export_csv",
+]
 
 
-async def preview_join_export(
+async def confirm_unit_backfill(
     db: AsyncSession,
+    unit_key: str,
     *,
-    preset: JoinExportPresetKey,
-    date_from: str | None = None,
-    date_to: str | None = None,
-    project_code: str | None = None,
-    search: str | None = None,
-    join_mode: str = "left",
-    part_size: int = 45000,
-) -> JoinExportPreviewData:
-    meta = JOIN_EXPORT_PRESETS[preset]
-    from_sql, where_sql, params = _join_export_sql_parts(
-        preset=preset,
-        date_from=date_from,
-        date_to=date_to,
-        project_code=project_code,
-        search=search,
-        join_mode=join_mode,
-    )
-
-    # 先统计左表命中行数，再统计联表总展开行数
-    left_count = int(
+    operator_id: str | None = None,
+) -> dict[str, Any]:
+    """管理员确认单元首次同步完成：后续仅按水位增量，不再参与全量/按月切片。"""
+    uc = (
         (
             await db.execute(
-                text(f"SELECT COUNT(*) FROM sync_ys_records l WHERE {where_sql}"),
-                params,
+                text(
+                    "SELECT id, backfill_done, remote_total, extra_params "
+                    "FROM sync_ys_unit_configs WHERE id = :id"
+                ),
+                {"id": unit_key},
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if not uc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"未找到同步单元配置: {unit_key}",
+        )
+    now = utc_now_naive()
+    local_total = int(
+        (
+            await db.execute(
+                text(
+                    "SELECT COUNT(*) FROM sync_ys_records "
+                    "WHERE unit_key = :domain AND is_mock = false "
+                    "AND COALESCE(status, '') <> 'DELETED'"
+                ),
+                {"domain": unit_key},
             )
         ).scalar()
         or 0
     )
-
-    stats_row = (
-        await db.execute(
-            text(
-                f"""
-                SELECT
-                    COUNT(*) AS total_rows,
-                    COUNT(DISTINCT CASE WHEN r.id IS NOT NULL THEN l.id END) AS matched_left
-                FROM {from_sql}
-                WHERE {where_sql}
-                """
-            ),
-            params,
-        )
-    ).mappings().one()
-
-    total_rows = int(stats_row["total_rows"] or 0)
-    matched_left = int(stats_row["matched_left"] or 0)
-    unmatched_left = max(0, left_count - matched_left)
-    total_parts = max(1, math.ceil(total_rows / part_size)) if total_rows > 0 else 0
-
-    parts: list[JoinExportPartRange] = []
-    for p in range(1, total_parts + 1):
-        from_row = (p - 1) * part_size + 1
-        to_row = min(total_rows, p * part_size)
-        parts.append(
-            JoinExportPartRange(
-                part=p,
-                from_row=from_row,
-                to_row=to_row,
-                row_count=max(0, to_row - from_row + 1),
-            )
-        )
-
-    return JoinExportPreviewData(
-        preset=preset,
-        column_count=meta.column_count,
-        left_count=left_count,
-        matched_left_count=matched_left,
-        unmatched_left_count=unmatched_left,
-        total_rows=total_rows,
-        part_size=part_size,
-        total_pages=total_parts,
-        total_parts=total_parts,
-        parts=parts,
+    remote_total = int(uc["remote_total"]) if uc["remote_total"] is not None else None
+    marker = (
+        f"R|{now.strftime('%Y%m%d%H%M%S')}|{remote_total}"
+        if (remote_total is not None and local_total != remote_total)
+        else None
     )
-
-
-async def stream_join_export_csv(
-    db: AsyncSession,
-    *,
-    preset: JoinExportPresetKey,
-    date_from: str | None = None,
-    date_to: str | None = None,
-    project_code: str | None = None,
-    search: str | None = None,
-    join_mode: str = "left",
-    part: int = 1,
-    part_size: int = 45000,
-) -> AsyncGenerator[bytes, None]:
-    """分批流式输出 UTF-8 BOM 联表 CSV，避免大导出内存溢出（OOM）。"""
-    from_sql, where_sql, params = _join_export_sql_parts(
-        preset=preset,
-        date_from=date_from,
-        date_to=date_to,
-        project_code=project_code,
-        search=search,
-        join_mode=join_mode,
+    cursor = to_cst_str(now)
+    cleaned_extra = update_extra_params(
+        str(uc["extra_params"] or "") or None, clear_slice_range=True
     )
-
-    header_buf = io.StringIO()
-    header_buf.write("\ufeff")
-    csv.writer(header_buf).writerow(
-        [
-            "主表单据号",
-            "主表日期",
-            "主表状态",
-            "项目编码",
-            "往来单位",
-            "负责人",
-            "主表物料编码",
-            "主表物料名称",
-            "主表数量",
-            "主表金额",
-            "关联表单据号",
-            "关联表日期",
-            "关联物料编码",
-            "关联物料名称",
-            "关联数量",
-            "关联金额",
-        ]
+    msg = (
+        f"[{(settings.YS_SYNC_MODE or 'mock').lower()}] {unit_key} 首次同步完成已人工确认："
+        f"后续仅按水位增量，不再参与全量/按月切片"
+        f"（本地 {local_total} / 远端 {remote_total if remote_total is not None else '未知'}）"
     )
-    yield header_buf.getvalue().encode("utf-8")
-
-    base_offset = (max(1, part) - 1) * part_size
-    remaining = part_size
-    batch_size = 500
-    fetched = 0
-
-    while remaining > 0:
-        cur_limit = min(batch_size, remaining)
-        cur_offset = base_offset + fetched
-        rows = (
-            await db.execute(
-                text(
-                    f"""
-                    SELECT
-                        l.doc_code AS l_doc_code,
-                        l.doc_date AS l_doc_date,
-                        l.status AS l_status,
-                        l.project_code AS l_project_code,
-                        l.partner_name AS l_partner_name,
-                        l.owner_name AS l_owner_name,
-                        l.material_code AS l_material_code,
-                        l.material_name AS l_material_name,
-                        l.qty AS l_qty,
-                        l.amount AS l_amount,
-                        r.doc_code AS r_doc_code,
-                        r.doc_date AS r_doc_date,
-                        r.material_code AS r_material_code,
-                        r.material_name AS r_material_name,
-                        r.qty AS r_qty,
-                        r.amount AS r_amount
-                    FROM {from_sql}
-                    WHERE {where_sql}
-                    ORDER BY l.doc_date DESC NULLS LAST, l.id ASC, r.id ASC
-                    LIMIT :limit OFFSET :offset
-                    """
-                ),
-                {**params, "limit": cur_limit, "offset": cur_offset},
+    await db.execute(
+        text(
+            """
+            UPDATE sync_ys_unit_configs
+            SET backfill_done = true,
+                backfill_next_page = 1,
+                backfill_started_at = :marker,
+                extra_params = :extra,
+                last_run_message = :msg,
+                last_run_at = :now,
+                updated_at = :now
+            WHERE id = :domain
+            """
+        ),
+        {
+            "marker": marker,
+            "extra": cleaned_extra,
+            "msg": msg,
+            "now": now,
+            "domain": unit_key,
+        },
+    )
+    await db.execute(
+        text(
+            """
+            UPDATE sync_ys_watermarks
+            SET cursor = :cursor,
+                status = 'succeeded',
+                last_error = NULL,
+                record_count = :record_count,
+                sync_started_at = NULL,
+                sync_phase = NULL,
+                progress_pages = NULL,
+                progress_total_pages = NULL,
+                progress_rows = NULL,
+                eta_seconds = NULL,
+                updated_at = :now
+            WHERE domain = :domain
+            """
+        ),
+        {
+            "cursor": cursor,
+            "record_count": local_total,
+            "now": now,
+            "domain": unit_key,
+        },
+    )
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_logs (
+                id, batch_no, domain, mode, idempotency_key,
+                record_count, duration_ms, status, message, operator_id, created_at
+            ) VALUES (
+                :id, :batch_no, :domain, :mode, :idempotency_key,
+                :record_count, :duration_ms, 'succeeded', :message, :operator_id, :created_at
             )
-        ).mappings().all()
-
-        if not rows:
-            break
-
-        chunk_buf = io.StringIO()
-        writer = csv.writer(chunk_buf)
-        for row in rows:
-            writer.writerow(
-                [
-                    row["l_doc_code"] or "",
-                    (row["l_doc_date"] or "")[:10],
-                    row["l_status"] or "",
-                    row["l_project_code"] or "",
-                    row["l_partner_name"] or "",
-                    row["l_owner_name"] or "",
-                    row["l_material_code"] or "",
-                    row["l_material_name"] or "",
-                    float(row["l_qty"] or 0.0),
-                    float(row["l_amount"] or 0.0),
-                    row["r_doc_code"] or "",
-                    (row["r_doc_date"] or "")[:10],
-                    row["r_material_code"] or "",
-                    row["r_material_name"] or "",
-                    "" if row["r_qty"] is None else float(row["r_qty"]),
-                    "" if row["r_amount"] is None else float(row["r_amount"]),
-                ]
-            )
-        yield chunk_buf.getvalue().encode("utf-8")
-
-        got = len(rows)
-        fetched += got
-        remaining -= got
-        if got < cur_limit:
-            break
+            """
+        ),
+        {
+            "id": f"log-{uuid.uuid4().hex[:24]}",
+            "batch_no": f"CONFIRM-{now.strftime('%Y%m%d%H%M%S')}-{unit_key[:12]}",
+            "domain": unit_key,
+            "mode": (settings.YS_SYNC_MODE or "mock").lower(),
+            "idempotency_key": f"{unit_key}:confirm:{now.strftime('%Y%m%d%H%M%S%f')}",
+            "record_count": local_total,
+            "duration_ms": 1,
+            "message": msg,
+            "operator_id": operator_id,
+            "created_at": now,
+        },
+    )
+    await db.commit()
+    return {
+        "domain": unit_key,
+        "backfill_done": True,
+        "local_total": local_total,
+        "remote_total": remote_total,
+        "cursor": cursor,
+        "message": msg,
+    }

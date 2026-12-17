@@ -395,7 +395,9 @@ async def _build_quality_checks(
         inv_cnt_res = await db.execute(
             text(
                 "SELECT COUNT(*) FROM sync_ys_records "
-                "WHERE unit_key = 'scm_material_out' AND COALESCE(qty, 0) > 0 AND COALESCE(amount, 0) = 0"
+                "WHERE unit_key = 'scm_material_out' AND is_mock = false "
+                "AND COALESCE(status, '') <> 'DELETED' "
+                "AND COALESCE(qty, 0) > 0 AND COALESCE(amount, 0) = 0"
             )
         )
         unposted_cnt = int(inv_cnt_res.scalar() or 0)
@@ -430,7 +432,8 @@ async def _build_quality_checks(
                 "COALESCE(SUM(CASE WHEN doc_code = '6001' THEN amount ELSE 0 END), 0) AS rev_6001, "
                 "COALESCE(SUM(CASE WHEN doc_code = '6401' THEN amount ELSE 0 END), 0) AS cost_6401 "
                 "FROM sync_ys_records "
-                "WHERE unit_key = 'fin_subject_balance' AND doc_code IN ('6001', '6401')"
+                "WHERE unit_key = 'fin_subject_balance' AND is_mock = false "
+                "AND COALESCE(status, '') <> 'DELETED' AND doc_code IN ('6001', '6401')"
             )
         )
         gl_row = gl_res.mappings().one()
@@ -789,7 +792,8 @@ async def get_order_drilldown(
             """
             SELECT doc_code, doc_date, partner_name, material_code, qty, amount
             FROM sync_ys_records
-            WHERE unit_key = 'scm_purchase_order' AND project_code IN :projects
+            WHERE unit_key = 'scm_purchase_order' AND is_mock = false
+              AND COALESCE(status, '') <> 'DELETED' AND project_code IN :projects
             ORDER BY doc_date DESC NULLS LAST, id DESC
             LIMIT 100
             """
@@ -818,7 +822,8 @@ async def get_order_drilldown(
             """
             SELECT doc_code, doc_date, material_code, material_name, qty, amount
             FROM sync_ys_records
-            WHERE unit_key = 'scm_material_out' AND project_code IN :projects
+            WHERE unit_key = 'scm_material_out' AND is_mock = false
+              AND COALESCE(status, '') <> 'DELETED' AND project_code IN :projects
             ORDER BY doc_date DESC NULLS LAST, id DESC
             LIMIT 150
             """
@@ -846,7 +851,8 @@ async def get_order_drilldown(
             """
             SELECT doc_code, doc_date, partner_name, material_code, amount
             FROM sync_ys_records
-            WHERE unit_key = 'mfg_subcontract_order' AND project_code IN :projects
+            WHERE unit_key = 'mfg_subcontract_order' AND is_mock = false
+              AND COALESCE(status, '') <> 'DELETED' AND project_code IN :projects
             ORDER BY doc_date DESC NULLS LAST, id DESC
             LIMIT 50
             """
@@ -867,7 +873,8 @@ async def get_order_drilldown(
             """
             SELECT doc_code, doc_date, partner_name, material_code, qty, amount
             FROM sync_ys_records
-            WHERE unit_key = 'scm_purchase_order' AND material_code IN :mats
+            WHERE unit_key = 'scm_purchase_order' AND is_mock = false
+              AND COALESCE(status, '') <> 'DELETED' AND material_code IN :mats
             ORDER BY doc_date DESC NULLS LAST, id DESC
             LIMIT 30
             """
@@ -903,6 +910,8 @@ async def get_order_drilldown(
                     doc_id
                 FROM sync_ys_records
                 WHERE unit_key = 'mfg_bom'
+                  AND is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
                   AND (project_code IN :bkeys OR doc_code IN :bkeys)
                   AND doc_id IS NOT NULL
                 ORDER BY COALESCE(NULLIF(project_code, ''), doc_code), pubts DESC NULLS LAST
@@ -910,7 +919,8 @@ async def get_order_drilldown(
             SELECT b.material_code, MAX(b.material_name) AS material_name, SUM(COALESCE(b.qty, 0)) AS std_qty
             FROM sync_ys_records b
             JOIN latest_bom lb ON b.doc_id = lb.doc_id
-            WHERE b.unit_key = 'mfg_bom' AND b.material_code IS NOT NULL
+            WHERE b.unit_key = 'mfg_bom' AND b.is_mock = false
+              AND COALESCE(b.status, '') <> 'DELETED' AND b.material_code IS NOT NULL
             GROUP BY b.material_code
             LIMIT 200
             """
@@ -927,6 +937,8 @@ async def get_order_drilldown(
             SELECT material_code, SUM(COALESCE(amount, 0)) AS amt, SUM(COALESCE(qty, 0)) AS qty
             FROM sync_ys_records
             WHERE unit_key = 'fin_inventory_cost'
+              AND is_mock = false
+              AND COALESCE(status, '') <> 'DELETED'
               AND material_code IN :mats
               AND COALESCE(qty, 0) > 0
             GROUP BY material_code

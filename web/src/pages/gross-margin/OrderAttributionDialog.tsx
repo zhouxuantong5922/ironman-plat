@@ -89,7 +89,7 @@ function OrderAttributionDialogBody({
             variant="outline"
             onClick={() => {
               onClose();
-              void navigate("/sync?tab=records&unit=sales_order");
+              void navigate("/governance/ys-sync?tab=records&unit=sales_order");
             }}
           >
             <ExternalLink className="size-3.5" aria-hidden />

@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 from sqlalchemy import text
@@ -83,7 +85,47 @@ async def test_circuit_breaker_blocks_writes_and_allows_readonly_governance() ->
             )
             assert dl_resp.status_code == 200
             assert "text/csv" in dl_resp.headers["content-type"]
-            assert dl_resp.content.decode("utf-8").startswith("\ufeff主表单据号,主表日期,")
+            csv_text = dl_resp.content.decode("utf-8")
+            assert csv_text.startswith("\ufeff累计预收款开票金额,订单状态,单据日期,")
+            assert ",单据编号," in csv_text
+            assert ",BOM匹配方式," in csv_text
+
+            # 5. 多卷生成任务与关联差异核对文件下载测试
+            job_resp = await client.post(
+                "/api/sync/join-export/jobs",
+                json={
+                    "preset": "sales_order_bom",
+                    "dateFrom": "2026-12-01",
+                    "dateTo": "2026-12-10",
+                    "partSize": 500,
+                },
+            )
+            assert job_resp.status_code == 200
+            job_id = job_resp.json()["data"]["job_id"]
+
+            job_data = None
+            for _ in range(40):
+                poll_resp = await client.get(f"/api/sync/join-export/jobs/{job_id}")
+                assert poll_resp.status_code == 200
+                job_data = poll_resp.json()["data"]
+                if job_data["status"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.1)
+
+            assert job_data is not None
+            assert job_data["status"] == "completed"
+            assert job_data["column_count"] == 71
+            assert job_data["reconciliation"]["unique_order_count"] >= 0
+            vol_files = [f for f in job_data["files"] if f["kind"] == "volume"]
+            if job_data["total_rows"] > 0:
+                assert len(vol_files) >= 1
+                f_resp = await client.get(
+                    f"/api/sync/join-export/jobs/{job_id}/files/{vol_files[0]['file_key']}"
+                )
+                assert f_resp.status_code == 200
+                assert f_resp.content.decode("utf-8").startswith(
+                    "\ufeff累计预收款开票金额,订单状态,单据日期,"
+                )
     finally:
         settings.YS_SYNC_ENABLED = orig_enabled
         await main_engine.dispose()

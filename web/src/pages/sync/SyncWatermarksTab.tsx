@@ -2,15 +2,28 @@ import {
   AlertCircle,
   CheckCircle2,
   Database,
+  Layers,
+  Loader2,
+  Pause,
   Play,
   RefreshCw,
   Search,
   ShieldAlert,
+  Square,
+  Trash2,
+  X,
+  XCircle,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  confirmUnitBackfillApi,
+  fetchWatermarks,
   fmtDateTime,
+  stopUnitSyncApi,
+  triggerSyncDomainApi,
   type SyncStatusResponse,
+  type SyncWatermarkItem,
   useTriggerSyncMutation,
   useWatermarksQuery,
 } from "../../api/sync";
@@ -21,6 +34,103 @@ import { Card, CardContent, CardHeader, CardTitle } from "#components/ui/card";
 import { Input } from "#components/ui/input";
 import { Skeleton } from "#components/ui/skeleton";
 import { StatusToneBadge } from "../gross-margin/StatusToneBadge";
+import { DeletedRecordsDrawer } from "./DeletedRecordsDrawer";
+
+interface BatchItemResult {
+  readonly domain: string;
+  readonly title: string;
+  readonly ok: boolean;
+  readonly message: string;
+}
+
+interface BatchProgressState {
+  readonly mode: "selected" | "diff" | "all";
+  readonly status: "running" | "paused" | "stopped" | "completed";
+  readonly total: number;
+  readonly completed: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly currentDomain: string | null;
+  readonly currentTitle: string | null;
+  readonly results: readonly BatchItemResult[];
+}
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const parseUtcDate = (raw: string | null | undefined): Date | null => {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+const fmtDuration = (seconds: number): string => {
+  const safe = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}:${String(m % 60).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${m}:${String(s).padStart(2, "0")}`;
+};
+
+const PHASE_LABEL: Record<string, string> = {
+  backfill: "断点回填",
+  slice_backfill: "按月切片回填",
+  incremental: "水位增量",
+  range: "时间窗补采",
+  backfill_pending: "待补扫历史",
+};
+
+const buildProgressText = (
+  wm: SyncWatermarkItem,
+  active = true,
+): string => {
+  const parts: string[] = [];
+  if (wm.sync_phase) {
+    if (wm.sync_phase === "slice_backfill") {
+      const rangeLabel =
+        wm.slice_range_start && wm.slice_range_end
+          ? `${wm.slice_range_start}~${wm.slice_range_end}`
+          : wm.current_slice_month;
+      const currentLabel =
+        wm.current_slice_month && wm.current_slice_month !== rangeLabel
+          ? ` · 当前 ${wm.current_slice_month}`
+          : "";
+      parts.push(
+        rangeLabel ? `按月切片 ${rangeLabel}${currentLabel}` : "按月切片补采",
+      );
+    } else {
+      parts.push(PHASE_LABEL[wm.sync_phase] ?? wm.sync_phase);
+    }
+  }
+  if (wm.progress_pages != null) {
+    parts.push(
+      wm.progress_total_pages != null
+        ? `第 ${wm.progress_pages}/${wm.progress_total_pages} 页`
+        : `已处理 ${wm.progress_pages} 页`,
+    );
+  }
+  if (wm.progress_rows != null && wm.progress_rows > 0) {
+    parts.push(`本段 ${wm.progress_rows.toLocaleString("zh-CN")} 行`);
+  }
+  if (active) {
+    const started = parseUtcDate(wm.sync_started_at);
+    if (started) {
+      const elapsed = (Date.now() - started.getTime()) / 1000;
+      if (elapsed > 0) parts.push(`已用 ${fmtDuration(elapsed)}`);
+    }
+    if (wm.eta_seconds != null) {
+      parts.push(`预计剩余 ${fmtDuration(wm.eta_seconds)}`);
+    }
+  }
+  return parts.join(" · ");
+};
 
 export function SyncWatermarksTab({
   statusData,
@@ -31,42 +141,487 @@ export function SyncWatermarksTab({
 }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [onlyDiff, setOnlyDiff] = useState(false);
+  const [deletedDrawerOpen, setDeletedDrawerOpen] = useState(false);
+  const [selectedDomains, setSelectedDomains] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
   } | null>(null);
+  const [batchProgress, setBatchProgress] = useState<BatchProgressState | null>(
+    null,
+  );
+  const cancelBatchRef = useRef(false);
+  const pauseBatchRef = useRef(false);
+  const resumeResolverRef = useRef<(() => void) | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const [sliceTarget, setSliceTarget] = useState<{
+    domain: string;
+    title: string;
+  } | null>(null);
+  const [sliceStartMonth, setSliceStartMonth] = useState("");
+  const [sliceEndMonth, setSliceEndMonth] = useState("");
+  const [sliceSubmitting, setSliceSubmitting] = useState(false);
+  const [confirmingDomain, setConfirmingDomain] = useState<string | null>(null);
 
-  const watermarksQuery = useWatermarksQuery({ status: statusFilter });
   const triggerMutation = useTriggerSyncMutation();
-  const syncEnabled = statusData?.enabled ?? false;
+  const queryClient = useQueryClient();
+  const isBatchRunning = batchProgress?.status === "running";
+  const isBatchPaused = batchProgress?.status === "paused";
+  const isBatchActive = isBatchRunning || isBatchPaused;
   const summary = statusData?.summary;
+  const hasRemoteActive =
+    (summary?.running_units ?? 0) > 0 || (summary?.queued_units ?? 0) > 0;
+  const watermarksQuery = useWatermarksQuery(
+    { status: statusFilter },
+    {
+      polling:
+        isBatchRunning || triggerMutation.isPending || hasRemoteActive,
+    },
+  );
+  const syncEnabled = statusData?.enabled ?? false;
+  const isMockMode = (statusData?.mode ?? "mock") === "mock";
+  const allItems = watermarksQuery.data?.data ?? [];
+
+  const runningCount = useMemo(
+    () => allItems.filter((item) => item.status === "running").length,
+    [allItems],
+  );
+  const queuedCount = useMemo(
+    () => allItems.filter((item) => item.status === "queued").length,
+    [allItems],
+  );
+
+  const isDocExpandedMatch = (item: SyncWatermarkItem): boolean =>
+    item.remote_total !== null &&
+    item.remote_total !== undefined &&
+    item.doc_count !== null &&
+    item.doc_count !== undefined &&
+    item.doc_count === item.remote_total &&
+    item.record_count > item.remote_total;
+
+  const hasRowDiff = (item: SyncWatermarkItem): boolean => {
+    if (item.diff_state) {
+      // 仅未在运行且需要处理的差异计入“待同步差异”；running/queued 已在执行中
+      return (
+        item.diff_state === "backfill_pending" ||
+        item.diff_state === "missing" ||
+        item.diff_state === "extra"
+      );
+    }
+    return (
+      item.remote_total !== null &&
+      item.remote_total !== undefined &&
+      item.remote_total !== item.record_count &&
+      !isDocExpandedMatch(item)
+    );
+  };
+
+  const diffItems = useMemo(
+    () => allItems.filter(hasRowDiff),
+    [allItems],
+  );
+  const diffCount = diffItems.length;
+  const totalDeletedCount = useMemo(
+    () => allItems.reduce((acc, item) => acc + (item.deleted_count ?? 0), 0),
+    [allItems],
+  );
 
   const filtered = useMemo(() => {
-    const list = watermarksQuery.data?.data ?? [];
     const kw = search.trim().toLowerCase();
-    if (!kw) return list;
-    return list.filter(
-      (item) =>
+    return allItems.filter((item) => {
+      if (onlyDiff && !hasRowDiff(item)) return false;
+      if (!kw) return true;
+      return (
         item.domain.toLowerCase().includes(kw) ||
-        item.domain_title.toLowerCase().includes(kw),
-    );
-  }, [watermarksQuery.data, search]);
+        item.domain_title.toLowerCase().includes(kw)
+      );
+    });
+  }, [allItems, search, onlyDiff]);
 
-  const handleTrigger = async (domain: string) => {
-    setFeedback(null);
+  const filteredDomains = useMemo(
+    () => filtered.map((item) => item.domain),
+    [filtered],
+  );
+  const selectedVisibleCount = useMemo(
+    () => filteredDomains.filter((d) => selectedDomains.has(d)).length,
+    [filteredDomains, selectedDomains],
+  );
+  const allVisibleSelected =
+    filteredDomains.length > 0 &&
+    selectedVisibleCount === filteredDomains.length;
+
+  const toggleSelectAllVisible = () => {
+    setSelectedDomains((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const d of filteredDomains) next.delete(d);
+      } else {
+        for (const d of filteredDomains) next.add(d);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectOne = (domain: string) => {
+    setSelectedDomains((prev) => {
+      const next = new Set(prev);
+      if (next.has(domain)) next.delete(domain);
+      else next.add(domain);
+      return next;
+    });
+  };
+
+  /** 服务端 diff 模式统一按差异状态选择：水位增量 / 断点续拉 / 全量对账，前端不再猜测模式 */
+  const computeSyncPayload = (): { mode: "diff"; background: true } => ({
+    mode: "diff",
+    background: true,
+  });
+
+  /** 触发后台同步并轮询水位直至后台任务结束；期间支持停止（服务端保留断点） */
+  const syncUnitUntilDone = async (
+    item: SyncWatermarkItem,
+    onProgressUpdate?: (progressMsg: string) => void,
+  ): Promise<string> => {
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    let lastMsg = item.last_run_message ?? item.sync_hint ?? "";
     try {
       const res = await triggerMutation.mutateAsync({
-        domain,
-        payload: { mode: "incremental" },
+        domain: item.domain,
+        payload: computeSyncPayload(),
+        signal: controller.signal,
       });
-      setFeedback({ type: "success", text: res.message });
+      lastMsg = res.message;
+      if (onProgressUpdate) onProgressUpdate(res.message);
+      if (res.status === "running" && !res.has_more) {
+        return lastMsg;
+      }
+      let pollCount = 0;
+      const maxPolls = 1200; // 约 40 分钟，足够后台任务按周期连续续拉
+      while (pollCount < maxPolls) {
+        if (cancelBatchRef.current) {
+          await stopUnitSyncApi(item.domain).catch(() => undefined);
+          break;
+        }
+        await sleep(2000);
+        pollCount += 1;
+        try {
+          const wmRes = await fetchWatermarks(
+            { domain: item.domain },
+            controller.signal,
+          );
+          const wm = wmRes.data[0];
+          if (!wm) break;
+          const progressMsg = buildProgressText(
+            wm,
+            wm.status === "running" || wm.status === "queued",
+          );
+          if (progressMsg && onProgressUpdate) {
+            onProgressUpdate(progressMsg);
+          }
+          if (wm.last_run_message) lastMsg = wm.last_run_message;
+          if (wm.status !== "running" && wm.status !== "queued") break;
+        } catch (pollErr) {
+          if (pollErr instanceof DOMException && pollErr.name === "AbortError") {
+            throw pollErr;
+          }
+          // 忽略偶发轮询抖动，继续等待后台任务
+        }
+      }
+      return lastMsg;
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sync"] });
+    }
+  };
+
+  const openSliceRange = (wm: SyncWatermarkItem) => {
+    const fallbackMonth = new Date().toISOString().slice(0, 7);
+    const defaultMonth =
+      wm.slice_range_end || wm.current_slice_month || fallbackMonth;
+    setSliceTarget({ domain: wm.domain, title: wm.domain_title });
+    setSliceStartMonth(wm.slice_range_start || defaultMonth);
+    setSliceEndMonth(wm.slice_range_end || defaultMonth);
+    setFeedback(null);
+  };
+
+  const handleSubmitSlice = async () => {
+    if (
+      !sliceTarget ||
+      !sliceStartMonth ||
+      !sliceEndMonth ||
+      sliceSubmitting
+    ) {
+      return;
+    }
+    setSliceSubmitting(true);
+    try {
+      const res = await triggerSyncDomainApi(sliceTarget.domain, {
+        mode: "full",
+        background: true,
+        sliceStartMonth,
+        sliceEndMonth,
+      });
+      setFeedback({
+        type: "success",
+        text: `已提交 ${sliceTarget.title} 切片补采（${sliceStartMonth}~${sliceEndMonth}）：${res.message}`,
+      });
+      setSliceTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ["sync"] });
     } catch (err) {
       setFeedback({
         type: "error",
-        text: err instanceof Error ? err.message : "触发同步失败",
+        text: err instanceof Error ? err.message : "提交切片补采失败",
       });
+    } finally {
+      setSliceSubmitting(false);
     }
   };
+
+  const handleConfirmBackfill = async (wm: SyncWatermarkItem) => {
+    if (confirmingDomain) return;
+    setConfirmingDomain(wm.domain);
+    try {
+      const res = await confirmUnitBackfillApi(wm.domain);
+      setFeedback({ type: "success", text: res.message });
+      await queryClient.invalidateQueries({ queryKey: ["sync"] });
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "确认首次同步完成失败",
+      });
+    } finally {
+      setConfirmingDomain(null);
+    }
+  };
+
+  const handleTrigger = async (wm: SyncWatermarkItem) => {
+    setFeedback(null);
+    cancelBatchRef.current = false;
+    pauseBatchRef.current = false;
+    try {
+      const msg = await syncUnitUntilDone(wm, (progressMsg) => {
+        setFeedback({ type: "success", text: progressMsg });
+      });
+      setFeedback({ type: "success", text: msg });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        await stopUnitSyncApi(wm.domain).catch(() => undefined);
+        setFeedback({ type: "error", text: `已手动停止 ${wm.domain_title} 同步（已落库页进度已保留）` });
+      } else {
+        setFeedback({
+          type: "error",
+          text: err instanceof Error ? err.message : "触发同步失败",
+        });
+      }
+    }
+  };
+
+  const handlePauseBatch = () => {
+    pauseBatchRef.current = true;
+    setBatchProgress((prev) =>
+      prev && prev.status === "running" ? { ...prev, status: "paused" } : prev,
+    );
+  };
+
+  const handleResumeBatch = () => {
+    pauseBatchRef.current = false;
+    setBatchProgress((prev) =>
+      prev && prev.status === "paused" ? { ...prev, status: "running" } : prev,
+    );
+    if (resumeResolverRef.current) {
+      const resolve = resumeResolverRef.current;
+      resumeResolverRef.current = null;
+      resolve();
+    }
+  };
+
+  const handleStopBatch = () => {
+    cancelBatchRef.current = true;
+    pauseBatchRef.current = false;
+    const currentDomain = batchProgress?.currentDomain;
+    if (currentDomain) {
+      void stopUnitSyncApi(currentDomain).catch(() => undefined);
+    }
+    abortControllerRef.current?.abort();
+    if (resumeResolverRef.current) {
+      const resolve = resumeResolverRef.current;
+      resumeResolverRef.current = null;
+      resolve();
+    }
+  };
+
+  const runBatchSync = async (
+    targets: readonly SyncWatermarkItem[],
+    mode: "selected" | "diff" | "all",
+  ) => {
+    if (targets.length === 0 || !syncEnabled || isBatchActive) return;
+
+    setFeedback(null);
+    cancelBatchRef.current = false;
+    pauseBatchRef.current = false;
+
+    let completed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    const results: BatchItemResult[] = [];
+
+    setBatchProgress({
+      mode,
+      status: "running",
+      total: targets.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      currentDomain: targets[0]?.domain ?? null,
+      currentTitle: targets[0]?.domain_title ?? null,
+      results: [],
+    });
+
+    for (const item of targets) {
+      // 若用户点击了暂停，在当前表完成后原地挂起等待“继续”或“停止”
+      if (pauseBatchRef.current && !cancelBatchRef.current) {
+        setBatchProgress({
+          mode,
+          status: "paused",
+          total: targets.length,
+          completed,
+          succeeded,
+          failed,
+          currentDomain: item.domain,
+          currentTitle: item.domain_title,
+          results: [...results],
+        });
+        await new Promise<void>((resolve) => {
+          resumeResolverRef.current = resolve;
+        });
+      }
+
+      if (cancelBatchRef.current) {
+        setBatchProgress({
+          mode,
+          status: "stopped",
+          total: targets.length,
+          completed,
+          succeeded,
+          failed,
+          currentDomain: null,
+          currentTitle: null,
+          results: [...results],
+        });
+        return;
+      }
+
+      setBatchProgress({
+        mode,
+        status: pauseBatchRef.current ? "paused" : "running",
+        total: targets.length,
+        completed,
+        succeeded,
+        failed,
+        currentDomain: item.domain,
+        currentTitle: item.domain_title,
+        results: [...results],
+      });
+
+      try {
+        const finalMsg = await syncUnitUntilDone(item, (roundMsg) => {
+          setBatchProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  currentTitle: `${item.domain_title}（${roundMsg}）`,
+                }
+              : prev,
+          );
+        });
+        succeeded += 1;
+        results.push({
+          domain: item.domain,
+          title: item.domain_title,
+          ok: true,
+          message: finalMsg,
+        });
+      } catch (err) {
+        const isAborted = err instanceof DOMException && err.name === "AbortError";
+        if (isAborted || cancelBatchRef.current) {
+          await stopUnitSyncApi(item.domain).catch(() => undefined);
+          results.push({
+            domain: item.domain,
+            title: item.domain_title,
+            ok: false,
+            message: "已手动停止（已落库页进度与断点已保留）",
+          });
+          setBatchProgress({
+            mode,
+            status: "stopped",
+            total: targets.length,
+            completed,
+            succeeded,
+            failed: failed + 1,
+            currentDomain: null,
+            currentTitle: null,
+            results: [...results],
+          });
+          return;
+        }
+        failed += 1;
+        results.push({
+          domain: item.domain,
+          title: item.domain_title,
+          ok: false,
+          message: err instanceof Error ? err.message : "同步失败",
+        });
+      }
+
+      completed += 1;
+      setBatchProgress({
+        mode,
+        status:
+          completed >= targets.length
+            ? "completed"
+            : cancelBatchRef.current
+              ? "stopped"
+              : pauseBatchRef.current
+                ? "paused"
+                : "running",
+        total: targets.length,
+        completed,
+        succeeded,
+        failed,
+        currentDomain: completed >= targets.length ? null : item.domain,
+        currentTitle: completed >= targets.length ? null : item.domain_title,
+        results: [...results],
+      });
+    }
+
+    if (mode === "selected") {
+      setSelectedDomains(new Set());
+    }
+  };
+
+  const handleSyncSelected = () => {
+    const targets = allItems.filter((item) => selectedDomains.has(item.domain));
+    void runBatchSync(targets, "selected");
+  };
+
+  const handleSyncDiff = () => {
+    void runBatchSync(diffItems, "diff");
+  };
+
+  const handleSyncAll = () => {
+    void runBatchSync(allItems, "all");
+  };
+
+  const progressPct =
+    batchProgress && batchProgress.total > 0
+      ? Math.round((batchProgress.completed / batchProgress.total) * 100)
+      : 0;
 
   return (
     <div className="space-y-4">
@@ -85,6 +640,10 @@ export function SyncWatermarksTab({
             <p className="mt-1 text-xs text-muted-foreground">
               覆盖 {summary?.watermarks_count ?? 0} 个水位线域 /{" "}
               {summary?.unit_configs_count ?? 0} 个同步单元
+            </p>
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              运行中 {summary?.running_units ?? runningCount} · 排队 {summary?.queued_units ?? queuedCount} · 待续拉{" "}
+              {summary?.partial_units ?? 0} · 失败 {summary?.failed_units ?? 0}
             </p>
           </CardContent>
         </Card>
@@ -145,6 +704,175 @@ export function SyncWatermarksTab({
         </Card>
       </div>
 
+      {/* 数据一致性与驾驶舱可用性确认横幅 */}
+      <Alert variant={diffCount === 0 ? "default" : "default"} className={diffCount === 0 ? "border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30" : "border-amber-300 bg-amber-50/60 dark:border-amber-800 dark:bg-amber-950/25"}>
+        {diffCount === 0 ? (
+          <CheckCircle2 className="size-4 text-emerald-600" />
+        ) : (
+          <AlertCircle className="size-4 text-amber-600" />
+        )}
+        <AlertTitle className="text-xs font-semibold">
+          {diffCount === 0
+            ? "镜像一致性确认：全部已配置业务表均已与用友远端对齐（可用于驾驶舱与看板汇总）"
+            : `镜像一致性确认：当前共 ${allItems.length - diffCount} 张表已对齐，仍有 ${diffCount} 张表存在待同步或口径差异`}
+        </AlertTitle>
+        <AlertDescription className="text-xs text-muted-foreground">
+          {diffCount === 0
+            ? "所有有效单据均已排除模拟数据与已软删单据，各驾驶舱、毛利、应收及比价看板统计口径一致。"
+            : "点击下方「仅同步差异」将统一转入后台任务：未回填表从断点/按月切片续拉，缺行表先水位增量再自动补扫，全程全局限速并展示进度与预计剩余时间。"}
+        </AlertDescription>
+      </Alert>
+
+      {/* 批量 / 一键全同步实时进度提示卡片 */}
+      {batchProgress && (
+        <Card size="sm" className="border-primary/40 bg-primary/5">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {batchProgress.status === "running" ? (
+                <Loader2 className="size-4 animate-spin text-primary" />
+              ) : batchProgress.status === "paused" ? (
+                <Pause className="size-4 text-amber-600" />
+              ) : batchProgress.status === "stopped" || batchProgress.failed > 0 ? (
+                <AlertCircle className="size-4 text-amber-600" />
+              ) : (
+                <CheckCircle2 className="size-4 text-emerald-600" />
+              )}
+              <CardTitle className="text-sm">
+                {batchProgress.mode === "all"
+                  ? "一键全同步"
+                  : batchProgress.mode === "diff"
+                    ? "仅同步差异项"
+                    : "批量同步选中项"}
+                {batchProgress.status === "running"
+                  ? "进行中（逐表真实落库）"
+                  : batchProgress.status === "paused"
+                    ? "已暂停"
+                    : batchProgress.status === "stopped"
+                      ? "已停止"
+                      : "已全部完成"}
+              </CardTitle>
+              <Badge variant="outline" data-size="sm" className="font-mono">
+                {batchProgress.completed} / {batchProgress.total} ({progressPct}
+                %)
+              </Badge>
+              <Badge
+                variant="secondary"
+                data-size="sm"
+                className="text-emerald-700 dark:text-emerald-400"
+              >
+                完成 {batchProgress.succeeded}
+              </Badge>
+              {batchProgress.failed > 0 && (
+                <Badge variant="destructive" data-size="sm">
+                  失败/中断 {batchProgress.failed}
+                </Badge>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {batchProgress.status === "running" && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={handlePauseBatch}
+                  title="当前表后台任务继续完成，完成后暂停队列并保留断点"
+                >
+                  <Pause className="size-3" />
+                  暂停
+                </Button>
+              )}
+              {batchProgress.status === "paused" && (
+                <Button size="xs" variant="default" onClick={handleResumeBatch}>
+                  <Play className="size-3" />
+                  继续同步
+                </Button>
+              )}
+              {(batchProgress.status === "running" ||
+                batchProgress.status === "paused") ? (
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  onClick={handleStopBatch}
+                  title="立即中止当前同步并停止队列（已落库页进度自动保留）"
+                >
+                  <Square className="size-3" />
+                  立即停止
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setBatchProgress(null)}
+                >
+                  <X className="size-3.5" />
+                  关闭
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-2.5">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+
+            {batchProgress.status === "running" && batchProgress.currentDomain && (
+              <p className="text-xs text-muted-foreground">
+                正在同步第 {batchProgress.completed + 1} / {batchProgress.total} 项：
+                <span className="font-medium text-foreground">
+                  {batchProgress.currentTitle}
+                </span>{" "}
+                <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                  {batchProgress.currentDomain}
+                </code>
+                （表格行数每 2.5 秒实时递增；待本轮全部完成后，看板汇总口径即完全对齐）
+              </p>
+            )}
+
+            {batchProgress.status === "paused" && (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                队列已暂停（已完成 {batchProgress.completed} / {batchProgress.total} 项）。点击右上角「继续同步」从断点接着拉取，或点击「立即停止」结束本轮。
+              </p>
+            )}
+
+            {batchProgress.status === "completed" && batchProgress.failed === 0 && (
+              <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                全部 {batchProgress.total} 项已真实落库完成，当前镜像数据已可用于经营驾驶舱与分析看板汇总。
+              </p>
+            )}
+
+            {batchProgress.results.length > 0 && (
+              <div className="max-h-36 space-y-1 overflow-auto rounded-md border bg-background/80 p-2 text-xs">
+                {batchProgress.results.map((r) => (
+                  <div
+                    key={r.domain}
+                    className="flex items-center justify-between gap-2"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {r.ok ? (
+                        <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <XCircle className="size-3.5 shrink-0 text-destructive" />
+                      )}
+                      <span className="truncate font-medium">{r.title}</span>
+                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                        ({r.domain})
+                      </span>
+                    </div>
+                    <span className="max-w-[50%] truncate text-[11px] text-muted-foreground">
+                      {r.message}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {feedback && (
         <Alert variant={feedback.type === "error" ? "destructive" : "default"}>
           {feedback.type === "error" ? <AlertCircle /> : <CheckCircle2 />}
@@ -162,6 +890,18 @@ export function SyncWatermarksTab({
             <CardTitle className="flex items-center gap-2 text-sm">
               <Database className="size-4 text-primary" />
               同步水位线清单（sync_ys_watermarks · 共 {filtered.length} 项）
+              {(runningCount > 0 || queuedCount > 0 || isBatchRunning || triggerMutation.isPending) && (
+                <Badge
+                  variant="secondary"
+                  data-size="sm"
+                  className="gap-1 bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300"
+                >
+                  <Loader2 className="size-3 animate-spin" />
+                  后台同步中 {runningCount}
+                  {queuedCount > 0 ? ` · 排队中 ${queuedCount}` : ""}
+                  （每 2.5s 自动刷新）
+                </Badge>
+              )}
             </CardTitle>
             {!syncEnabled && (
               <p className="flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400">
@@ -169,13 +909,19 @@ export function SyncWatermarksTab({
                 当前环境已熔断用友 API 同步（YS_SYNC_ENABLED=false），手动拉取按钮已置灰禁用，仅开放只读查看。
               </p>
             )}
+            {syncEnabled && isMockMode && (
+              <p className="flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400">
+                <AlertCircle className="size-3.5" />
+                当前处于模拟模式（YS_SYNC_MODE=mock），触发同步仅幂等写入 1 条测试记录，不会真实拉取远端差异数据；如需补齐远端差额，请在 .env 中配置用友凭证并切换 YS_SYNC_MODE=live 后重启 API。
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="pointer-events-none absolute top-2 left-2.5 size-3.5 text-muted-foreground" />
               <Input
-                className="h-8 w-52 pl-8 text-xs"
-                placeholder="筛选业务域编码或名称…"
+                className="h-8 w-48 pl-8 text-xs"
+                placeholder="筛选中文名称或编码…"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -187,15 +933,86 @@ export function SyncWatermarksTab({
               aria-label="按水位状态筛选"
             >
               <option value="all">全部状态</option>
+              <option value="running">后台同步中 (running)</option>
+              <option value="queued">排队等待 (queued)</option>
               <option value="succeeded">succeeded</option>
               <option value="failed">failed</option>
               <option value="idle">idle</option>
             </select>
             <Button
               size="sm"
+              variant={onlyDiff ? "default" : "outline"}
+              className={
+                !onlyDiff && diffCount > 0
+                  ? "border-amber-400 text-amber-700 hover:bg-amber-50 dark:border-amber-600 dark:text-amber-400 dark:hover:bg-amber-950/40"
+                  : undefined
+              }
+              onClick={() => setOnlyDiff((v) => !v)}
+              title="仅显示本地行数与远端行数存在差异、需要同步的业务域"
+            >
+              待同步差异 ({diffCount})
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!syncEnabled || selectedDomains.size === 0 || isBatchActive}
+              title={
+                syncEnabled
+                  ? `同步已勾选的 ${selectedDomains.size} 个业务域`
+                  : "当前环境已熔断用友 API 同步（YS_SYNC_ENABLED=false）"
+              }
+              onClick={handleSyncSelected}
+            >
+              <Play className="size-3.5" />
+              同步选中 ({selectedDomains.size})
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className={
+                diffCount > 0 && syncEnabled
+                  ? "border-amber-400 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-600 dark:bg-amber-950/40 dark:text-amber-300"
+                  : undefined
+              }
+              disabled={!syncEnabled || diffCount === 0 || isBatchActive}
+              title={
+                syncEnabled
+                  ? `仅同步存在本地/远端行数差异的 ${diffCount} 个业务域`
+                  : "当前环境已熔断用友 API 同步（YS_SYNC_ENABLED=false）"
+              }
+              onClick={handleSyncDiff}
+            >
+              <Play className="size-3.5" />
+              仅同步差异 ({diffCount})
+            </Button>
+            <Button
+              size="sm"
+              variant="default"
+              disabled={!syncEnabled || allItems.length === 0 || isBatchActive}
+              title={
+                syncEnabled
+                  ? `顺序同步全部 ${allItems.length} 个业务域并展示实时进度`
+                  : "当前环境已熔断用友 API 同步（YS_SYNC_ENABLED=false）"
+              }
+              onClick={handleSyncAll}
+            >
+              <Layers className="size-3.5" />
+              一键全同步 ({allItems.length})
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setDeletedDrawerOpen(true)}
+              title="点击展开查看已软删除（不参与看板统计）的本地隔离数据，可选择彻底删除"
+            >
+              <Trash2 className="size-3.5 text-muted-foreground" />
+              已软删 ({totalDeletedCount.toLocaleString("zh-CN")})
+            </Button>
+            <Button
+              size="sm"
               variant="outline"
               onClick={() => void watermarksQuery.refetch()}
-              disabled={watermarksQuery.isFetching}
+              disabled={watermarksQuery.isFetching || isBatchActive}
             >
               <RefreshCw
                 className={`size-3.5 ${watermarksQuery.isFetching ? "animate-spin" : ""}`}
@@ -206,6 +1023,55 @@ export function SyncWatermarksTab({
         </CardHeader>
 
         <CardContent>
+          {sliceTarget && (
+            <div className="mb-3 flex flex-wrap items-end gap-2 rounded-lg border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/25">
+              <div className="pb-1 font-medium text-foreground">
+                按月切片补采：{sliceTarget.title}（{sliceTarget.domain}）
+              </div>
+              <label className="space-y-1">
+                <span className="block text-[10px] text-muted-foreground">
+                  起始月份
+                </span>
+                <Input
+                  type="month"
+                  className="h-7 w-32 text-xs"
+                  value={sliceStartMonth}
+                  onChange={(e) => setSliceStartMonth(e.target.value)}
+                />
+              </label>
+              <span className="pb-1 text-muted-foreground">至</span>
+              <label className="space-y-1">
+                <span className="block text-[10px] text-muted-foreground">
+                  截止月份
+                </span>
+                <Input
+                  type="month"
+                  className="h-7 w-32 text-xs"
+                  value={sliceEndMonth}
+                  onChange={(e) => setSliceEndMonth(e.target.value)}
+                />
+              </label>
+              <Button
+                size="xs"
+                disabled={
+                  sliceSubmitting || !sliceStartMonth || !sliceEndMonth
+                }
+                onClick={() => void handleSubmitSlice()}
+              >
+                {sliceSubmitting ? "提交中…" : "提交后台切片"}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setSliceTarget(null)}
+              >
+                取消
+              </Button>
+              <span className="max-w-xl pb-1 text-[10px] leading-relaxed text-muted-foreground">
+                仅扫描所选月份范围；完成后回到水位增量，不再自动全量按月切片。可先“确认首同步完成”直接退出切片模式。
+              </span>
+            </div>
+          )}
           {watermarksQuery.isLoading ? (
             <div className="space-y-2">
               {Array.from({ length: 6 }).map((_, i) => (
@@ -224,56 +1090,315 @@ export function SyncWatermarksTab({
             </Alert>
           ) : (
             <div className="max-h-[60vh] overflow-auto rounded-lg border">
-              <table className="w-full min-w-[900px] text-left text-xs">
+              <table className="w-full min-w-[1220px] text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b bg-muted text-muted-foreground">
                   <tr>
-                    <th className="px-2.5 py-2">业务域编码</th>
+                    <th className="w-9 px-2.5 py-2 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={isBatchRunning || filtered.length === 0}
+                        onChange={toggleSelectAllVisible}
+                        aria-label="全选当前列表"
+                        className="size-3.5 cursor-pointer accent-primary"
+                      />
+                    </th>
                     <th className="px-2.5 py-2">中文名称</th>
+                    <th className="px-2.5 py-2">业务域编码</th>
                     <th className="px-2.5 py-2">同步模式</th>
                     <th className="px-2.5 py-2">状态</th>
                     <th className="px-2.5 py-2 text-right">本地行数</th>
+                    <th className="px-2.5 py-2 text-right">远端差异</th>
                     <th className="px-2.5 py-2">水位游标 (cursor)</th>
                     <th className="px-2.5 py-2">最近同步时间</th>
+                    <th className="px-2.5 py-2">进度与自动调度</th>
                     <th className="px-2.5 py-2 text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
                   {filtered.map((wm) => {
+                    const isSelected = selectedDomains.has(wm.domain);
+                    const hasRemote =
+                      wm.remote_total !== null && wm.remote_total !== undefined;
+                    const docExpandedOk = isDocExpandedMatch(wm);
+                    const diffState = wm.diff_state ?? "";
+                    const rowDiff = hasRemote
+                      ? (wm.remote_total as number) - wm.record_count
+                      : 0;
+                    const diffAmount =
+                      wm.diff_rows !== null && wm.diff_rows !== undefined
+                        ? Math.abs(wm.diff_rows)
+                        : Math.abs(rowDiff);
+                    const needsSync = hasRowDiff(wm);
+                    const isQueued = wm.status === "queued";
+                    const isPartial = wm.status === "partial";
+                    const isExecuting =
+                      wm.status === "running" || wm.status === "queued";
                     const isTriggering =
-                      triggerMutation.isPending &&
-                      triggerMutation.variables?.domain === wm.domain;
+                      wm.status === "running" ||
+                      isQueued ||
+                      (triggerMutation.isPending &&
+                        triggerMutation.variables?.domain === wm.domain) ||
+                      (isBatchRunning &&
+                        batchProgress?.currentDomain === wm.domain);
+                    const progressText = buildProgressText(wm, isExecuting);
+                    const progressPct =
+                      isExecuting &&
+                      wm.progress_pages != null &&
+                      wm.progress_total_pages != null &&
+                      wm.progress_total_pages > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (wm.progress_pages / wm.progress_total_pages) * 100,
+                            ),
+                          )
+                        : null;
+                    const pendingBadgeLabel =
+                      diffState === "backfill_pending"
+                        ? "待续拉"
+                        : diffState === "backfill_queued"
+                          ? "排队回填"
+                          : diffState === "backfilling"
+                            ? "回填中"
+                            : diffState === "missing"
+                              ? "缺行"
+                              : diffState === "extra"
+                                ? "待对账"
+                                : "待同步";
                     return (
-                      <tr key={wm.id} className="hover:bg-muted/30">
-                        <td className="px-2.5 py-2 font-mono font-medium">
+                      <tr
+                        key={wm.id}
+                        className={`hover:bg-muted/30 ${
+                          isSelected
+                            ? "bg-primary/5"
+                            : needsSync
+                              ? "bg-amber-50/75 dark:bg-amber-950/25"
+                              : ""
+                        }`}
+                      >
+                        <td className="px-2.5 py-2 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            disabled={isBatchRunning}
+                            onChange={() => toggleSelectOne(wm.domain)}
+                            aria-label={`选择 ${wm.domain_title}`}
+                            className="size-3.5 cursor-pointer accent-primary"
+                          />
+                        </td>
+                        <td className="px-2.5 py-2 font-medium" title={wm.sync_hint}>
+                          <div className="flex items-center gap-1.5">
+                            <span>{wm.domain_title}</span>
+                            {needsSync && (
+                              <Badge
+                                variant="outline"
+                                data-size="sm"
+                                className="border-amber-400 bg-amber-100/80 text-[10px] text-amber-800 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-300"
+                              >
+                                {pendingBadgeLabel}
+                              </Badge>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 font-mono text-muted-foreground">
                           {wm.domain}
                         </td>
-                        <td className="px-2.5 py-2">{wm.domain_title}</td>
                         <td className="px-2.5 py-2">
                           <Badge variant="outline" className="font-mono text-[11px]">
                             {wm.sync_mode}
                           </Badge>
                         </td>
-                        <td className="px-2.5 py-2">
-                          <StatusToneBadge
-                            tone={
-                              wm.status === "succeeded"
-                                ? "success"
-                                : wm.status === "failed"
-                                  ? "danger"
-                                  : "neutral"
-                            }
-                          >
-                            {wm.status}
-                          </StatusToneBadge>
+                        <td className="px-2.5 py-2" title={wm.last_error ?? undefined}>
+                          {isQueued ? (
+                            <Badge
+                              variant="outline"
+                              data-size="sm"
+                              className="border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-600 dark:bg-amber-950/40 dark:text-amber-300"
+                            >
+                              排队等待中
+                            </Badge>
+                          ) : isTriggering ? (
+                            <Badge
+                              variant="secondary"
+                              data-size="sm"
+                              className="gap-1 bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300"
+                            >
+                              <Loader2 className="size-3 animate-spin" />
+                              后台同步中
+                            </Badge>
+                          ) : (
+                            <StatusToneBadge
+                              tone={
+                                wm.status === "succeeded"
+                                  ? "success"
+                                  : wm.status === "failed"
+                                    ? "danger"
+                                    : wm.status === "partial"
+                                      ? "info"
+                                      : "neutral"
+                              }
+                            >
+                              {wm.status === "partial" ? "待续拉(未运行)" : wm.status}
+                            </StatusToneBadge>
+                          )}
                         </td>
-                        <td className="px-2.5 py-2 text-right font-mono font-medium">
+                        <td
+                          className={`px-2.5 py-2 text-right font-mono font-medium ${
+                            needsSync
+                              ? "font-semibold text-amber-700 dark:text-amber-400"
+                              : ""
+                          }`}
+                        >
                           {wm.record_count.toLocaleString("zh-CN")}
                         </td>
+                        <td
+                          className="px-2.5 py-2 text-right font-mono"
+                          title={
+                            wm.sync_hint ||
+                            (hasRemote
+                              ? `远端总量 ${(wm.remote_total as number).toLocaleString("zh-CN")} / 本地有效 ${wm.record_count.toLocaleString("zh-CN")}`
+                              : "该用友接口不返回远端总行数")
+                          }
+                        >
+                          {hasRemote ? (
+                            docExpandedOk ||
+                            diffState === "aligned" ||
+                            rowDiff === 0 ? (
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  0
+                                </span>
+                                {docExpandedOk && (
+                                  <span
+                                    className="rounded bg-emerald-100 px-1 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                    title={`本地按分录展开共 ${wm.record_count} 行，去重单据数 ${wm.doc_count} 与远端一致`}
+                                  >
+                                    已同步(分录展开)
+                                  </span>
+                                )}
+                              </div>
+                            ) : diffState === "backfilling" ||
+                              diffState === "backfill_queued" ||
+                              diffState === "backfill_pending" ? (
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  diffState === "backfilling"
+                                    ? "bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300"
+                                    : "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                }`}
+                                title={wm.sync_hint}
+                              >
+                                {diffState === "backfilling"
+                                  ? "回填中"
+                                  : diffState === "backfill_queued"
+                                    ? "排队回填"
+                                    : "待续拉"}
+                                {wm.diff_rows != null && wm.diff_rows < 0
+                                  ? ` · 本地多 ${Math.abs(wm.diff_rows).toLocaleString("zh-CN")}`
+                                  : diffAmount > 0
+                                    ? ` · 缺 ${diffAmount.toLocaleString("zh-CN")}`
+                                    : ""}
+                              </span>
+                            ) : diffState === "count_mismatch" ? (
+                              <span
+                                className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                                title={wm.sync_hint}
+                              >
+                                {wm.diff_rows != null && wm.diff_rows < 0
+                                  ? `远端口径 · 本地多 ${diffAmount.toLocaleString("zh-CN")}`
+                                  : `远端口径 · 缺 ${diffAmount.toLocaleString("zh-CN")}`}
+                              </span>
+                            ) : rowDiff > 0 ? (
+                              <span className="rounded bg-amber-200/80 px-1.5 py-0.5 font-semibold text-amber-900 dark:bg-amber-900/60 dark:text-amber-200">
+                                +{diffAmount.toLocaleString("zh-CN")}
+                              </span>
+                            ) : (
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <span className="text-muted-foreground">0</span>
+                                <span
+                                  className="rounded bg-rose-100 px-1 py-0.5 text-[10px] font-semibold text-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+                                  title={wm.sync_hint}
+                                >
+                                  本地多 {Math.abs(rowDiff).toLocaleString("zh-CN")}
+                                </span>
+                              </div>
+                            )
+                          ) : diffState === "unsupported" ? (
+                            <span
+                              className="text-[10px] text-muted-foreground"
+                              title={wm.sync_hint}
+                            >
+                              不支持直连
+                            </span>
+                          ) : diffState === "incremental_only" ? (
+                            <span
+                              className="text-[10px] text-muted-foreground"
+                              title={wm.sync_hint}
+                            >
+                              仅增量
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </td>
                         <td className="max-w-[160px] truncate px-2.5 py-2 font-mono text-[11px] text-muted-foreground">
-                          {wm.cursor || "—"}
+                          {wm.cursor ? fmtDateTime(wm.cursor) : "—"}
                         </td>
                         <td className="whitespace-nowrap px-2.5 py-2 text-muted-foreground">
                           {fmtDateTime(wm.last_synced_at)}
+                        </td>
+                        <td className="min-w-[220px] px-2.5 py-2 text-muted-foreground">
+                          {isExecuting && progressText ? (
+                            <div className="space-y-1">
+                              <div className="text-[11px] text-sky-700 dark:text-sky-300">
+                                {progressText}
+                              </div>
+                              {progressPct != null && (
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className="h-full rounded-full bg-primary transition-all"
+                                    style={{ width: `${progressPct}%` }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          ) : isPartial && progressText ? (
+                            <div className="space-y-0.5">
+                              <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                                未运行（待续拉）· {progressText}
+                              </div>
+                              <div
+                                className="line-clamp-2 text-[10px]"
+                                title={wm.sync_hint}
+                              >
+                                {wm.sync_hint}
+                              </div>
+                            </div>
+                          ) : (
+                            <span
+                              className="line-clamp-2 text-[10px]"
+                              title={wm.sync_hint}
+                            >
+                              {wm.sync_hint || "—"}
+                            </span>
+                          )}
+                          <div className="mt-1 text-[10px] text-muted-foreground">
+                            {wm.auto_sync_enabled === false
+                              ? "自动同步：关闭"
+                              : wm.auto_sync_enabled
+                                ? `自动：每 ${wm.interval_minutes ?? "—"} 分钟 · 下次 ${fmtDateTime(wm.next_run_at)}`
+                                : "自动同步：—"}
+                          </div>
+                          {wm.slice_capable && (
+                            <div className="mt-0.5 text-[10px] text-muted-foreground">
+                              {wm.slice_range_start && wm.slice_range_end
+                                ? `切片范围：${wm.slice_range_start}~${wm.slice_range_end}`
+                                : wm.backfill_done === false
+                                  ? "切片表：待指定范围或确认首同步完成"
+                                  : "切片表：已转水位增量"}
+                            </div>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-2.5 py-2 text-right">
                           <div className="inline-flex items-center gap-1.5">
@@ -287,17 +1412,70 @@ export function SyncWatermarksTab({
                             <Button
                               size="xs"
                               variant="outline"
-                              disabled={!syncEnabled || isTriggering}
-                              title={
-                                syncEnabled
-                                  ? `触发 ${wm.domain} 增量同步`
-                                  : "当前环境已熔断用友 API 同步（YS_SYNC_ENABLED=false）"
+                              disabled={
+                                !syncEnabled ||
+                                isTriggering ||
+                                isBatchRunning ||
+                                wm.live_supported === false
                               }
-                              onClick={() => void handleTrigger(wm.domain)}
+                              title={
+                                wm.live_supported === false
+                                  ? wm.sync_hint || "该业务域未配置用友直连 API"
+                                  : syncEnabled
+                                    ? `按服务端差异策略同步 ${wm.domain}（后台执行，自动从断点/水位续拉）`
+                                    : "当前环境已熔断用友 API 同步（YS_SYNC_ENABLED=false）"
+                              }
+                              onClick={() => void handleTrigger(wm)}
                             >
-                              <Play className="size-3" />
-                              {isTriggering ? "同步中…" : "触发同步"}
+                              {isTriggering ? (
+                                <>
+                                  <Loader2 className="size-3 animate-spin" />
+                                  同步中…
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="size-3" />
+                                  触发同步
+                                </>
+                              )}
                             </Button>
+                            {(wm.status === "running" || isQueued) && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                title="停止当前后台任务并保留断点"
+                                onClick={() => {
+                                  void stopUnitSyncApi(wm.domain).catch(() => undefined);
+                                }}
+                              >
+                                <Square className="size-3" />
+                              </Button>
+                            )}
+                            {wm.backfill_done === false &&
+                              wm.status !== "running" &&
+                              wm.status !== "queued" && (
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  disabled={confirmingDomain === wm.domain}
+                                  title="确认首次同步已完成：后续仅按水位增量，不再参与全量/按月切片"
+                                  onClick={() => void handleConfirmBackfill(wm)}
+                                >
+                                  {confirmingDomain === wm.domain
+                                    ? "确认中…"
+                                    : "确认首同步完成"}
+                                </Button>
+                              )}
+                            {wm.slice_capable && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                title="指定月份范围执行按月切片补采（不再自动全量切片）"
+                                onClick={() => openSliceRange(wm)}
+                              >
+                                切片范围
+                              </Button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -309,6 +1487,12 @@ export function SyncWatermarksTab({
           )}
         </CardContent>
       </Card>
+
+      <DeletedRecordsDrawer
+        open={deletedDrawerOpen}
+        watermarks={allItems}
+        onClose={() => setDeletedDrawerOpen(false)}
+      />
     </div>
   );
 }

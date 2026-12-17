@@ -21,7 +21,7 @@ export default function SyncTopologyPage() {
           </p>
         </div>
 
-        <Button variant="outline" size="sm" render={<Link to="/sync" />}>
+        <Button variant="outline" size="sm" render={<Link to="/governance/ys-sync" />}>
           <Database className="size-3.5" />
           返回同步中心
         </Button>
@@ -31,7 +31,7 @@ export default function SyncTopologyPage() {
         onOpenUnitRecords={(unitKey, domainGroup) => {
           const sp = new URLSearchParams({ tab: "records", unit: unitKey });
           if (domainGroup) sp.set("group", domainGroup);
-          void navigate(`/sync?${sp.toString()}`);
+          void navigate(`/governance/ys-sync?${sp.toString()}`);
         }}
         onOpenUnitAnomalies={(unitKey) => {
           const sp = new URLSearchParams({
@@ -39,7 +39,7 @@ export default function SyncTopologyPage() {
             anomalyUnit: unitKey,
             anomalyStatus: "open",
           });
-          void navigate(`/sync?${sp.toString()}`);
+          void navigate(`/governance/ys-sync?${sp.toString()}`);
         }}
       />
     </div>

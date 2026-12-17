@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   LogOut,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   TrendingUp,
   UserCheck,
@@ -90,6 +91,13 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     migrated: true,
   },
   {
+    path: "/mrp-audit",
+    label: "MRP 数据门禁巡检",
+    description: "只读巡检无 BOM 订单、订单号与成品料号错位、BOM 变更 Diff 与邮件告警预览",
+    icon: ShieldAlert,
+    migrated: true,
+  },
+  {
     path: "/analytics",
     label: "综合经营分析",
     description: "跨毛利/采购/应收/MRP 实时聚合、供应商采购比价钻取与 CSV 导出",
@@ -104,13 +112,18 @@ export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
     migrated: true,
   },
   {
-    path: "/sync",
+    path: "/governance/ys-sync",
     label: "用友数据同步中心",
     description: "YonSuite 独立镜像库增量同步调度、限流监控、拓扑治理与联表导出",
     icon: RefreshCw,
     migrated: true,
   },
 ];
+
+function isNavActive(path: string, pathname: string): boolean {
+  if (path === "/") return pathname === "/";
+  return pathname === path || pathname.startsWith(`${path}/`);
+}
 
 function DbStatusLight({
   label,
@@ -172,9 +185,8 @@ export default function AppLayout() {
   };
 
   const currentNav =
-    PORTAL_NAV_ITEMS.find((item) =>
-      item.path === "/" ? pathname === "/" : pathname.startsWith(item.path),
-    ) ?? PORTAL_NAV_ITEMS[0];
+    PORTAL_NAV_ITEMS.find((item) => isNavActive(item.path, pathname)) ??
+    PORTAL_NAV_ITEMS[0];
 
   return (
     <TooltipProvider delay={150}>
@@ -214,10 +226,7 @@ export default function AppLayout() {
                   <SidebarMenu>
                     {PORTAL_NAV_ITEMS.map((item) => {
                       const Icon = item.icon;
-                      const isActive =
-                        item.path === "/"
-                          ? pathname === "/"
-                          : pathname.startsWith(item.path);
+                      const isActive = isNavActive(item.path, pathname);
 
                       return (
                         <SidebarMenuItem key={item.path}>

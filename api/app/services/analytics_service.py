@@ -128,7 +128,11 @@ async def get_analytics_overview(
     )
 
     # 2. 采购支出 KPI
-    po_clauses = ["unit_key = 'scm_purchase_order'"]
+    po_clauses = [
+        "unit_key = 'scm_purchase_order'",
+        "is_mock = false",
+        "COALESCE(status, '') <> 'DELETED'",
+    ]
     po_params: dict[str, Any] = {}
     if date_from:
         po_clauses.append("SUBSTRING(COALESCE(doc_date, ''), 1, 10) >= :date_from")
@@ -420,6 +424,8 @@ def _build_supplier_price_base_where(
     unit_key = _SOURCE_UNIT_MAP.get(source_unit, "scm_purchase_order")
     clauses = [
         "unit_key = :unit_key",
+        "is_mock = false",
+        "COALESCE(status, '') <> 'DELETED'",
         "material_code IS NOT NULL AND material_code <> ''",
         "COALESCE(qty, 0) > 0",
     ]
@@ -600,7 +606,13 @@ async def get_supplier_price_drilldown(
     unit_key = _SOURCE_UNIT_MAP.get(source_unit, "scm_purchase_order")
     tax_div = 1.13 if price_mode == "tax_excluded" else 1.0
 
-    clauses = ["unit_key = :unit_key", "material_code = :mat", "COALESCE(qty, 0) > 0"]
+    clauses = [
+        "unit_key = :unit_key",
+        "is_mock = false",
+        "COALESCE(status, '') <> 'DELETED'",
+        "material_code = :mat",
+        "COALESCE(qty, 0) > 0",
+    ]
     params: dict[str, Any] = {"unit_key": unit_key, "mat": material_code}
     if date_from:
         clauses.append("SUBSTRING(COALESCE(doc_date, ''), 1, 10) >= :date_from")

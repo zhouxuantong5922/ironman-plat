@@ -142,7 +142,7 @@ export default function CockpitPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void navigate("/sync")}
+            onClick={() => void navigate("/governance/ys-sync")}
           >
             <Database className="size-3.5" aria-hidden />
             进入 YS 数据同步底座
@@ -289,7 +289,7 @@ export default function CockpitPage() {
               <CardContent className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>只读隔离查询 · 零手工导表</span>
                 <Link
-                  to="/sync"
+                  to="/governance/ys-sync"
                   className="font-medium text-primary hover:underline"
                 >
                   同步中心 →

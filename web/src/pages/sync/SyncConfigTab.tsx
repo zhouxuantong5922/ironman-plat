@@ -6,7 +6,9 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  confirmUnitBackfillApi,
   fmtDateTime,
   type SyncUnitConfigItem,
   useSyncSettingsQuery,
@@ -27,6 +29,8 @@ export function SyncConfigTab() {
   const unitConfigsQuery = useUnitConfigsQuery();
   const updateSettings = useUpdateSyncSettingsMutation();
   const updateUnitConfig = useUpdateUnitConfigMutation();
+  const queryClient = useQueryClient();
+  const [confirmingUnit, setConfirmingUnit] = useState<string | null>(null);
 
   const s = settingsQuery.data;
   const [devOpenApi, setDevOpenApi] = useState(false);
@@ -88,6 +92,24 @@ export function SyncConfigTab() {
       auto_sync_enabled: u.auto_sync_enabled,
       interval_minutes: u.interval_minutes,
     };
+
+  const handleConfirmUnit = async (u: SyncUnitConfigItem) => {
+    if (confirmingUnit) return;
+    setConfirmingUnit(u.id);
+    setFeedback(null);
+    try {
+      const res = await confirmUnitBackfillApi(u.id);
+      setFeedback({ type: "success", text: res.message });
+      await queryClient.invalidateQueries({ queryKey: ["sync"] });
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "确认首次同步完成失败",
+      });
+    } finally {
+      setConfirmingUnit(null);
+    }
+  };
 
   const handleSaveUnit = async (u: SyncUnitConfigItem) => {
     setFeedback(null);
@@ -181,6 +203,10 @@ export function SyncConfigTab() {
                   value={qpsLimit}
                   onChange={(e) => setQpsLimit(e.target.value)}
                 />
+                <span className="block text-[10px] text-muted-foreground">
+                  全局跨任务/worker 串行生效；实际生效值取本设置与 .env
+                  YS_SYNC_QPS_LIMIT 的较小值
+                </span>
               </label>
 
               <label className="space-y-1">
@@ -341,14 +367,29 @@ export function SyncConfigTab() {
                           {u.last_run_message || "—"}
                         </td>
                         <td className="px-2.5 py-2 text-right">
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={saving}
-                            onClick={() => void handleSaveUnit(u)}
-                          >
-                            {saving ? "保存中…" : "保存"}
-                          </Button>
+                          <div className="inline-flex items-center gap-1.5">
+                            {!u.backfill_done && (
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                disabled={confirmingUnit === u.id}
+                                title="确认首次同步已完成：后续仅按水位增量，不再参与全量/按月切片"
+                                onClick={() => void handleConfirmUnit(u)}
+                              >
+                                {confirmingUnit === u.id
+                                  ? "确认中…"
+                                  : "确认首同步完成"}
+                              </Button>
+                            )}
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={saving}
+                              onClick={() => void handleSaveUnit(u)}
+                            >
+                              {saving ? "保存中…" : "保存"}
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     );

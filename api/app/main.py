@@ -4,14 +4,20 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.db.database import main_engine, ys_mirror_engine
+from app.modules.mrp_audit.router import router as mrp_audit_router
+from app.modules.mrp_audit.scheduler import start_scheduler, stop_scheduler
 from app.routers import analytics, auth, cockpit, fde, gross_margin, health, mrp, receivables, sync
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
-    await main_engine.dispose()
-    await ys_mirror_engine.dispose()
+    scheduler_handle = start_scheduler()
+    try:
+        yield
+    finally:
+        await stop_scheduler(scheduler_handle)
+        await main_engine.dispose()
+        await ys_mirror_engine.dispose()
 
 
 app = FastAPI(
@@ -37,3 +43,4 @@ app.include_router(receivables.router)
 app.include_router(mrp.router)
 app.include_router(analytics.router)
 app.include_router(fde.router)
+app.include_router(mrp_audit_router)

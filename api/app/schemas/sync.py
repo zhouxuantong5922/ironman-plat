@@ -19,6 +19,10 @@ class SyncStatusSummary(SyncBaseModel):
     contracts_count: int = Field(description="旧版销售合同镜像行数")
     purchase_orders_count: int = Field(description="旧版采购订单镜像行数")
     cost_ledgers_count: int = Field(description="旧版成本台账镜像行数")
+    running_units: int = Field(default=0, description="后台同步中单元数")
+    queued_units: int = Field(default=0, description="排队等待单元数")
+    partial_units: int = Field(default=0, description="部分完成待续拉单元数")
+    failed_units: int = Field(default=0, description="失败单元数")
 
 
 class SyncStatusResponse(SyncBaseModel):
@@ -41,9 +45,34 @@ class SyncWatermarkItem(SyncBaseModel):
     last_synced_at: str | None = None
     status: str
     record_count: int
+    remote_total: int | None = None
+    deleted_count: int = 0
+    doc_count: int | None = None
     last_error: str | None = None
     created_at: str
     updated_at: str
+    # 服务端统一差异口径与断点/调度/进度字段
+    backfill_done: bool | None = None
+    backfill_next_page: int | None = None
+    auto_sync_enabled: bool | None = None
+    interval_minutes: int | None = None
+    next_run_at: str | None = None
+    last_run_message: str | None = None
+    live_supported: bool = True
+    diff_state: str = "unknown"
+    diff_rows: int | None = None
+    sync_hint: str = ""
+    recommended_mode: str = "none"
+    current_slice_month: str | None = None
+    slice_capable: bool = False
+    slice_range_start: str | None = None
+    slice_range_end: str | None = None
+    sync_phase: str | None = None
+    sync_started_at: str | None = None
+    progress_pages: int | None = None
+    progress_total_pages: int | None = None
+    progress_rows: int | None = None
+    eta_seconds: int | None = None
 
 
 class SyncWatermarkListResponse(SyncBaseModel):
@@ -239,6 +268,17 @@ class SyncRecordItem(SyncBaseModel):
     synced_at: str
 
 
+class SyncDeletedRecordsPurgeRequest(SyncBaseModel):
+    ids: list[str] | None = Field(default=None, description="指定要彻底删除的已软删记录 ID 列表")
+    unit_key: str | None = Field(default=None, description="按业务单元清空所有已软删记录")
+    purge_all: bool = Field(default=False, description="是否清空全库所有已软删记录")
+
+
+class SyncDeletedRecordsPurgeResponse(SyncBaseModel):
+    deleted_count: int
+    message: str
+
+
 class SyncRecordPageResponse(SyncBaseModel):
     data: list[SyncRecordItem]
     meta: PageMeta
@@ -347,6 +387,16 @@ class JoinExportPartRange(SyncBaseModel):
     row_count: int
 
 
+class JoinExportOrderReconcileSummary(SyncBaseModel):
+    unique_order_count: int = Field(default=0, description="主表去重单据/订单总数")
+    matched_order_count: int = Field(default=0, description="已成功匹配关联数据的去重订单数")
+    missing_order_count: int = Field(default=0, description="缺失关联数据（如无BOM）的去重订单数")
+    missing_sample_orders: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="前 20 条缺失关联（无BOM）的主表订单摘要预览",
+    )
+
+
 class JoinExportPreviewData(SyncBaseModel):
     preset: JoinExportPresetKey
     column_count: int
@@ -358,17 +408,72 @@ class JoinExportPreviewData(SyncBaseModel):
     total_pages: int
     total_parts: int
     parts: list[JoinExportPartRange]
+    reconciliation: JoinExportOrderReconcileSummary | None = None
 
 
 class JoinExportPreviewResponse(SyncBaseModel):
     data: JoinExportPreviewData
 
 
+class JoinExportGeneratedFile(SyncBaseModel):
+    file_key: str = Field(description="文件标识，如 part1 / part2 / reconcile")
+    kind: Literal["volume", "reconcile"] = "volume"
+    part: int | None = None
+    filename: str
+    from_row: int = 0
+    to_row: int = 0
+    row_count: int = 0
+    size_bytes: int = 0
+
+
+class JoinExportJobData(SyncBaseModel):
+    job_id: str
+    preset: JoinExportPresetKey
+    preset_title: str
+    status: Literal["running", "completed", "failed"]
+    progress_pct: int = Field(default=0, ge=0, le=100)
+    stage_label: str
+    part_size: int
+    column_count: int = 0
+    left_count: int = 0
+    matched_left_count: int = 0
+    unmatched_left_count: int = 0
+    total_rows: int = 0
+    completed_parts: int = 0
+    total_parts: int = 0
+    generated_rows: int = 0
+    files: list[JoinExportGeneratedFile] = Field(default_factory=list)
+    reconciliation: JoinExportOrderReconcileSummary | None = None
+    error: str | None = None
+    created_at: str
+    finished_at: str | None = None
+
+
+class JoinExportJobResponse(SyncBaseModel):
+    data: JoinExportJobData
+
+
 class SyncTriggerRequest(SyncBaseModel):
-    mode: Literal["incremental", "full", "range"] = "incremental"
+    mode: Literal["incremental", "full", "range", "diff"] = "incremental"
     start_time: str | None = Field(default=None, alias="startTime")
     end_time: str | None = Field(default=None, alias="endTime")
-    max_pages: int | None = Field(default=None, ge=1, le=50, alias="maxPages")
+    max_pages: int | None = Field(default=None, ge=1, le=200, alias="maxPages")
+    slice_start_month: str | None = Field(
+        default=None,
+        alias="sliceStartMonth",
+        pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+        description="按月切片补采起始月份 YYYY-MM（仅切片表生效）",
+    )
+    slice_end_month: str | None = Field(
+        default=None,
+        alias="sliceEndMonth",
+        pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+        description="按月切片补采截止月份 YYYY-MM（仅切片表生效）",
+    )
+    background: bool = Field(
+        default=False,
+        description="是否以异步后台任务立即返回（避免大表同步阻塞浏览器 HTTP 连接）",
+    )
 
 
 class SyncTriggerResponse(SyncBaseModel):
@@ -378,6 +483,24 @@ class SyncTriggerResponse(SyncBaseModel):
     synced_pages: int
     fetched_rows: int
     upserted_rows: int
+    has_more: bool = False
+    local_total: int = 0
+    remote_total: int | None = None
     batch_no: str
     status: str
+    message: str
+
+
+class SyncStopResponse(SyncBaseModel):
+    domain: str
+    stopped: bool
+    message: str
+
+
+class SyncConfirmBackfillResponse(SyncBaseModel):
+    domain: str
+    backfill_done: bool
+    local_total: int
+    remote_total: int | None = None
+    cursor: str | None = None
     message: str

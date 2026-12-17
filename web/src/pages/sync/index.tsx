@@ -18,6 +18,7 @@ import { useSyncStatusQuery } from "../../api/sync";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
+import { DownstreamImpactBanner } from "./DownstreamImpactBanner";
 import { JoinExportDialog } from "./JoinExportDialog";
 import { SyncAnomaliesTab } from "./SyncAnomaliesTab";
 import { SyncBackfillTab } from "./SyncBackfillTab";
@@ -87,7 +88,11 @@ export default function SyncPage() {
             用友 YonSuite 数据同步中心
           </h1>
           <p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">
-            统一纳管 11 张 <code>sync_ys_*</code> 核心治理表：覆盖水位线监控、单单元调度配置、62 万+ 行单据镜像分页穿透、异常闭环、历史区间回补、6 泳道业财拓扑与流式 CSV 联表导出。
+            统一纳管 11 张 <code>sync_ys_*</code> 核心治理表：覆盖 37 水位线监控、单单元调度配置、
+            {statusData
+              ? `${statusData.summary.records_count.toLocaleString("zh-CN")} 行`
+              : "68 万+ 行"}
+            单据镜像分页穿透、异常台账闭环、历史区间回补、6 泳道业财拓扑、同步日志与全局限流配置及流式 CSV 联表导出。
           </p>
         </div>
 
@@ -114,13 +119,16 @@ export default function SyncPage() {
           <Button
             variant="outline"
             size="sm"
-            render={<Link to="/sync/topology" />}
+            render={<Link to="/governance/ys-sync/topology" />}
           >
             <GitFork className="size-3.5" />
             全屏拓扑视图
           </Button>
         </div>
       </div>
+
+      {/* 下游消费影响提示（待同步/口径差异时自动提示受影响看板与 MRP 模块） */}
+      <DownstreamImpactBanner statusData={statusData} />
 
       {/* 环境与硬熔断状态横幅 */}
       <div

@@ -41,6 +41,24 @@ class Settings(BaseSettings):
     YS_TENANT_ID: str = ""
     YS_TIMEOUT_SECONDS: float = 30.0
 
+    # MRP 数据门禁只读巡检
+    MRP_AUDIT_ENABLED: bool = True
+    MRP_AUDIT_SCHEDULER_ENABLED: bool = True
+    MRP_AUDIT_CRON_TIMES: str = "08:00,21:30"
+    MRP_AUDIT_PROJECT_CODE_REGEX: str = r"^(IM|IN)[A-Z]\d{4}"
+    MRP_AUDIT_DATA_SOURCE: str = "mirror"  # mirror | fixtures
+    MRP_AUDIT_EXEMPT_MATERIAL_CODES: str = ""
+    MRP_AUDIT_EXEMPT_CATEGORIES: str = ""
+    MRP_AUDIT_EMAIL_ENABLED: bool = False
+    MRP_AUDIT_SMTP_HOST: str = ""
+    MRP_AUDIT_SMTP_PORT: int = 465
+    MRP_AUDIT_SMTP_USER: str = ""
+    MRP_AUDIT_SMTP_PASSWORD: str = ""
+    MRP_AUDIT_SMTP_FROM: str = ""
+    MRP_AUDIT_RECIPIENTS_ENGINEERING: str = ""
+    MRP_AUDIT_RECIPIENTS_PLANNING: str = ""
+    MRP_AUDIT_RECIPIENTS_PURCHASING: str = ""
+
     # AI 服务底座
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     WEKNORA_BASE_URL: str = "http://127.0.0.1:8080"
