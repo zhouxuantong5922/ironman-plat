@@ -29,7 +29,7 @@ async def list_bom_relations(
     component_code: str | None = None,
     search: str | None = None,
 ) -> tuple[list[BomRelationRow], BomRelationsMeta]:
-    clauses = ["unit_key = 'mfg_bom'"]
+    clauses = ["unit_key = 'mfg_bom'", "COALESCE(status, '') <> 'DELETED'", "COALESCE(sync_status, 'active') = 'active'"]
     params: dict[str, Any] = {}
 
     if project_code and project_code.strip():
@@ -188,6 +188,8 @@ async def create_bom_snapshot(
                         SELECT DISTINCT ON (COALESCE(NULLIF(project_code, ''), doc_code)) doc_id
                         FROM sync_ys_records
                         WHERE unit_key = 'mfg_bom'
+                          AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(sync_status, 'active') = 'active'
                           AND (project_code = :bkey OR doc_code = :bkey)
                           AND doc_id IS NOT NULL
                         ORDER BY COALESCE(NULLIF(project_code, ''), doc_code), pubts DESC NULLS LAST
@@ -195,7 +197,10 @@ async def create_bom_snapshot(
                     SELECT b.material_code, MAX(b.material_name) AS material_name, SUM(COALESCE(b.qty, 0)) AS qty
                     FROM sync_ys_records b
                     JOIN latest_bom lb ON b.doc_id = lb.doc_id
-                    WHERE b.unit_key = 'mfg_bom' AND b.material_code IS NOT NULL
+                    WHERE b.unit_key = 'mfg_bom'
+                      AND COALESCE(b.status, '') <> 'DELETED'
+                      AND COALESCE(b.sync_status, 'active') = 'active'
+                      AND b.material_code IS NOT NULL
                     GROUP BY b.material_code
                     LIMIT 200
                     """
@@ -307,6 +312,8 @@ async def diff_bom_snapshots(
                         SELECT DISTINCT ON (COALESCE(NULLIF(project_code, ''), doc_code)) doc_id
                         FROM sync_ys_records
                         WHERE unit_key = 'mfg_bom'
+                          AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(sync_status, 'active') = 'active'
                           AND (project_code = :bkey OR doc_code = :bkey)
                           AND doc_id IS NOT NULL
                         ORDER BY COALESCE(NULLIF(project_code, ''), doc_code), pubts DESC NULLS LAST
@@ -314,7 +321,10 @@ async def diff_bom_snapshots(
                     SELECT b.material_code, MAX(b.material_name) AS material_name, SUM(COALESCE(b.qty, 0)) AS qty
                     FROM sync_ys_records b
                     JOIN latest_bom lb ON b.doc_id = lb.doc_id
-                    WHERE b.unit_key = 'mfg_bom' AND b.material_code IS NOT NULL
+                    WHERE b.unit_key = 'mfg_bom'
+                      AND COALESCE(b.status, '') <> 'DELETED'
+                      AND COALESCE(b.sync_status, 'active') = 'active'
+                      AND b.material_code IS NOT NULL
                     GROUP BY b.material_code
                     LIMIT 200
                     """

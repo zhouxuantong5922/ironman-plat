@@ -40,6 +40,13 @@ async def run_worker_once() -> dict[str, Any]:
     runner = YsMirrorSyncRunner()
 
     async with MainSessionLocal() as db:
+        await db.execute(
+            text(
+                "UPDATE sync_ys_settings SET worker_heartbeat_at = :now WHERE id = 'default'"
+            ),
+            {"now": now},
+        )
+        await db.commit()
         due_rows = (
             await db.execute(
                 text(

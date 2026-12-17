@@ -67,7 +67,8 @@ async def run_mrp_simulation(
             await db.execute(
                 text(
                     "SELECT project_code, material_code, amount FROM sync_ys_records "
-                    "WHERE unit_key = 'sales_order' AND doc_code = :t LIMIT 200"
+                    "WHERE unit_key = 'sales_order' AND COALESCE(status, '') <> 'DELETED' "
+                    "AND COALESCE(sync_status, 'active') = 'active' AND doc_code = :t LIMIT 200"
                 ),
                 {"t": target},
             )
@@ -121,6 +122,8 @@ async def run_mrp_simulation(
                 SELECT DISTINCT ON (COALESCE(NULLIF(project_code, ''), doc_code)) doc_id
                 FROM sync_ys_records
                 WHERE unit_key = 'mfg_bom'
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
                   AND (project_code IN :bkeys OR doc_code IN :bkeys)
                   AND doc_id IS NOT NULL
                 ORDER BY COALESCE(NULLIF(project_code, ''), doc_code), pubts DESC NULLS LAST
@@ -129,7 +132,10 @@ async def run_mrp_simulation(
                    COALESCE(b.qty, 0) AS qty
             FROM sync_ys_records b
             JOIN latest_bom lb ON b.doc_id = lb.doc_id
-            WHERE b.unit_key = 'mfg_bom' AND b.material_code IS NOT NULL
+            WHERE b.unit_key = 'mfg_bom'
+              AND COALESCE(b.status, '') <> 'DELETED'
+              AND COALESCE(b.sync_status, 'active') = 'active'
+              AND b.material_code IS NOT NULL
             LIMIT 500
             """
         ).bindparams(bindparam("bkeys", expanding=True))
@@ -163,7 +169,8 @@ async def run_mrp_simulation(
         # 现存量
         st_stmt = text(
             "SELECT material_code, SUM(COALESCE(qty, 0)) AS qty FROM sync_ys_records "
-            "WHERE unit_key = 'scm_current_stock' AND material_code IN :mats GROUP BY material_code"
+            "WHERE unit_key = 'scm_current_stock' AND COALESCE(status, '') <> 'DELETED' "
+            "AND COALESCE(sync_status, 'active') = 'active' AND material_code IN :mats GROUP BY material_code"
         ).bindparams(bindparam("mats", expanding=True))
         for r in (await db.execute(st_stmt, {"mats": mat_codes})).mappings().all():
             stock_map[str(r["material_code"])] = max(0.0, float(r["qty"] or 0.0))
@@ -172,6 +179,7 @@ async def run_mrp_simulation(
         po_stmt = text(
             "SELECT unit_key, material_code, SUM(COALESCE(qty, 0)) AS qty FROM sync_ys_records "
             "WHERE unit_key IN ('scm_purchase_order', 'mfg_plan_order') "
+            "AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' "
             "AND material_code IN :mats GROUP BY unit_key, material_code"
         ).bindparams(bindparam("mats", expanding=True))
         for r in (await db.execute(po_stmt, {"mats": mat_codes})).mappings().all():
@@ -185,6 +193,7 @@ async def run_mrp_simulation(
         ic_stmt = text(
             "SELECT material_code, SUM(COALESCE(amount, 0)) AS amt, SUM(COALESCE(qty, 0)) AS qty "
             "FROM sync_ys_records WHERE unit_key = 'fin_inventory_cost' "
+            "AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' "
             "AND material_code IN :mats AND COALESCE(qty, 0) > 0 GROUP BY material_code"
         ).bindparams(bindparam("mats", expanding=True))
         for r in (await db.execute(ic_stmt, {"mats": mat_codes})).mappings().all():

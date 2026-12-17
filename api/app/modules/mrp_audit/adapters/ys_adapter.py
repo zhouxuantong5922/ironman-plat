@@ -35,7 +35,7 @@ from app.sync.ys_sync import (
 
 logger = logging.getLogger("ironman.mrp_audit.adapter")
 
-_NON_DELETED = "COALESCE(status, '') <> 'DELETED'"
+_NON_DELETED = "COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'"
 
 
 async def _load_sales_rows(db: AsyncSession) -> list[dict[str, Any]]:

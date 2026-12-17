@@ -87,7 +87,7 @@ export default function SyncPage() {
           <h1 className="text-2xl font-semibold tracking-tight">
             用友 YonSuite 数据同步中心
           </h1>
-          <p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">
+          <p className="text-[13px] leading-relaxed text-muted-foreground">
             统一纳管 11 张 <code>sync_ys_*</code> 核心治理表：覆盖 37 水位线监控、单单元调度配置、
             {statusData
               ? `${statusData.summary.records_count.toLocaleString("zh-CN")} 行`
@@ -119,7 +119,7 @@ export default function SyncPage() {
           <Button
             variant="outline"
             size="sm"
-            render={<Link to="/governance/ys-sync/topology" />}
+            render={<Link to="/platform/ys-sync/topology" />}
           >
             <GitFork className="size-3.5" />
             全屏拓扑视图
@@ -160,6 +160,21 @@ export default function SyncPage() {
             className="font-mono text-[11px]"
           >
             YS_SYNC_ENABLED: {String(statusData?.enabled ?? false)}
+          </Badge>
+          <Badge
+            variant="outline"
+            className={`font-mono text-[11px] ${
+              statusData?.summary.worker_online
+                ? "border-emerald-400 text-emerald-700 dark:text-emerald-400"
+                : "border-amber-400 text-amber-700 dark:text-amber-400"
+            }`}
+            title={
+              statusData?.summary.worker_heartbeat_at
+                ? `同步 Worker 最近心跳：${statusData.summary.worker_heartbeat_at}`
+                : "同步 Worker 尚未上报心跳"
+            }
+          >
+            Sync Worker: {statusData?.summary.worker_online ? "在线" : "离线"}
           </Badge>
         </div>
         <span className="text-[11px] text-muted-foreground">

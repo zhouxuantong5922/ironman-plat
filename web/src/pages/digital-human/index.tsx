@@ -26,28 +26,28 @@ const DIGITAL_EMPLOYEES = [
     domain: "cockpit / receivables",
     status: "已协同",
     detail: "联动经营驾驶舱应收催收台账，生成多渠道标准化催收话术并留痕跟进。",
-    to: "/cockpit?tab=receivables",
+    to: "/sales/receivables",
   },
   {
     name: "采购比价与降本数字员工",
     domain: "analytics / supplier-prices",
     status: "已协同",
     detail: "监测采购/委外历史单价波动，自动定位高波动物料与同料多供应商差价。",
-    to: "/analytics?tab=supplier-prices",
+    to: "/finance/analytics?tab=supplier-prices",
   },
   {
     name: "工程 BOM 与 MRP 数字员工",
     domain: "mrp",
     status: "已协同",
     detail: "辅助 BOM 版本快照差异核对、MOQ 呆滞风险核算与净需求模拟。",
-    to: "/mrp",
+    to: "/purchase/mrp",
   },
   {
     name: "奇点 FDE 研发数字员工 (Runner)",
     domain: "fde_dev_tasks",
     status: "运行中",
     detail: "从网页创建研发工单、生成特性分支并幂等派发执行，自动沉淀按日研发日志。",
-    to: "/digital-human/dev-tasks",
+    to: "/lab/fde-tasks/dev-tasks",
   },
 ];
 
@@ -77,14 +77,14 @@ export default function DigitalHumanPage() {
           <Button
             size="sm"
             variant="outline"
-            render={<Link to="/digital-human/dev-tasks?tab=devlogs" />}
+            render={<Link to="/lab/fde-tasks/dev-tasks?tab=devlogs" />}
           >
             <BookOpen className="size-3.5" />
             查看研发日志 ({devlogs?.total ?? 0})
           </Button>
           <Button
             size="sm"
-            render={<Link to="/digital-human/dev-tasks" />}
+            render={<Link to="/lab/fde-tasks/dev-tasks" />}
           >
             <Terminal className="size-3.5" />
             打开 FDE 研发工单台

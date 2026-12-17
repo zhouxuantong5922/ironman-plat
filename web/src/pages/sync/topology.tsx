@@ -21,7 +21,7 @@ export default function SyncTopologyPage() {
           </p>
         </div>
 
-        <Button variant="outline" size="sm" render={<Link to="/governance/ys-sync" />}>
+        <Button variant="outline" size="sm" render={<Link to="/platform/ys-sync" />}>
           <Database className="size-3.5" />
           返回同步中心
         </Button>

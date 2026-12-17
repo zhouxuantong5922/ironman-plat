@@ -42,6 +42,9 @@ async def read_cockpit_summary(
                     COUNT(*) FILTER (WHERE unit_key = 'scm_material_out') AS mat_out_cnt,
                     COUNT(*) AS total_cnt
                 FROM sync_ys_records
+                WHERE is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
                 """
             )
         )

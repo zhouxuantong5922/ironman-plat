@@ -479,6 +479,8 @@ async def get_project_drilldown(
                 SELECT doc_code, doc_date, partner_name, material_code, material_name, qty, amount
                 FROM sync_ys_records
                 WHERE unit_key = 'sales_order'
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
                   AND (project_code = :prj OR doc_code = :prj)
                 ORDER BY doc_date DESC NULLS LAST, id ASC
                 LIMIT 100
@@ -509,6 +511,8 @@ async def get_project_drilldown(
                     SELECT DISTINCT ON (COALESCE(NULLIF(project_code, ''), doc_code)) doc_id
                     FROM sync_ys_records
                     WHERE unit_key = 'mfg_bom'
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
                       AND (project_code = :prj OR doc_code = :prj)
                       AND doc_id IS NOT NULL
                     ORDER BY COALESCE(NULLIF(project_code, ''), doc_code), pubts DESC NULLS LAST
@@ -516,7 +520,10 @@ async def get_project_drilldown(
                 SELECT b.material_code, MAX(b.material_name) AS material_name, SUM(COALESCE(b.qty, 0)) AS qty
                 FROM sync_ys_records b
                 JOIN latest_bom lb ON b.doc_id = lb.doc_id
-                WHERE b.unit_key = 'mfg_bom' AND b.material_code IS NOT NULL
+                WHERE b.unit_key = 'mfg_bom'
+                  AND COALESCE(b.status, '') <> 'DELETED'
+                  AND COALESCE(b.sync_status, 'active') = 'active'
+                  AND b.material_code IS NOT NULL
                 GROUP BY b.material_code
                 ORDER BY qty DESC
                 LIMIT 200
@@ -540,7 +547,7 @@ async def get_project_drilldown(
             """
             SELECT material_code, SUM(COALESCE(amount, 0)) AS amt, SUM(COALESCE(qty, 0)) AS qty
             FROM sync_ys_records
-            WHERE unit_key = 'fin_inventory_cost' AND material_code IN :mats AND COALESCE(qty, 0) > 0
+            WHERE unit_key = 'fin_inventory_cost' AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' AND material_code IN :mats AND COALESCE(qty, 0) > 0
             GROUP BY material_code
             """
         ).bindparams(bindparam("mats", expanding=True))
@@ -570,6 +577,8 @@ async def get_project_drilldown(
                 SELECT unit_key, doc_code, doc_date, partner_name, material_code, material_name, qty, amount
                 FROM sync_ys_records
                 WHERE unit_key IN ('scm_material_out', 'mfg_subcontract_order')
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
                   AND project_code = :prj
                 ORDER BY doc_date DESC NULLS LAST, id ASC
                 LIMIT 150
@@ -733,6 +742,8 @@ async def refresh_margins_cache(
                     COALESCE(SUM(amount::double precision), 0) AS rev_with_tax
                 FROM sync_ys_records
                 WHERE unit_key = 'sales_order'
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
                 GROUP BY target_key
                 """
             )
@@ -745,7 +756,7 @@ async def refresh_margins_cache(
             await db.execute(
                 text(
                     "SELECT project_code AS prj, COUNT(*) AS cnt FROM sync_ys_records "
-                    "WHERE unit_key = 'mfg_bom' AND project_code IS NOT NULL AND project_code <> '' "
+                    "WHERE unit_key = 'mfg_bom' AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' AND project_code IS NOT NULL AND project_code <> '' "
                     "GROUP BY project_code"
                 )
             )
@@ -760,6 +771,8 @@ async def refresh_margins_cache(
                 SELECT project_code AS prj, unit_key, COALESCE(SUM(amount::double precision), 0) AS amt
                 FROM sync_ys_records
                 WHERE unit_key IN ('scm_material_out', 'mfg_subcontract_order')
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
                   AND project_code IS NOT NULL AND project_code <> ''
                 GROUP BY project_code, unit_key
                 """

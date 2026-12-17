@@ -23,6 +23,8 @@ class SyncStatusSummary(SyncBaseModel):
     queued_units: int = Field(default=0, description="排队等待单元数")
     partial_units: int = Field(default=0, description="部分完成待续拉单元数")
     failed_units: int = Field(default=0, description="失败单元数")
+    worker_heartbeat_at: str | None = Field(default=None, description="同步 Worker 最近心跳时间")
+    worker_online: bool = Field(default=False, description="同步 Worker 是否在线")
 
 
 class SyncStatusResponse(SyncBaseModel):
@@ -73,6 +75,14 @@ class SyncWatermarkItem(SyncBaseModel):
     progress_total_pages: int | None = None
     progress_rows: int | None = None
     eta_seconds: int | None = None
+    # Table Sync Registry 元数据与治理统计
+    sync_category: str = "master_data"
+    upstream_anchor_table: str | None = None
+    dependency_hint: str = ""
+    reconcile_enabled: bool = False
+    reconcile_purge_days_default: int = 7
+    isolated_count: int = 0
+    frozen_count: int = 0
 
 
 class SyncWatermarkListResponse(SyncBaseModel):
@@ -255,6 +265,12 @@ class SyncRecordItem(SyncBaseModel):
     doc_date: str | None = None
     pubts: str | None = None
     status: str | None = None
+    sync_status: str = "active"
+    is_frozen: bool = False
+    frozen_at: str | None = None
+    last_reconciled_at: str | None = None
+    biz_key: str | None = None
+    anchor_key: str | None = None
     org_name: str | None = None
     partner_name: str | None = None
     project_code: str | None = None
@@ -504,3 +520,103 @@ class SyncConfirmBackfillResponse(SyncBaseModel):
     remote_total: int | None = None
     cursor: str | None = None
     message: str
+
+
+class SyncRegistryItem(SyncBaseModel):
+    unit_key: str
+    title: str = ""
+    domain_group: str = ""
+    sync_category: str
+    upstream_anchor_table: str | None = None
+    join_key_mapping: list[dict[str, Any]] = Field(default_factory=list)
+    anchor_filter_enabled: bool = False
+    freeze_condition: dict[str, Any] | None = None
+    reconcile: dict[str, Any] = Field(default_factory=dict)
+    display: dict[str, Any] = Field(default_factory=dict)
+
+
+class SyncRegistryResponse(SyncBaseModel):
+    data: list[SyncRegistryItem]
+    total: int
+
+
+class SyncReconcilePreviewRequest(SyncBaseModel):
+    remote_verify: bool = Field(default=True, description="是否调用远端接口复核远端已删单")
+
+
+class SyncReconcileSample(SyncBaseModel):
+    id: str
+    row_uid: str
+    doc_id: str | None = None
+    line_id: str | None = None
+    doc_code: str | None = None
+    material_code: str | None = None
+    material_name: str | None = None
+    project_code: str | None = None
+    pubts: str | None = None
+    biz_key: str | None = None
+    anchor_key: str | None = None
+    sync_status: str | None = None
+    is_frozen: bool = False
+
+
+class SyncReconcileCategory(SyncBaseModel):
+    count: int
+    samples: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SyncReconcilePreviewData(SyncBaseModel):
+    unit_key: str
+    dry_run: bool = True
+    generated_at: str
+    total_active_rows: int
+    would_freeze_count: int = 0
+    would_freeze_samples: list[dict[str, Any]] = Field(default_factory=list)
+    categories: dict[str, SyncReconcileCategory]
+    upstream_anchor_keys: int = 0
+    terminal_anchor_keys: int = 0
+    remote_check: dict[str, Any] = Field(default_factory=dict)
+    message: str
+
+
+class SyncReconcilePreviewResponse(SyncBaseModel):
+    data: SyncReconcilePreviewData
+
+
+class SyncReconcileExecuteRequest(SyncBaseModel):
+    mode: Literal["soft", "purge"] = "soft"
+    categories: list[Literal["orphan", "deleted_remote", "duplicate"]] | None = None
+    purge_days: int | None = Field(default=None, ge=0, le=3650)
+    ids: list[str] | None = None
+    remote_verify: bool = True
+
+
+class SyncReconcileExecuteResponse(SyncBaseModel):
+    unit_key: str
+    action: str
+    dry_run: bool = False
+    frozen_count: int = 0
+    category_counts: dict[str, int] = Field(default_factory=dict)
+    affected_rows: int = 0
+    purged_rows: int = 0
+    would_freeze_count: int = 0
+    remote_check: dict[str, Any] = Field(default_factory=dict)
+    audit_id: str
+    message: str
+
+
+class SyncReconcileLogItem(SyncBaseModel):
+    id: str
+    unit_key: str
+    action: str
+    category_counts: dict[str, Any] = Field(default_factory=dict)
+    affected_rows: int = 0
+    purged_rows: int = 0
+    sql_summary: str | None = None
+    operator_id: str | None = None
+    created_at: str | None = None
+
+
+class SyncReconcileLogListResponse(SyncBaseModel):
+    data: list[SyncReconcileLogItem]
+    total: int

@@ -1,129 +1,43 @@
-import type { LucideIcon } from "lucide-react";
 import {
-  BarChart3,
-  Bot,
-  Boxes,
-  Cpu,
+  ChevronDown,
+  ChevronRight,
   Database,
-  Gauge,
-  LayoutDashboard,
+  FileCode2,
+  Layers,
   LogOut,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
-  TrendingUp,
   UserCheck,
+  X,
 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
 import { useHealthQuery } from "../api/health";
+import {
+  ALL_MENU_ITEMS,
+  findMenuItemByPathname,
+  MENU_DOMAINS,
+  ROLE_META,
+  type RolePerspectiveKey,
+  STATUS_META,
+} from "../config/menuManifest";
 import { useAuth } from "../contexts/AuthContext";
+import {
+  type PortalStatusFilter,
+  usePortalView,
+} from "../contexts/PortalViewContext";
 import { Badge } from "#components/ui/badge";
-import {
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbLink,
-  BreadcrumbList,
-  BreadcrumbPage,
-  BreadcrumbSeparator,
-} from "#components/ui/breadcrumb";
 import { Button } from "#components/ui/button";
-import { Separator } from "#components/ui/separator";
-import {
-  Sidebar,
-  SidebarContent,
-  SidebarFooter,
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
-  SidebarHeader,
-  SidebarInset,
-  SidebarMenu,
-  SidebarMenuBadge,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  SidebarProvider,
-  SidebarRail,
-  SidebarSeparator,
-  SidebarTrigger,
-} from "#components/ui/sidebar";
 import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
 } from "#components/ui/tooltip";
-
-export interface PortalNavItem {
-  path: string;
-  label: string;
-  description: string;
-  icon: LucideIcon;
-  migrated: boolean;
-}
-
-export const PORTAL_NAV_ITEMS: PortalNavItem[] = [
-  {
-    path: "/",
-    label: "工作台首页",
-    description: "双库健康监控、统一认证状态与六大核心业务工作台总览",
-    icon: LayoutDashboard,
-    migrated: true,
-  },
-  {
-    path: "/cockpit",
-    label: "经营驾驶舱与应收催收",
-    description: "集团营收、利润达成、现金流看板与应收账款催收跟进台账",
-    icon: Gauge,
-    migrated: true,
-  },
-  {
-    path: "/gross-margin",
-    label: "订单毛利分析",
-    description: "销售订单维度收入、BOM 成本穿透与毛利率偏差分析",
-    icon: TrendingUp,
-    migrated: true,
-  },
-  {
-    path: "/mrp",
-    label: "MRP 与项目毛利",
-    description: "物料需求计划运算跟踪、BOM 快照对比与项目级三阶段毛利核算",
-    icon: Boxes,
-    migrated: true,
-  },
-  {
-    path: "/mrp-audit",
-    label: "MRP 数据门禁巡检",
-    description: "只读巡检无 BOM 订单、订单号与成品料号错位、BOM 变更 Diff 与邮件告警预览",
-    icon: ShieldAlert,
-    migrated: true,
-  },
-  {
-    path: "/analytics",
-    label: "综合经营分析",
-    description: "跨毛利/采购/应收/MRP 实时聚合、供应商采购比价钻取与 CSV 导出",
-    icon: BarChart3,
-    migrated: true,
-  },
-  {
-    path: "/digital-human",
-    label: "数字员工与 FDE",
-    description: "四大数字员工协同、FDE 研发任务幂等派发与按日研发日志检索",
-    icon: Bot,
-    migrated: true,
-  },
-  {
-    path: "/governance/ys-sync",
-    label: "用友数据同步中心",
-    description: "YonSuite 独立镜像库增量同步调度、限流监控、拓扑治理与联表导出",
-    icon: RefreshCw,
-    migrated: true,
-  },
-];
-
-function isNavActive(path: string, pathname: string): boolean {
-  if (path === "/") return pathname === "/";
-  return pathname === path || pathname.startsWith(`${path}/`);
-}
+import { UiDesignPromptDialog } from "../pages/portal/UiDesignPromptDialog";
 
 function DbStatusLight({
   label,
@@ -131,17 +45,17 @@ function DbStatusLight({
   isLoading,
   isError,
 }: {
-  label: string;
-  status?: string;
-  isLoading: boolean;
-  isError: boolean;
+  readonly label: string;
+  readonly status?: string;
+  readonly isLoading: boolean;
+  readonly isError: boolean;
 }) {
   const isOk = !isLoading && !isError && status === "ok";
   const dotClass = isLoading
     ? "bg-amber-500 animate-pulse"
     : isOk
-      ? "bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.65)]"
-      : "bg-destructive shadow-[0_0_6px_rgba(239,68,68,0.65)]";
+      ? "bg-emerald-500"
+      : "bg-destructive";
 
   const detailText = isLoading
     ? "检测中..."
@@ -158,13 +72,13 @@ function DbStatusLight({
           <Badge
             variant="outline"
             data-size="sm"
-            className="gap-1.5 bg-background/80 font-normal text-foreground"
+            className="gap-1 bg-background/90 font-normal text-foreground"
           />
         }
       >
-        <span className={`inline-block size-2 shrink-0 rounded-full ${dotClass}`} />
+        <span className={`inline-block size-1.5 shrink-0 rounded-full ${dotClass}`} />
         <Database className="size-3 text-muted-foreground" />
-        <span>{label}</span>
+        <span className="hidden 2xl:inline">{label}</span>
       </TooltipTrigger>
       <TooltipContent side="bottom">
         {label}：{detailText}
@@ -173,112 +87,290 @@ function DbStatusLight({
   );
 }
 
+const FILTER_PILLS: readonly {
+  readonly key: PortalStatusFilter;
+  readonly label: string;
+}[] = [
+  { key: "ALL", label: "全部" },
+  { key: "P0", label: "🔥 第一批紧迫" },
+  { key: "LIVE", label: "已投产/拆" },
+  { key: "PLANNED", label: "待建设(灰)" },
+];
+
 export default function AppLayout() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const { user, logout } = useAuth();
   const { data, isLoading, isError, isFetching, refetch } = useHealthQuery();
 
+  const {
+    role,
+    setRole,
+    uiMode,
+    setUiMode,
+    entryMode,
+    setEntryMode,
+    statusFilter,
+    setStatusFilter,
+    isItemVisible,
+    setDesignPromptOpen,
+  } = usePortalView();
+
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
+  const [collapsedDomains, setCollapsedDomains] = useState<
+    Record<string, boolean>
+  >({});
+
   const handleLogout = async () => {
     await logout();
     navigate("/login", { replace: true });
   };
 
-  const currentNav =
-    PORTAL_NAV_ITEMS.find((item) => isNavActive(item.path, pathname)) ??
-    PORTAL_NAV_ITEMS[0];
+  const toggleDomain = (domainId: string) => {
+    setCollapsedDomains((prev) => ({
+      ...prev,
+      [domainId]: !prev[domainId],
+    }));
+  };
+
+  const visibleDomains = useMemo(
+    () =>
+      MENU_DOMAINS.map((dom) => ({
+        ...dom,
+        visibleItems: dom.items.filter(isItemVisible),
+      })).filter((dom) => dom.visibleItems.length > 0),
+    [isItemVisible],
+  );
+
+  const visibleCount = useMemo(
+    () => visibleDomains.reduce((acc, d) => acc + d.visibleItems.length, 0),
+    [visibleDomains],
+  );
+
+  const currentItem =
+    findMenuItemByPathname(pathname) ?? ALL_MENU_ITEMS[0];
+  const isCurrentPlanned = currentItem.status === "PLANNED";
 
   return (
     <TooltipProvider delay={150}>
-      <SidebarProvider defaultOpen>
-        <Sidebar collapsible="icon" className="border-r border-sidebar-border">
-          <SidebarHeader className="p-3">
-            <SidebarMenu>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  size="lg"
-                  render={<Link to="/" />}
-                  tooltip="企业统一数智平台"
-                >
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-                    <Cpu className="size-4" />
-                  </div>
-                  <div className="grid flex-1 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
-                    <span className="truncate font-semibold">
-                      企业统一数智平台
-                    </span>
-                    <span className="truncate text-xs text-muted-foreground">
-                      Ironman Platform
-                    </span>
-                  </div>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            </SidebarMenu>
-          </SidebarHeader>
+      <div className="flex min-h-screen w-full bg-[#f4f6f9] text-foreground dark:bg-background">
+        {/* 移动端遮罩 */}
+        {mobileOpen && (
+          <div
+            className="fixed inset-0 z-30 bg-slate-900/40 lg:hidden"
+            onClick={() => setMobileOpen(false)}
+          />
+        )}
 
-          <SidebarSeparator />
+        {/* 左侧 8 大 YS 业务域分域导航栏 */}
+        <aside
+          className={`fixed top-0 left-0 z-40 flex h-screen w-72 shrink-0 flex-col border-r border-slate-200 bg-white transition-all duration-200 lg:sticky dark:border-border dark:bg-card ${
+            mobileOpen ? "translate-x-0" : "-translate-x-full"
+          } ${
+            desktopSidebarCollapsed
+              ? "lg:-ml-72 lg:translate-x-0"
+              : "lg:ml-0 lg:translate-x-0"
+          }`}
+        >
+          {/* 品牌区 */}
+          <div className="flex h-15 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-border">
+            <Link
+              to="/"
+              onClick={() => setMobileOpen(false)}
+              className="flex min-w-0 items-center gap-2.5"
+            >
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-blue-700 text-white shadow-2xs">
+                <Layers className="size-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="truncate text-sm font-bold text-slate-900 dark:text-foreground">
+                  企业统一数智平台
+                </div>
+                <div className="truncate text-[11px] text-slate-500 dark:text-muted-foreground">
+                  对标 YS 业务域 · 部门角色赋权
+                </div>
+              </div>
+            </Link>
+            <button
+              type="button"
+              onClick={() => setMobileOpen(false)}
+              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 lg:hidden"
+              aria-label="关闭菜单"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
 
-          <SidebarContent className="app-navigation">
-            <nav aria-label="核心业务菜单">
-              <SidebarGroup>
-                <SidebarGroupLabel>业务导航</SidebarGroupLabel>
-                <SidebarGroupContent>
-                  <SidebarMenu>
-                    {PORTAL_NAV_ITEMS.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = isNavActive(item.path, pathname);
+          {/* 角色可见计数 + 状态筛选胶囊 */}
+          <div className="space-y-2 border-b border-slate-100 bg-slate-50/80 px-3 py-2.5 dark:border-border dark:bg-muted/20">
+            <div className="flex items-center justify-between px-0.5 text-xs text-slate-600 dark:text-muted-foreground">
+              <span>当前角色可见菜单</span>
+              <span className="font-bold text-blue-700 dark:text-blue-400">
+                {visibleCount} 项
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {FILTER_PILLS.map((pill) => {
+                const active = statusFilter === pill.key;
+                return (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    onClick={() => setStatusFilter(pill.key)}
+                    className={`rounded-md px-2 py-1.5 text-xs font-medium transition ${
+                      active
+                        ? "bg-blue-600 text-white shadow-2xs"
+                        : pill.key === "P0"
+                          ? "border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300"
+                          : pill.key === "PLANNED"
+                            ? "border border-slate-200 bg-slate-100 text-slate-500 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-400"
+                            : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-border dark:bg-background dark:text-muted-foreground"
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
-                      return (
-                        <SidebarMenuItem key={item.path}>
-                          <SidebarMenuButton
-                            render={<Link to={item.path} />}
-                            isActive={isActive}
-                            tooltip={item.label}
+          {/* 分域导航树（待建设明确置灰） */}
+          <nav
+            aria-label="按用友 YS 业务域分组导航"
+            className="flex-1 space-y-2 overflow-y-auto px-2.5 py-3"
+          >
+            {visibleDomains.map((dom) => {
+              const isCollapsed = !!collapsedDomains[dom.id];
+              return (
+                <div key={dom.id} className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => toggleDomain(dom.id)}
+                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-slate-50 dark:hover:bg-muted/40"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-bold text-slate-800 dark:text-foreground">
+                        {dom.title}
+                      </div>
+                      <div className="truncate text-[11px] text-slate-500 dark:text-muted-foreground">
+                        {dom.ysBadge}
+                      </div>
+                    </div>
+                    {isCollapsed ? (
+                      <ChevronRight className="size-3.5 shrink-0 text-slate-400" />
+                    ) : (
+                      <ChevronDown className="size-3.5 shrink-0 text-slate-400" />
+                    )}
+                  </button>
+
+                  {!isCollapsed && (
+                    <div className="space-y-0.5 pl-1">
+                      {dom.visibleItems.map((it) => {
+                        const Icon = it.icon;
+                        const st = STATUS_META[it.status];
+                        const active = currentItem.id === it.id;
+                        const labelText =
+                          uiMode === "SIMPLE" ? it.simpleTitle : it.title;
+
+                        return (
+                          <Link
+                            key={it.id}
+                            to={it.route}
+                            onClick={() => setMobileOpen(false)}
+                            title={
+                              st.isPlannedGrey
+                                ? `${it.title}（待建设 · 规划预留）`
+                                : it.title
+                            }
+                            className={`flex w-full items-center justify-between gap-1.5 rounded-lg border px-2.5 py-2 text-[13px] leading-snug transition ${
+                              active
+                                ? st.isPlannedGrey
+                                  ? "border-slate-300 bg-slate-100 font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300"
+                                  : "border-blue-200 bg-blue-50 font-semibold text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
+                                : st.isPlannedGrey
+                                  ? "border-transparent text-slate-400 hover:bg-slate-100/70 hover:text-slate-500 dark:text-slate-500 dark:hover:bg-slate-800/40"
+                                  : "border-transparent text-slate-700 hover:bg-slate-100 dark:text-foreground/90 dark:hover:bg-muted/50"
+                            }`}
                           >
-                            <Icon />
-                            <span>{item.label}</span>
-                          </SidebarMenuButton>
-                          {!item.migrated && (
-                            <SidebarMenuBadge className="text-[10px] text-muted-foreground">
-                              待迁
-                            </SidebarMenuBadge>
-                          )}
-                        </SidebarMenuItem>
-                      );
-                    })}
-                  </SidebarMenu>
-                </SidebarGroupContent>
-              </SidebarGroup>
-            </nav>
-          </SidebarContent>
+                            <span className="flex min-w-0 items-center gap-2">
+                              <Icon
+                                className={`size-4 shrink-0 ${
+                                  active
+                                    ? st.isPlannedGrey
+                                      ? "text-slate-500"
+                                      : "text-blue-700 dark:text-blue-400"
+                                    : st.isPlannedGrey
+                                      ? "text-slate-300 dark:text-slate-600"
+                                      : "text-slate-500"
+                                }`}
+                              />
+                              <span className="truncate">{labelText}</span>
+                            </span>
 
-          <SidebarFooter className="border-t border-sidebar-border p-3 group-data-[collapsible=icon]:hidden">
+                            <span className="flex shrink-0 items-center gap-1">
+                              {st.isPlannedGrey ? (
+                                <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-500">
+                                  待建设
+                                </span>
+                              ) : (
+                                <>
+                                  {it.priority === "P0" && (
+                                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                                      P0
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`size-2 rounded-full ${st.dotCls}`}
+                                    title={st.label}
+                                  />
+                                </>
+                              )}
+                            </span>
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </nav>
+
+          {/* 底部赋权原则与登录用户栏 */}
+          <div className="shrink-0 space-y-2 border-t border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-600 dark:border-border dark:bg-muted/20 dark:text-muted-foreground">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-foreground">
+                <ShieldCheck className="size-3.5 text-blue-600" />
+                <span>135 人 / 13 部门 · 按角色赋权</span>
+              </div>
+              <p className="leading-snug text-[10px] text-slate-500 dark:text-muted-foreground">
+                MRP 与毛利独立归采购；灰色项为待建设；新原型先进沙盒。
+              </p>
+            </div>
+
             {user && (
-              <div className="mb-2 flex flex-col gap-1.5 rounded-lg border border-sidebar-border/80 bg-sidebar-accent/40 p-2 text-xs">
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="flex items-center gap-1 truncate font-medium">
-                    <UserCheck className="size-3.5 shrink-0 text-primary" />
-                    <span className="truncate">{user.name}</span>
-                  </span>
+              <div className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-200/90 bg-white px-2.5 py-1.5 text-[11px] dark:border-border dark:bg-background">
+                <span className="flex min-w-0 items-center gap-1 truncate font-medium text-slate-800 dark:text-foreground">
+                  <UserCheck className="size-3.5 shrink-0 text-blue-600" />
+                  <span className="truncate">{user.name}</span>
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
                   <Badge
                     variant={user.is_admin ? "default" : "secondary"}
                     data-size="sm"
                   >
-                    {user.is_admin ? "管理员" : (user.roles[0] ?? "员工")}
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground">
-                  <span className="flex items-center gap-1">
-                    <ShieldCheck className="size-3" />
                     {user.auth_mode === "dev_bypass"
-                      ? "开发免登"
-                      : "Casdoor OIDC"}
-                  </span>
+                      ? "免登管理员"
+                      : user.is_admin
+                        ? "管理员"
+                        : (user.roles[0] ?? "员工")}
+                  </Badge>
                   {user.auth_mode !== "dev_bypass" && (
                     <Button
                       size="xs"
                       variant="ghost"
-                      className="h-5 px-1.5 text-[11px]"
+                      className="h-5 px-1 text-[10px]"
                       onClick={() => void handleLogout()}
                     >
                       <LogOut className="size-3" />
@@ -288,70 +380,217 @@ export default function AppLayout() {
                 </div>
               </div>
             )}
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>前后端分离架构</span>
-              <span className="font-mono">v1.0.0</span>
-            </div>
-          </SidebarFooter>
+          </div>
+        </aside>
 
-          <SidebarRail />
-        </Sidebar>
-
-        <SidebarInset className="app-brand-surface min-h-svh">
-          <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-background/85 px-4 backdrop-blur-sm">
-            <div className="flex items-center gap-2.5">
-              <SidebarTrigger title="折叠/展开侧边栏 (Ctrl+B)" />
-              <Separator orientation="vertical" className="my-auto h-4" />
-              <Breadcrumb>
-                <BreadcrumbList>
-                  <BreadcrumbItem className="hidden sm:inline-flex">
-                    <BreadcrumbLink render={<Link to="/" />}>
-                      统一门户
-                    </BreadcrumbLink>
-                  </BreadcrumbItem>
-                  <BreadcrumbSeparator className="hidden sm:inline-flex" />
-                  <BreadcrumbItem>
-                    <BreadcrumbPage className="font-medium">
-                      {currentNav.label}
-                    </BreadcrumbPage>
-                  </BreadcrumbItem>
-                </BreadcrumbList>
-              </Breadcrumb>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <DbStatusLight
-                label="主业务库"
-                status={data?.databases?.main}
-                isLoading={isLoading}
-                isError={isError}
-              />
-              <DbStatusLight
-                label="用友镜像库"
-                status={data?.databases?.ys_mirror}
-                isLoading={isLoading}
-                isError={isError}
-              />
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={() => void refetch()}
-                disabled={isFetching}
-                title="立即刷新双库健康状态"
-                aria-label="刷新双库健康状态"
+        {/* 右侧主内容区 */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* 顶栏 */}
+          <header className="sticky top-0 z-20 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur sm:px-4 lg:px-5 dark:border-border dark:bg-card/95">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setMobileOpen(true)}
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-600 lg:hidden dark:border-border dark:text-foreground"
+                aria-label="打开菜单"
               >
-                <RefreshCw
-                  className={`size-3.5 text-muted-foreground ${isFetching ? "animate-spin" : ""}`}
-                />
+                <Menu className="size-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDesktopSidebarCollapsed((v) => !v)}
+                className="hidden rounded-lg border border-slate-200 p-1.5 text-slate-600 transition hover:bg-slate-100 lg:inline-flex dark:border-border dark:text-foreground dark:hover:bg-muted"
+                title={
+                  desktopSidebarCollapsed
+                    ? "展开左侧业务域菜单"
+                    : "收起左侧菜单以最大化主视图空间"
+                }
+                aria-label="切换左侧菜单折叠状态"
+              >
+                {desktopSidebarCollapsed ? (
+                  <PanelLeftOpen className="size-4" />
+                ) : (
+                  <PanelLeftClose className="size-4" />
+                )}
+              </button>
+
+              <div className="flex min-w-0 items-center gap-1.5 truncate text-xs sm:text-sm">
+                <Link
+                  to="/"
+                  className="shrink-0 text-slate-400 hover:text-slate-600 dark:hover:text-foreground"
+                >
+                  铁人门户
+                </Link>
+                <ChevronRight className="size-3.5 shrink-0 text-slate-300" />
+                <span className="hidden truncate text-slate-500 md:inline dark:text-muted-foreground">
+                  {currentItem.domainTitle}
+                </span>
+                <ChevronRight className="hidden size-3.5 shrink-0 text-slate-300 md:inline" />
+                <span
+                  className={`truncate font-semibold ${
+                    isCurrentPlanned
+                      ? "text-slate-500 dark:text-slate-400"
+                      : "text-slate-900 dark:text-foreground"
+                  }`}
+                >
+                  {uiMode === "SIMPLE"
+                    ? currentItem.simpleTitle
+                    : currentItem.title}
+                </span>
+                {isCurrentPlanned && (
+                  <span className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
+                    待建设
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* 右侧：极简/专业模式 + Web/钉钉入口 + 角色视角切换 + 界面设计提示词 + 双库探针 */}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <div className="flex items-center rounded-lg border border-emerald-200 bg-emerald-50 p-0.5 text-xs dark:border-emerald-900 dark:bg-emerald-950/40">
+                <button
+                  type="button"
+                  onClick={() => setUiMode("SIMPLE")}
+                  className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                    uiMode === "SIMPLE"
+                      ? "bg-emerald-600 text-white shadow-2xs"
+                      : "text-emerald-800 hover:bg-emerald-100/70 dark:text-emerald-300"
+                  }`}
+                >
+                  极简员工模式
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUiMode("PRO")}
+                  className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                    uiMode === "PRO"
+                      ? "bg-white text-blue-700 shadow-2xs dark:bg-background dark:text-blue-400"
+                      : "text-emerald-800 hover:bg-emerald-100/70 dark:text-emerald-300"
+                  }`}
+                >
+                  专业管理模式
+                </button>
+              </div>
+
+              <div className="hidden items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs xl:flex dark:border-border dark:bg-muted">
+                <button
+                  type="button"
+                  onClick={() => setEntryMode("WEB")}
+                  className={`rounded-md px-2 py-1 font-medium transition ${
+                    entryMode === "WEB"
+                      ? "bg-white text-blue-700 shadow-2xs dark:bg-background dark:text-blue-400"
+                      : "text-slate-600 dark:text-muted-foreground"
+                  }`}
+                >
+                  Web 门户 (15%)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEntryMode("IM")}
+                  className={`rounded-md px-2 py-1 font-medium transition ${
+                    entryMode === "IM"
+                      ? "bg-white text-blue-700 shadow-2xs dark:bg-background dark:text-blue-400"
+                      : "text-slate-600 dark:text-muted-foreground"
+                  }`}
+                >
+                  钉钉卡片 (85%)
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="portalRoleSelect"
+                  className="hidden text-xs font-medium text-slate-500 md:inline dark:text-muted-foreground"
+                >
+                  角色视角:
+                </label>
+                <select
+                  id="portalRoleSelect"
+                  value={role}
+                  onChange={(e) =>
+                    setRole(e.target.value as RolePerspectiveKey)
+                  }
+                  className="h-8 max-w-[230px] rounded-lg border border-blue-200 bg-blue-50/80 px-2 text-xs font-semibold text-blue-900 focus:ring-2 focus:ring-blue-500 focus:outline-none dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200"
+                >
+                  {(Object.keys(ROLE_META) as RolePerspectiveKey[]).map((rk) => (
+                    <option key={rk} value={rk}>
+                      {ROLE_META[rk].selectLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <Button
+                size="xs"
+                variant="outline"
+                className="border-blue-200 bg-blue-50/70 text-blue-700 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-300"
+                onClick={() => setDesignPromptOpen(true)}
+                title="查看平台统一界面设计与菜单分域提示词"
+              >
+                <FileCode2 className="size-3.5" />
+                <span className="hidden sm:inline">界面设计提示词</span>
               </Button>
+
+              <div className="hidden items-center gap-1 sm:flex">
+                <DbStatusLight
+                  label="主库"
+                  status={data?.databases?.main}
+                  isLoading={isLoading}
+                  isError={isError}
+                />
+                <DbStatusLight
+                  label="镜像库"
+                  status={data?.databases?.ys_mirror}
+                  isLoading={isLoading}
+                  isError={isError}
+                />
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => void refetch()}
+                  disabled={isFetching}
+                  title="刷新双库连接状态"
+                  aria-label="刷新双库连接状态"
+                >
+                  <RefreshCw
+                    className={`size-3.5 text-muted-foreground ${
+                      isFetching ? "animate-spin" : ""
+                    }`}
+                  />
+                </Button>
+              </div>
             </div>
           </header>
 
-          <div className="mx-auto flex w-full max-w-(--app-content-max-width) flex-1 flex-col p-6">
+          {/* 主画布：流式铺满右侧全宽，去除 max-w-7xl 两侧留白，最大化空间利用率与表格可读性 */}
+          <main className="flex min-w-0 w-full flex-1 flex-col gap-4 px-3 py-3.5 sm:px-4 lg:px-5 lg:py-4">
+            {uiMode === "SIMPLE" && !isCurrentPlanned && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-[13px] dark:border-emerald-900 dark:bg-emerald-950/30">
+                <span className="shrink-0 font-bold text-emerald-800 dark:text-emerald-300">
+                  🧭 本页怎么用：
+                </span>
+                {currentItem.steps.map((stepTxt, idx) => (
+                  <span
+                    key={stepTxt}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200/80 bg-white px-2.5 py-1 text-xs text-slate-700 dark:border-emerald-800 dark:bg-slate-950 dark:text-slate-200"
+                  >
+                    <span className="inline-flex size-4 items-center justify-center rounded-full bg-emerald-600 text-[11px] font-bold text-white">
+                      {idx + 1}
+                    </span>
+                    <span>{stepTxt}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
             <Outlet />
-          </div>
-        </SidebarInset>
-      </SidebarProvider>
+          </main>
+        </div>
+      </div>
+
+      {/* 全局唯一的界面设计规范提示词弹窗 */}
+      <UiDesignPromptDialog />
     </TooltipProvider>
   );
 }

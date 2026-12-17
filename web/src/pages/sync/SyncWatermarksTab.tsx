@@ -35,6 +35,7 @@ import { Input } from "#components/ui/input";
 import { Skeleton } from "#components/ui/skeleton";
 import { StatusToneBadge } from "../gross-margin/StatusToneBadge";
 import { DeletedRecordsDrawer } from "./DeletedRecordsDrawer";
+import { ReconcileDialog } from "./ReconcileDialog";
 
 interface BatchItemResult {
   readonly domain: string;
@@ -77,6 +78,30 @@ const fmtDuration = (seconds: number): string => {
     return `${h}:${String(m % 60).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
   return `${m}:${String(s).padStart(2, "0")}`;
+};
+
+const CATEGORY_LABELS: Record<string, string> = {
+  anchor: "核心锚点",
+  anchor_driven: "锚点驱动",
+  master_data: "基础主数据",
+  ledger: "流水/财务",
+  legacy: "历史汇总",
+};
+
+const CATEGORY_ORDER: Record<string, number> = {
+  anchor: 0,
+  anchor_driven: 1,
+  master_data: 2,
+  ledger: 3,
+  legacy: 4,
+};
+
+const CATEGORY_BADGE_TONES: Record<string, string> = {
+  anchor: "border-violet-300 bg-violet-50 text-violet-800 dark:border-violet-700 dark:bg-violet-950/50 dark:text-violet-300",
+  anchor_driven: "border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-700 dark:bg-sky-950/50 dark:text-sky-300",
+  master_data: "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300",
+  ledger: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-300",
+  legacy: "border-muted-foreground/30 bg-muted text-muted-foreground",
 };
 
 const PHASE_LABEL: Record<string, string> = {
@@ -141,6 +166,7 @@ export function SyncWatermarksTab({
 }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [categoryFilter, setCategoryFilter] = useState("all");
   const [onlyDiff, setOnlyDiff] = useState(false);
   const [deletedDrawerOpen, setDeletedDrawerOpen] = useState(false);
   const [selectedDomains, setSelectedDomains] = useState<Set<string>>(
@@ -165,6 +191,11 @@ export function SyncWatermarksTab({
   const [sliceEndMonth, setSliceEndMonth] = useState("");
   const [sliceSubmitting, setSliceSubmitting] = useState(false);
   const [confirmingDomain, setConfirmingDomain] = useState<string | null>(null);
+  const [reconcileTarget, setReconcileTarget] = useState<{
+    domain: string;
+    title: string;
+    purgeDaysDefault: number;
+  } | null>(null);
 
   const triggerMutation = useTriggerSyncMutation();
   const queryClient = useQueryClient();
@@ -231,15 +262,29 @@ export function SyncWatermarksTab({
 
   const filtered = useMemo(() => {
     const kw = search.trim().toLowerCase();
-    return allItems.filter((item) => {
-      if (onlyDiff && !hasRowDiff(item)) return false;
-      if (!kw) return true;
-      return (
-        item.domain.toLowerCase().includes(kw) ||
-        item.domain_title.toLowerCase().includes(kw)
-      );
-    });
-  }, [allItems, search, onlyDiff]);
+    return allItems
+      .filter((item) => {
+        if (onlyDiff && !hasRowDiff(item)) return false;
+        if (
+          categoryFilter !== "all" &&
+          (item.sync_category ?? "master_data") !== categoryFilter
+        ) {
+          return false;
+        }
+        if (!kw) return true;
+        return (
+          item.domain.toLowerCase().includes(kw) ||
+          item.domain_title.toLowerCase().includes(kw)
+        );
+      })
+      .slice()
+      .sort((a, b) => {
+        const ca = CATEGORY_ORDER[a.sync_category ?? "master_data"] ?? 9;
+        const cb = CATEGORY_ORDER[b.sync_category ?? "master_data"] ?? 9;
+        if (ca !== cb) return ca - cb;
+        return a.domain.localeCompare(b.domain);
+      });
+  }, [allItems, search, onlyDiff, categoryFilter]);
 
   const filteredDomains = useMemo(
     () => filtered.map((item) => item.domain),
@@ -939,6 +984,20 @@ export function SyncWatermarksTab({
               <option value="failed">failed</option>
               <option value="idle">idle</option>
             </select>
+            <select
+              className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              aria-label="按同步分类筛选"
+              title="按 Table Sync Registry 的 sync_category 分组筛选"
+            >
+              <option value="all">全部分类</option>
+              <option value="anchor">核心锚点表 (anchor)</option>
+              <option value="anchor_driven">锚点驱动表 (anchor_driven)</option>
+              <option value="master_data">基础主数据 (master_data)</option>
+              <option value="ledger">流水/财务 (ledger)</option>
+              <option value="legacy">历史汇总 (legacy)</option>
+            </select>
             <Button
               size="sm"
               variant={onlyDiff ? "default" : "outline"}
@@ -1188,7 +1247,7 @@ export function SyncWatermarksTab({
                           />
                         </td>
                         <td className="px-2.5 py-2 font-medium" title={wm.sync_hint}>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span>{wm.domain_title}</span>
                             {needsSync && (
                               <Badge
@@ -1198,6 +1257,29 @@ export function SyncWatermarksTab({
                               >
                                 {pendingBadgeLabel}
                               </Badge>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] font-normal text-muted-foreground">
+                            <span
+                              className={`rounded border px-1 py-0.5 ${CATEGORY_BADGE_TONES[wm.sync_category ?? "master_data"] ?? CATEGORY_BADGE_TONES.master_data}`}
+                              title={wm.dependency_hint || "Table Sync Registry 分类"}
+                            >
+                              {CATEGORY_LABELS[wm.sync_category ?? "master_data"] ?? wm.sync_category}
+                            </span>
+                            {wm.upstream_anchor_table && (
+                              <span title={wm.dependency_hint || ""}>
+                                依赖上游：{wm.upstream_anchor_table}
+                              </span>
+                            )}
+                            {(wm.isolated_count ?? 0) > 0 && (
+                              <span className="text-rose-600 dark:text-rose-400">
+                                隔离 {wm.isolated_count}
+                              </span>
+                            )}
+                            {(wm.frozen_count ?? 0) > 0 && (
+                              <span className="text-sky-600 dark:text-sky-400">
+                                冻结 {wm.frozen_count}
+                              </span>
                             )}
                           </div>
                         </td>
@@ -1384,11 +1466,19 @@ export function SyncWatermarksTab({
                             </span>
                           )}
                           <div className="mt-1 text-[10px] text-muted-foreground">
-                            {wm.auto_sync_enabled === false
-                              ? "自动同步：关闭"
-                              : wm.auto_sync_enabled
-                                ? `自动：每 ${wm.interval_minutes ?? "—"} 分钟 · 下次 ${fmtDateTime(wm.next_run_at)}`
-                                : "自动同步：—"}
+                            {(() => {
+                              if (wm.auto_sync_enabled === false) return "自动同步：关闭";
+                              if (!wm.auto_sync_enabled) return "自动同步：—";
+                              const nextRun = parseUtcDate(wm.next_run_at);
+                              const lastSync = parseUtcDate(wm.last_synced_at);
+                              if (!nextRun) {
+                                return `自动：每 ${wm.interval_minutes ?? "—"} 分钟 · 下次待调度`;
+                              }
+                              if (lastSync && nextRun < lastSync) {
+                                return `自动：每 ${wm.interval_minutes ?? "—"} 分钟 · 下次已过期（${fmtDateTime(wm.next_run_at)}，调度器可能未运行）`;
+                              }
+                              return `自动：每 ${wm.interval_minutes ?? "—"} 分钟 · 下次 ${fmtDateTime(wm.next_run_at)}`;
+                            })()}
                           </div>
                           {wm.slice_capable && (
                             <div className="mt-0.5 text-[10px] text-muted-foreground">
@@ -1476,6 +1566,24 @@ export function SyncWatermarksTab({
                                 切片范围
                               </Button>
                             )}
+                            {wm.reconcile_enabled && (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                className="border-amber-400 text-amber-800 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-300 dark:hover:bg-amber-950/30"
+                                title="两阶段对账清理：先 Dry-Run 预演无锚点/远端已删/历史重复，再确认软删或物理清理"
+                                onClick={() =>
+                                  setReconcileTarget({
+                                    domain: wm.domain,
+                                    title: wm.domain_title,
+                                    purgeDaysDefault:
+                                      wm.reconcile_purge_days_default ?? 7,
+                                  })
+                                }
+                              >
+                                一键对账清理
+                              </Button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1493,6 +1601,18 @@ export function SyncWatermarksTab({
         watermarks={allItems}
         onClose={() => setDeletedDrawerOpen(false)}
       />
+      {reconcileTarget && (
+        <ReconcileDialog
+          open={true}
+          unitKey={reconcileTarget.domain}
+          unitTitle={reconcileTarget.title}
+          purgeDaysDefault={reconcileTarget.purgeDaysDefault}
+          onClose={() => setReconcileTarget(null)}
+          onChanged={() => {
+            void queryClient.invalidateQueries({ queryKey: ["sync"] });
+          }}
+        />
+      )}
     </div>
   );
 }

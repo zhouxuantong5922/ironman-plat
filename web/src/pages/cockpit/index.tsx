@@ -33,36 +33,36 @@ import { ReceivablesTab } from "./ReceivablesTab";
 
 const COCKPIT_CAPABILITIES = [
   {
-    name: "单合同 / 订单全口径毛利",
+    name: "采购毛利与三阶段成本控制",
     status: "live" as const,
-    to: "/gross-margin",
-    actionLabel: "进入毛利分析中心",
+    to: "/purchase/gross-margin",
+    actionLabel: "进入采购毛利控制",
     detail:
       "实时合流 YS 销售订单、BOM/存货兜底成本、动态采购（含 MOQ 呆滞）与实际领料委外台账，支持四层价差/量差归因。",
   },
   {
-    name: "现金流动态推演与 MRP 齐套",
-    status: "planned" as const,
-    to: "/mrp",
-    actionLabel: "查看 MRP 与项目毛利",
+    name: "独立 MRP 算需与齐套看板",
+    status: "live" as const,
+    to: "/purchase/mrp",
+    actionLabel: "进入独立 MRP 算需",
     detail:
-      "按合同回款节点、物料净需求与采购付款计划推演未来 90 天现金流缺口与供需齐套预警（红/黄/绿分级）。",
+      "与敏感毛利底价解耦：面向采购/仓储/车间核算物料净需求缺口、物料策略与软预留齐套。",
   },
   {
-    name: "红灯预警与应收催办台账",
+    name: "红灯预警与应收催收跟单",
     status: "live" as const,
-    to: "/cockpit?tab=receivables",
+    to: "/sales/receivables",
     actionLabel: "进入应收催收工作台",
     detail:
-      "超预算采购、逾期未核销回款自动上浮风险卡，支持逾期账龄透视、质保/争议标记、多渠道催收话术与跟进留痕闭环。",
+      "逾期未核销回款自动上浮风险卡，支持逾期账龄透视、质保/争议标记、多渠道催收话术草稿与人工确认留痕。",
   },
   {
-    name: "多团队分角色数据隔离",
+    name: "千万级大单 90 天现金流推演",
     status: "planned" as const,
-    to: "/gross-margin",
-    actionLabel: "按组织/部门视角查看",
+    to: "/finance/cashflow-90d",
+    actionLabel: "查看规划定位（待建设）",
     detail:
-      "董事长看集团全局；各团队负责人按管辖工程/采购/商务域切面查看经营指标（Casdoor OIDC 统一鉴权约束）。",
+      "规划结合销售回款里程碑、历史延迟天数与采购付款排期，滚动推演未来 30/60/90 天资金净额与红灯预警。",
   },
 ] as const;
 
@@ -74,11 +74,15 @@ function fmtWan(n: number | null | undefined): string {
   })} 万`;
 }
 
-export default function CockpitPage() {
+export default function CockpitPage({
+  defaultTab = "overview",
+}: {
+  readonly defaultTab?: "overview" | "receivables";
+}) {
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const activeTab =
-    searchParams.get("tab") === "receivables" ? "receivables" : "overview";
+    searchParams.get("tab") === "receivables" ? "receivables" : defaultTab;
 
   const { data, isLoading, isError, error, isFetching, refetch } =
     useCockpitSummaryQuery();
@@ -88,13 +92,11 @@ export default function CockpitPage() {
   const ar = data?.receivables;
 
   const handleTabChange = (next: string) => {
-    const sp = new URLSearchParams(searchParams);
     if (next === "receivables") {
-      sp.set("tab", "receivables");
+      void navigate("/sales/receivables");
     } else {
-      sp.delete("tab");
+      void navigate("/sales/orders");
     }
-    setSearchParams(sp);
   };
 
   return (
@@ -121,7 +123,7 @@ export default function CockpitPage() {
               表前缀：cockpit_*
             </Badge>
           </div>
-          <p className="max-w-3xl text-sm text-muted-foreground">
+          <p className="text-sm text-muted-foreground">
             聚合用友 YonSuite 镜像数据（销售订单 / 采购订单 / 材料出库 / 财务往来）计算全链路三阶段毛利、应收回款风险池及动态经营预警。
           </p>
         </div>
@@ -142,14 +144,14 @@ export default function CockpitPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void navigate("/governance/ys-sync")}
+            onClick={() => void navigate("/platform/ys-sync")}
           >
             <Database className="size-3.5" aria-hidden />
             进入 YS 数据同步底座
           </Button>
-          <Button size="sm" onClick={() => void navigate("/gross-margin")}>
+          <Button size="sm" onClick={() => void navigate("/purchase/gross-margin")}>
             <TrendingUp className="size-3.5" aria-hidden />
-            进入订单毛利分析
+            进入采购毛利控制
           </Button>
         </div>
       </div>
@@ -243,7 +245,7 @@ export default function CockpitPage() {
               <CardContent className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>待补成本基准 {gm?.missingCostCount ?? 0} 行</span>
                 <Link
-                  to="/gross-margin"
+                  to="/purchase/gross-margin"
                   className="font-medium text-primary hover:underline"
                 >
                   下钻明细 →
@@ -289,7 +291,7 @@ export default function CockpitPage() {
               <CardContent className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>只读隔离查询 · 零手工导表</span>
                 <Link
-                  to="/governance/ys-sync"
+                  to="/platform/ys-sync"
                   className="font-medium text-primary hover:underline"
                 >
                   同步中心 →

@@ -19,6 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.database import MainSessionLocal, main_engine
+from app.sync.table_registry import (
+    compute_record_keys,
+    ensure_keys_backfilled,
+    get_table_meta,
+)
 
 logger = logging.getLogger("ironman.sync.ys")
 
@@ -1046,6 +1051,8 @@ class YsMirrorSyncRunner:
                     "material_name": f"模拟物料-{domain}",
                     "qty": 1.0,
                     "amount": 100.0,
+                    "biz_key": None,
+                    "anchor_key": None,
                     "raw_payload": json.dumps(
                         {
                             "mock": True,
@@ -1375,12 +1382,15 @@ class YsMirrorSyncRunner:
                 doc_code = batch_code or str(item.get("productCode") or doc_id)
                 qty_val = float(item.get("num") or item.get("qty") or 0.0)
                 amt_val = float(item.get("money") or item.get("amount") or 0.0)
+                inv_biz_key, inv_anchor_key = compute_record_keys(domain, item)
                 normalized.append(
                     {
                         "row_uid": row_uid,
                         "doc_id": doc_id,
                         "line_id": line_id,
                         "doc_code": doc_code,
+                        "biz_key": inv_biz_key,
+                        "anchor_key": inv_anchor_key,
                         "doc_date": str(item.get("date") or now_str[:10])[:32],
                         "pubts": now_str,
                         "status": "SYNCED",
@@ -1437,12 +1447,15 @@ class YsMirrorSyncRunner:
                     or ""
                 )
             )
+            rec_biz_key, rec_anchor_key = compute_record_keys(domain, item)
             normalized.append(
                 {
                     "row_uid": row_uid,
                     "doc_id": doc_id,
                     "line_id": line_id,
                     "doc_code": doc_code_val,
+                    "biz_key": rec_biz_key,
+                    "anchor_key": rec_anchor_key,
                     "doc_date": str(
                         item.get("vouchdate")
                         or item.get("docDate")
@@ -1764,7 +1777,8 @@ class YsMirrorSyncRunner:
         uc_res = await db.execute(
             text(
                 "SELECT backfill_next_page, backfill_done, remote_total, backfill_started_at, "
-                "extra_params FROM sync_ys_unit_configs WHERE id = :domain"
+                "extra_params, auto_sync_enabled, interval_minutes "
+                "FROM sync_ys_unit_configs WHERE id = :domain"
             ),
             {"domain": domain},
         )
@@ -1782,6 +1796,12 @@ class YsMirrorSyncRunner:
         )
         uc_exists = uc_row is not None
         backfill_done = bool(uc_row["backfill_done"]) if uc_row is not None else (not is_live)
+        auto_sync_enabled = (
+            bool(uc_row["auto_sync_enabled"]) if uc_row is not None else False
+        )
+        interval_minutes = (
+            max(5, int(uc_row["interval_minutes"] or 60)) if uc_row is not None else 60
+        )
         backfill_next_page = (
             max(1, int(uc_row["backfill_next_page"] or 1)) if uc_row is not None else 1
         )
@@ -1793,10 +1813,12 @@ class YsMirrorSyncRunner:
 
         count_sql = (
             "SELECT COUNT(*) FROM sync_ys_records "
-            "WHERE unit_key = :domain AND is_mock = false AND COALESCE(status, '') <> 'DELETED'"
+            "WHERE unit_key = :domain AND is_mock = false AND COALESCE(status, '') <> 'DELETED' "
+            "AND COALESCE(sync_status, 'active') = 'active'"
             if is_live
             else "SELECT COUNT(*) FROM sync_ys_records "
-            "WHERE unit_key = :domain AND COALESCE(status, '') <> 'DELETED'"
+            "WHERE unit_key = :domain AND COALESCE(status, '') <> 'DELETED' "
+            "AND COALESCE(sync_status, 'active') = 'active'"
         )
         baseline_local_rows = int(
             (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
@@ -2139,6 +2161,8 @@ class YsMirrorSyncRunner:
         last_pr: int | None = 0
         last_eta: int | None = None
         slice_state_final: dict[str, Any] | None = None
+        skipped_anchor_rows = 0
+        skipped_frozen_rows = 0
 
         # 初始化/续传断点状态
         if is_live and uc_exists:
@@ -2243,14 +2267,19 @@ class YsMirrorSyncRunner:
                 id, domain_group, unit_key, row_uid, doc_id, line_id,
                 doc_code, doc_date, pubts, status, org_name, partner_name,
                 project_code, owner_name, material_code, material_name,
-                qty, amount, is_mock, raw_payload, synced_at
+                qty, amount, is_mock, raw_payload, synced_at,
+                sync_status, biz_key, anchor_key
             ) VALUES (
                 :id, :domain_group, :unit_key, :row_uid, :doc_id, :line_id,
                 :doc_code, :doc_date, :pubts, :status, :org_name, :partner_name,
                 :project_code, :owner_name, :material_code, :material_name,
-                :qty, :amount, :is_mock, :raw_payload, :synced_at
+                :qty, :amount, :is_mock, :raw_payload, :synced_at,
+                'active', :biz_key, :anchor_key
             )
             ON CONFLICT (unit_key, row_uid) DO UPDATE SET
+                sync_status = 'active',
+                biz_key = COALESCE(EXCLUDED.biz_key, sync_ys_records.biz_key),
+                anchor_key = COALESCE(EXCLUDED.anchor_key, sync_ys_records.anchor_key),
                 doc_code = EXCLUDED.doc_code,
                 doc_date = EXCLUDED.doc_date,
                 pubts = EXCLUDED.pubts,
@@ -2266,12 +2295,59 @@ class YsMirrorSyncRunner:
                 is_mock = EXCLUDED.is_mock,
                 raw_payload = EXCLUDED.raw_payload,
                 synced_at = EXCLUDED.synced_at
+            WHERE NOT sync_ys_records.is_frozen
             """
         )
 
+        record_meta = get_table_meta(domain)
+        anchor_filter_enabled = bool(
+            is_live and record_meta.anchor_filter_enabled and record_meta.upstream_anchor_table
+        )
+        anchor_keys_set: set[str] = set()
+        if anchor_filter_enabled and record_meta.upstream_anchor_table:
+            await ensure_keys_backfilled(db, record_meta.upstream_anchor_table)
+            await db.commit()
+            anchor_rows = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT anchor_key
+                        FROM sync_ys_records
+                        WHERE unit_key = :upstream
+                          AND is_mock = false
+                          AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(sync_status, 'active') = 'active'
+                          AND anchor_key IS NOT NULL
+                        """
+                    ),
+                    {"upstream": record_meta.upstream_anchor_table},
+                )
+            ).scalars().all()
+            anchor_keys_set = {str(k) for k in anchor_rows if k}
+
         async def _apply_records(records: list[dict[str, Any]]) -> tuple[int, int]:
+            nonlocal skipped_anchor_rows, skipped_frozen_rows
+            if anchor_filter_enabled:
+                filtered_records: list[dict[str, Any]] = []
+                for rec in records:
+                    ak = rec.get("anchor_key")
+                    if ak and ak in anchor_keys_set:
+                        filtered_records.append(rec)
+                    else:
+                        skipped_anchor_rows += 1
+                records = filtered_records
             deduped_batch: dict[str, dict[str, Any]] = {}
             for rec in records:
+                biz_key = rec.get("biz_key")
+                anchor_key = rec.get("anchor_key")
+                if biz_key is None or anchor_key is None:
+                    try:
+                        parsed_raw = json.loads(rec.get("raw_payload") or "{}")
+                    except (TypeError, ValueError):
+                        parsed_raw = None
+                    fallback_biz, fallback_anchor = compute_record_keys(domain, parsed_raw)
+                    biz_key = biz_key if biz_key is not None else fallback_biz
+                    anchor_key = anchor_key if anchor_key is not None else fallback_anchor
                 deduped_batch[rec["row_uid"]] = {
                     "id": f"ysr-{uuid.uuid4().hex[:24]}",
                     "domain_group": domain_group,
@@ -2294,25 +2370,38 @@ class YsMirrorSyncRunner:
                     "is_mock": mode == "mock",
                     "raw_payload": rec.get("raw_payload"),
                     "synced_at": now,
+                    "biz_key": biz_key,
+                    "anchor_key": anchor_key,
                 }
             if not deduped_batch:
                 return 0, 0
             uids = list(deduped_batch.keys())
-            existing_live = set(
-                (
-                    await db.execute(
-                        text(
-                            "SELECT row_uid FROM sync_ys_records "
-                            "WHERE unit_key = :domain AND row_uid = ANY(:uids) "
-                            "AND COALESCE(status, '') <> 'DELETED'"
-                        ),
-                        {"domain": domain, "uids": uids},
-                    )
+            existing_rows = (
+                await db.execute(
+                    text(
+                        "SELECT row_uid, is_frozen, COALESCE(status, '') AS status, "
+                        "COALESCE(sync_status, 'active') AS sync_status "
+                        "FROM sync_ys_records "
+                        "WHERE unit_key = :domain AND row_uid = ANY(:uids)"
+                    ),
+                    {"domain": domain, "uids": uids},
                 )
-                .scalars()
-                .all()
-            )
-            new_live = sum(1 for uid in uids if uid not in existing_live)
+            ).mappings().all()
+            frozen_uids = {str(r["row_uid"]) for r in existing_rows if r["is_frozen"]}
+            existing_live = {
+                str(r["row_uid"])
+                for r in existing_rows
+                if r["status"] != "DELETED" and r["sync_status"] == "active"
+            }
+            if frozen_uids:
+                for uid in frozen_uids:
+                    if uid in deduped_batch:
+                        deduped_batch.pop(uid, None)
+                        skipped_frozen_rows += 1
+            if not deduped_batch:
+                return 0, 0
+            active_uids = list(deduped_batch.keys())
+            new_live = sum(1 for uid in active_uids if uid not in existing_live)
             batch_params = list(deduped_batch.values())
             await db.execute(upsert_stmt, batch_params)
             return new_live, len(batch_params)
@@ -2994,10 +3083,15 @@ class YsMirrorSyncRunner:
                 strategy_str = "全量回填断点续拉" if start_page > 1 else "全量回填"
             else:
                 strategy_str = sync_strategy
+            skip_suffix = ""
+            if skipped_anchor_rows:
+                skip_suffix += f"，跳过无有效锚点 {skipped_anchor_rows} 条"
+            if skipped_frozen_rows:
+                skip_suffix += f"，跳过已冻结 {skipped_frozen_rows} 条"
             msg = (
                 f"{auto_confirm_note}[{mode}] {domain} ({strategy_str}) {page_range_str}："
                 f"拉取 {fetched_rows} 条，净新增 {net_added} 条，"
-                f"本地 {total_unit_rows}{rem_str} {more_str}{soft_del_suffix}，"
+                f"本地 {total_unit_rows}{rem_str} {more_str}{soft_del_suffix}{skip_suffix}，"
                 f"耗时 {elapsed_sec:.1f}s"
             )
             await db.execute(
@@ -3027,6 +3121,33 @@ class YsMirrorSyncRunner:
                 },
             )
             await db.commit()
+
+            if is_live and uc_exists:
+                if record_meta.freeze_condition is not None:
+                    try:
+                        from app.services.reconcile_service import apply_freeze_rules
+
+                        await apply_freeze_rules(db, domain)
+                    except Exception:
+                        logger.warning("刷新冻结规则失败: %s", domain, exc_info=True)
+                next_run_dt = (
+                    finish_now + timedelta(minutes=interval_minutes)
+                    if auto_sync_enabled
+                    else None
+                )
+                await db.execute(
+                    text(
+                        """
+                        UPDATE sync_ys_unit_configs
+                        SET last_run_at = :now,
+                            next_run_at = :next_run,
+                            updated_at = :now
+                        WHERE id = :domain
+                        """
+                    ),
+                    {"now": finish_now, "next_run": next_run_dt, "domain": domain},
+                )
+                await db.commit()
 
             return {
                 "domain": domain,

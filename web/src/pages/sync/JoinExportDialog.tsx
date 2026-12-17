@@ -242,7 +242,7 @@ function JoinExportDialogBody({
   return (
     <DialogContent
       showCloseButton={false}
-      className="flex h-[90vh] w-[95vw] flex-col gap-3.5 overflow-hidden p-5 sm:max-w-[min(95vw,1120px)]"
+      className="flex h-[90vh] w-[96vw] flex-col gap-3.5 overflow-hidden p-5 sm:max-w-[min(96vw,1440px)]"
     >
       <DialogHeader className="shrink-0">
         <DialogTitle className="flex items-center gap-2">

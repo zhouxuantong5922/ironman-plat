@@ -25,7 +25,15 @@ from app.schemas.sync import (
     SyncDeletedRecordsPurgeResponse,
     SyncLogPageResponse,
     SyncOrgMemberPageResponse,
+    SyncReconcileExecuteRequest,
+    SyncReconcileExecuteResponse,
+    SyncReconcileLogItem,
+    SyncReconcileLogListResponse,
+    SyncReconcilePreviewRequest,
+    SyncReconcilePreviewResponse,
     SyncRecordPageResponse,
+    SyncRegistryItem,
+    SyncRegistryResponse,
     SyncSettingsResponse,
     SyncSettingsUpdateRequest,
     SyncStatusResponse,
@@ -38,7 +46,7 @@ from app.schemas.sync import (
     SyncUnitConfigUpdateRequest,
     SyncWatermarkListResponse,
 )
-from app.services import join_export_service, sync_service
+from app.services import join_export_service, reconcile_service, sync_service
 from app.sync.ys_sync import (
     YsMirrorSyncRunner,
     assert_sync_enabled,
@@ -244,6 +252,9 @@ async def list_sync_records(
     doc_code: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=120),
     include_raw_payload: bool = Query(default=False, description="是否返回原始 JSON 载荷"),
+    include_inactive: bool = Query(
+        default=False, description="是否包含已隔离（orphan/deleted_remote/duplicate）记录"
+    ),
     db: AsyncSession = Depends(get_main_db),
     _user: dict = Depends(get_current_user),
 ) -> SyncRecordPageResponse:
@@ -257,6 +268,7 @@ async def list_sync_records(
         doc_code=doc_code,
         search=search,
         include_raw_payload=include_raw_payload,
+        include_inactive=include_inactive,
     )
     return SyncRecordPageResponse(data=items, meta=meta)
 
@@ -327,6 +339,18 @@ async def list_org_members(
         search=search,
     )
     return SyncOrgMemberPageResponse(data=items, meta=meta)
+
+
+@router.get(
+    "/registry",
+    response_model=SyncRegistryResponse,
+    summary="查询表依赖注册表（sync_category/上下游锚点/关联键/冻结与对账规则）",
+)
+async def get_sync_registry(
+    _user: dict = Depends(get_current_user),
+) -> SyncRegistryResponse:
+    items = [SyncRegistryItem(**item) for item in sync_service.list_registry()]
+    return SyncRegistryResponse(data=items, total=len(items))
 
 
 @router.get(
@@ -593,6 +617,66 @@ async def confirm_unit_backfill(
         operator_id=str(user.get("sub") or "unknown"),
     )
     return SyncConfirmBackfillResponse(**result)
+
+
+@router.post(
+    "/units/{unit_key}/reconcile/preview",
+    response_model=SyncReconcilePreviewResponse,
+    summary="对账清理阶段一：Dry-Run 预演扫描（无锚点/远端已删/历史重复统计与抽样，不修改数据）",
+)
+async def preview_unit_reconcile(
+    unit_key: str,
+    payload: SyncReconcilePreviewRequest | None = None,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(require_roles("admin")),
+) -> SyncReconcilePreviewResponse:
+    req = payload or SyncReconcilePreviewRequest()
+    data = await reconcile_service.preview_reconcile(
+        db, unit_key, remote_verify=req.remote_verify
+    )
+    return SyncReconcilePreviewResponse(data=data)
+
+
+@router.post(
+    "/units/{unit_key}/reconcile/execute",
+    response_model=SyncReconcileExecuteResponse,
+    summary="对账清理阶段二：确认执行（软删隔离默认 / 可选物理清理，写审计日志）",
+)
+async def execute_unit_reconcile(
+    unit_key: str,
+    payload: SyncReconcileExecuteRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncReconcileExecuteResponse:
+    result = await reconcile_service.execute_reconcile(
+        db,
+        unit_key,
+        mode=payload.mode,
+        categories=list(payload.categories) if payload.categories else None,
+        purge_days=payload.purge_days,
+        ids=payload.ids,
+        remote_verify=payload.remote_verify,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncReconcileExecuteResponse(**result)
+
+
+@router.get(
+    "/units/{unit_key}/reconcile/logs",
+    response_model=SyncReconcileLogListResponse,
+    summary="查询单元对账清理审计日志",
+)
+async def list_unit_reconcile_logs(
+    unit_key: str,
+    limit: int = Query(default=20, ge=1, le=100),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncReconcileLogListResponse:
+    items = await reconcile_service.list_reconcile_logs(db, unit_key, limit=limit)
+    return SyncReconcileLogListResponse(
+        data=[SyncReconcileLogItem(**item) for item in items],
+        total=len(items),
+    )
 
 
 @router.post(

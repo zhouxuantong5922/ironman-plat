@@ -28,6 +28,7 @@ from app.schemas.sync import (
     SyncUnitConfigUpdateRequest,
     SyncWatermarkItem,
 )
+from app.sync.table_registry import get_table_meta, registry_snapshot
 from app.sync.ys_sync import (
     SYNC_CIRCUIT_BREAKER_DETAIL,
     UNIT_API_CONFIG_MAP,
@@ -220,7 +221,7 @@ async def get_sync_status(db: AsyncSession) -> SyncStatusResponse:
         (
             await db.execute(
                 text(
-                    "SELECT qps_limit, max_pages_per_run FROM sync_ys_settings "
+                    "SELECT qps_limit, max_pages_per_run, worker_heartbeat_at FROM sync_ys_settings "
                     "ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
                 )
             )
@@ -242,6 +243,11 @@ async def get_sync_status(db: AsyncSession) -> SyncStatusResponse:
         else settings.YS_SYNC_MAX_PAGES
     )
 
+    heartbeat_at = cfg_row["worker_heartbeat_at"] if cfg_row else None
+    worker_online = False
+    if heartbeat_at is not None:
+        online_window = max(120, int(settings.YS_WORKER_POLL_SECONDS or 60) * 2 + 30)
+        worker_online = (utc_now_naive() - heartbeat_at) <= timedelta(seconds=online_window)
     creds_ok = bool(settings.YS_BASE_URL and settings.YS_APP_KEY and settings.YS_APP_SECRET)
     guard_msg = "外部同步通道已开启" if settings.YS_SYNC_ENABLED else SYNC_CIRCUIT_BREAKER_DETAIL
     return SyncStatusResponse(
@@ -268,12 +274,14 @@ async def get_sync_status(db: AsyncSession) -> SyncStatusResponse:
             queued_units=int(row["queued_units"] or 0),
             partial_units=int(row["partial_units"] or 0),
             failed_units=int(row["failed_units"] or 0),
+            worker_heartbeat_at=_iso(heartbeat_at),
+            worker_online=worker_online,
         ),
     )
 
 
 # 缓存各单元软删除数与去重单据数（30s TTL），避免每 2.5s 轮询全表扫描 62 万行 sync_ys_records
-_WM_STATS_CACHE: dict[str, tuple[int, int]] = {}
+_WM_STATS_CACHE: dict[str, tuple[int, int, int, int]] = {}
 _WM_STATS_CACHE_AT: float = 0.0
 _WM_STATS_TTL_SECONDS: float = 30.0
 
@@ -283,7 +291,9 @@ def invalidate_watermark_stats_cache() -> None:
     _WM_STATS_CACHE_AT = 0.0
 
 
-async def _get_watermark_record_stats(db: AsyncSession) -> dict[str, tuple[int, int]]:
+async def _get_watermark_record_stats(
+    db: AsyncSession,
+) -> dict[str, tuple[int, int, int, int]]:
     global _WM_STATS_CACHE, _WM_STATS_CACHE_AT
     now_mono = time.monotonic()
     if _WM_STATS_CACHE and (now_mono - _WM_STATS_CACHE_AT) < _WM_STATS_TTL_SECONDS:
@@ -295,10 +305,21 @@ async def _get_watermark_record_stats(db: AsyncSession) -> dict[str, tuple[int, 
                 text(
                     """
                 SELECT unit_key,
-                       COUNT(*) FILTER (WHERE is_mock = false AND status = 'DELETED') AS deleted_cnt,
+                       COUNT(*) FILTER (
+                           WHERE is_mock = false AND (status = 'DELETED' OR sync_status <> 'active')
+                       ) AS deleted_cnt,
                        COUNT(DISTINCT doc_id) FILTER (
                            WHERE is_mock = false AND COALESCE(status, '') <> 'DELETED'
-                       ) AS doc_cnt
+                             AND sync_status = 'active'
+                       ) AS doc_cnt,
+                       COUNT(*) FILTER (
+                           WHERE is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                             AND sync_status <> 'active'
+                       ) AS isolated_cnt,
+                       COUNT(*) FILTER (
+                           WHERE is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                             AND sync_status = 'active' AND is_frozen = true
+                       ) AS frozen_cnt
                 FROM sync_ys_records
                 GROUP BY unit_key
                 """
@@ -309,7 +330,13 @@ async def _get_watermark_record_stats(db: AsyncSession) -> dict[str, tuple[int, 
         .all()
     )
     _WM_STATS_CACHE = {
-        str(s["unit_key"]): (int(s["deleted_cnt"] or 0), int(s["doc_cnt"] or 0)) for s in stats_rows
+        str(s["unit_key"]): (
+            int(s["deleted_cnt"] or 0),
+            int(s["doc_cnt"] or 0),
+            int(s["isolated_cnt"] or 0),
+            int(s["frozen_cnt"] or 0),
+        )
+        for s in stats_rows
     }
     _WM_STATS_CACHE_AT = now_mono
     return _WM_STATS_CACHE
@@ -398,8 +425,11 @@ async def list_watermarks(
         domain_key = str(r["domain"])
         record_count = int(r["record_count"] or 0)
         remote_total = int(r["remote_total"]) if r["remote_total"] is not None else None
-        deleted_cnt, doc_cnt = stats_map.get(domain_key, (0, 0))
+        deleted_cnt, doc_cnt, isolated_cnt, frozen_cnt = stats_map.get(
+            domain_key, (0, 0, 0, 0)
+        )
         api_style = str((UNIT_API_CONFIG_MAP.get(domain_key) or {}).get("style") or "")
+        registry_meta = get_table_meta(domain_key)
         slice_capable = is_slice_capable_domain(domain_key)
         slice_range = parse_slice_range_extra(r["extra_params"])
         diff = compute_watermark_diff(
@@ -470,6 +500,13 @@ async def list_watermarks(
                 ),
                 progress_rows=(int(r["progress_rows"]) if r["progress_rows"] is not None else None),
                 eta_seconds=int(r["eta_seconds"]) if r["eta_seconds"] is not None else None,
+                sync_category=registry_meta.sync_category,
+                upstream_anchor_table=registry_meta.upstream_anchor_table,
+                dependency_hint=registry_meta.display.dependency_hint,
+                reconcile_enabled=registry_meta.reconcile.enabled,
+                reconcile_purge_days_default=registry_meta.reconcile.purge_days_default,
+                isolated_count=isolated_cnt,
+                frozen_count=frozen_cnt,
             )
         )
     return items
@@ -935,12 +972,15 @@ async def list_sync_records(
     search: str | None = None,
     include_raw_payload: bool = False,
     include_deleted: bool = False,
+    include_inactive: bool = False,
 ) -> tuple[list[SyncRecordItem], PageMeta]:
     """sync_ys_records 现有 62 万+ 行，强制分页与单页上限，默认不拉取 raw_payload 大字段。"""
     clauses = ["1=1"]
     params: dict[str, Any] = {}
     if not include_deleted:
         clauses.append("COALESCE(status, '') <> 'DELETED'")
+    if not include_inactive:
+        clauses.append("COALESCE(sync_status, 'active') = 'active'")
     if domain_group and domain_group != "all":
         clauses.append("domain_group = :domain_group")
         params["domain_group"] = domain_group
@@ -980,7 +1020,9 @@ async def list_sync_records(
                 text(
                     f"""
                 SELECT id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
-                       doc_date, pubts, status, org_name, partner_name, project_code,
+                       doc_date, pubts, status, sync_status, is_frozen, frozen_at,
+                       last_reconciled_at, biz_key, anchor_key,
+                       org_name, partner_name, project_code,
                        owner_name, material_code, material_name, qty, amount, is_mock,
                        {raw_col}, synced_at
                 FROM sync_ys_records
@@ -1008,6 +1050,12 @@ async def list_sync_records(
             doc_date=r["doc_date"],
             pubts=r["pubts"],
             status=r["status"],
+            sync_status=str(r["sync_status"] or "active"),
+            is_frozen=bool(r["is_frozen"]),
+            frozen_at=_iso(r["frozen_at"]),
+            last_reconciled_at=_iso(r["last_reconciled_at"]),
+            biz_key=r["biz_key"],
+            anchor_key=r["anchor_key"],
             org_name=r["org_name"],
             partner_name=r["partner_name"],
             project_code=r["project_code"],
@@ -1355,7 +1403,8 @@ async def confirm_unit_backfill(
         (
             await db.execute(
                 text(
-                    "SELECT id, backfill_done, remote_total, extra_params "
+                    "SELECT id, backfill_done, remote_total, extra_params, "
+                    "auto_sync_enabled, interval_minutes "
                     "FROM sync_ys_unit_configs WHERE id = :id"
                 ),
                 {"id": unit_key},
@@ -1376,7 +1425,8 @@ async def confirm_unit_backfill(
                 text(
                     "SELECT COUNT(*) FROM sync_ys_records "
                     "WHERE unit_key = :domain AND is_mock = false "
-                    "AND COALESCE(status, '') <> 'DELETED'"
+                    "AND COALESCE(status, '') <> 'DELETED' "
+                    "AND COALESCE(sync_status, 'active') = 'active'"
                 ),
                 {"domain": unit_key},
             )
@@ -1390,6 +1440,12 @@ async def confirm_unit_backfill(
         else None
     )
     cursor = to_cst_str(now)
+    interval_minutes = max(5, int(uc["interval_minutes"] or 60))
+    next_run_dt = (
+        now + timedelta(minutes=interval_minutes)
+        if bool(uc["auto_sync_enabled"])
+        else None
+    )
     cleaned_extra = update_extra_params(
         str(uc["extra_params"] or "") or None, clear_slice_range=True
     )
@@ -1408,6 +1464,7 @@ async def confirm_unit_backfill(
                 extra_params = :extra,
                 last_run_message = :msg,
                 last_run_at = :now,
+                next_run_at = :next_run,
                 updated_at = :now
             WHERE id = :domain
             """
@@ -1417,6 +1474,7 @@ async def confirm_unit_backfill(
             "extra": cleaned_extra,
             "msg": msg,
             "now": now,
+            "next_run": next_run_dt,
             "domain": unit_key,
         },
     )
@@ -1479,3 +1537,7 @@ async def confirm_unit_backfill(
         "cursor": cursor,
         "message": msg,
     }
+
+
+def list_registry() -> list[dict[str, Any]]:
+    return registry_snapshot()

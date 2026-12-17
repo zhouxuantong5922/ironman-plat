@@ -6,6 +6,9 @@ export interface HealthResponse {
     main: string;
     ys_mirror: string;
   };
+  node_env?: string;
+  ys_sync_enabled?: boolean;
+  ys_sync_mode?: string;
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {

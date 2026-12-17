@@ -131,7 +131,7 @@ async def get_analytics_overview(
     po_clauses = [
         "unit_key = 'scm_purchase_order'",
         "is_mock = false",
-        "COALESCE(status, '') <> 'DELETED'",
+        "COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'",
     ]
     po_params: dict[str, Any] = {}
     if date_from:
@@ -425,7 +425,7 @@ def _build_supplier_price_base_where(
     clauses = [
         "unit_key = :unit_key",
         "is_mock = false",
-        "COALESCE(status, '') <> 'DELETED'",
+        "COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'",
         "material_code IS NOT NULL AND material_code <> ''",
         "COALESCE(qty, 0) > 0",
     ]
@@ -609,7 +609,7 @@ async def get_supplier_price_drilldown(
     clauses = [
         "unit_key = :unit_key",
         "is_mock = false",
-        "COALESCE(status, '') <> 'DELETED'",
+        "COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'",
         "material_code = :mat",
         "COALESCE(qty, 0) > 0",
     ]

@@ -22,6 +22,8 @@ export interface SyncStatusSummary {
   readonly queued_units?: number;
   readonly partial_units?: number;
   readonly failed_units?: number;
+  readonly worker_heartbeat_at?: string | null;
+  readonly worker_online?: boolean;
 }
 
 export interface SyncStatusResponse {
@@ -71,6 +73,13 @@ export interface SyncWatermarkItem {
   readonly progress_total_pages?: number | null;
   readonly progress_rows?: number | null;
   readonly eta_seconds?: number | null;
+  readonly sync_category?: string;
+  readonly upstream_anchor_table?: string | null;
+  readonly dependency_hint?: string;
+  readonly reconcile_enabled?: boolean;
+  readonly reconcile_purge_days_default?: number;
+  readonly isolated_count?: number;
+  readonly frozen_count?: number;
 }
 
 export interface SyncWatermarkListResponse {
@@ -227,6 +236,12 @@ export interface SyncRecordItem {
   readonly doc_date: string | null;
   readonly pubts: string | null;
   readonly status: string | null;
+  readonly sync_status?: string;
+  readonly is_frozen?: boolean;
+  readonly frozen_at?: string | null;
+  readonly last_reconciled_at?: string | null;
+  readonly biz_key?: string | null;
+  readonly anchor_key?: string | null;
   readonly org_name: string | null;
   readonly partner_name: string | null;
   readonly project_code: string | null;
@@ -1081,4 +1096,143 @@ export function useRetryBackfillMutation() {
       void qc.invalidateQueries({ queryKey: ["sync", "status"] });
     },
   });
+}
+
+
+export interface SyncRegistryItem {
+  readonly unit_key: string;
+  readonly title: string;
+  readonly domain_group: string;
+  readonly sync_category: string;
+  readonly upstream_anchor_table: string | null;
+  readonly join_key_mapping: readonly Record<string, unknown>[];
+  readonly anchor_filter_enabled: boolean;
+  readonly freeze_condition: Record<string, unknown> | null;
+  readonly reconcile: Record<string, unknown>;
+  readonly display: { readonly group_label?: string; readonly dependency_hint?: string };
+}
+
+export interface SyncRegistryResponse {
+  readonly data: readonly SyncRegistryItem[];
+  readonly total: number;
+}
+
+export interface SyncReconcilePreviewRequest {
+  readonly remote_verify?: boolean;
+}
+
+export interface SyncReconcileCategoryData {
+  readonly count: number;
+  readonly samples: readonly Record<string, unknown>[];
+}
+
+export interface SyncReconcilePreviewData {
+  readonly unit_key: string;
+  readonly dry_run: boolean;
+  readonly generated_at: string;
+  readonly total_active_rows: number;
+  readonly would_freeze_count: number;
+  readonly would_freeze_samples: readonly Record<string, unknown>[];
+  readonly categories: Record<string, SyncReconcileCategoryData>;
+  readonly upstream_anchor_keys: number;
+  readonly terminal_anchor_keys: number;
+  readonly remote_check: Record<string, unknown>;
+  readonly message: string;
+}
+
+export interface SyncReconcilePreviewResponse {
+  readonly data: SyncReconcilePreviewData;
+}
+
+export interface SyncReconcileExecuteRequest {
+  readonly mode: "soft" | "purge";
+  readonly categories?: readonly ("orphan" | "deleted_remote" | "duplicate")[];
+  readonly purge_days?: number;
+  readonly ids?: readonly string[];
+  readonly remote_verify?: boolean;
+}
+
+export interface SyncReconcileExecuteResponse {
+  readonly unit_key: string;
+  readonly action: string;
+  readonly dry_run: boolean;
+  readonly frozen_count: number;
+  readonly category_counts: Record<string, number>;
+  readonly affected_rows: number;
+  readonly purged_rows: number;
+  readonly would_freeze_count: number;
+  readonly remote_check: Record<string, unknown>;
+  readonly audit_id: string;
+  readonly message: string;
+}
+
+export interface SyncReconcileLogItem {
+  readonly id: string;
+  readonly unit_key: string;
+  readonly action: string;
+  readonly category_counts: Record<string, number>;
+  readonly affected_rows: number;
+  readonly purged_rows: number;
+  readonly sql_summary: string | null;
+  readonly operator_id: string | null;
+  readonly created_at: string | null;
+}
+
+export interface SyncReconcileLogListResponse {
+  readonly data: readonly SyncReconcileLogItem[];
+  readonly total: number;
+}
+
+export async function fetchSyncRegistry(
+  signal?: AbortSignal,
+): Promise<SyncRegistryResponse> {
+  const res = await authFetch("/api/sync/registry", { signal });
+  return parseJsonOrThrow<SyncRegistryResponse>(res);
+}
+
+export async function previewUnitReconcileApi(
+  unitKey: string,
+  payload?: SyncReconcilePreviewRequest,
+  signal?: AbortSignal,
+): Promise<SyncReconcilePreviewData> {
+  const res = await authFetch(
+    `/api/sync/units/${encodeURIComponent(unitKey)}/reconcile/preview`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload ?? { remote_verify: true }),
+      signal,
+    },
+  );
+  const body = await parseJsonOrThrow<SyncReconcilePreviewResponse>(res);
+  return body.data;
+}
+
+export async function executeUnitReconcileApi(
+  unitKey: string,
+  payload: SyncReconcileExecuteRequest,
+  signal?: AbortSignal,
+): Promise<SyncReconcileExecuteResponse> {
+  const res = await authFetch(
+    `/api/sync/units/${encodeURIComponent(unitKey)}/reconcile/execute`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+  return parseJsonOrThrow<SyncReconcileExecuteResponse>(res);
+}
+
+export async function fetchUnitReconcileLogsApi(
+  unitKey: string,
+  limit = 20,
+  signal?: AbortSignal,
+): Promise<SyncReconcileLogListResponse> {
+  const res = await authFetch(
+    `/api/sync/units/${encodeURIComponent(unitKey)}/reconcile/logs?limit=${limit}`,
+    { signal },
+  );
+  return parseJsonOrThrow<SyncReconcileLogListResponse>(res);
 }

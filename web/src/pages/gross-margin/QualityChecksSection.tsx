@@ -115,7 +115,7 @@ export function QualityChecksSection({
           variant="outline"
           className="w-fit"
           onClick={() =>
-            void navigate("/governance/ys-sync?tab=records&unit=scm_material_out")
+            void navigate("/platform/ys-sync?tab=records&unit=scm_material_out")
           }
         >
           <ExternalLink className="size-3" aria-hidden />
@@ -155,7 +155,7 @@ export function QualityChecksSection({
           variant="outline"
           className="w-fit"
           onClick={() =>
-            void navigate("/governance/ys-sync?tab=records&unit=fin_subject_balance")
+            void navigate("/platform/ys-sync?tab=records&unit=fin_subject_balance")
           }
         >
           <ExternalLink className="size-3" aria-hidden />

@@ -11,7 +11,7 @@ export const DOWNSTREAM_MODULES: readonly DownstreamModule[] = [
   {
     key: "cockpit",
     label: "经营驾驶舱与应收催收",
-    path: "/cockpit",
+    path: "/sales/orders",
     description: "营收/利润快照、采购与领料底座、应收账款风险池",
     units: [
       "sales_order",
@@ -39,7 +39,7 @@ export const DOWNSTREAM_MODULES: readonly DownstreamModule[] = [
   {
     key: "gross-margin",
     label: "订单毛利分析",
-    path: "/gross-margin",
+    path: "/purchase/gross-margin",
     description: "订单收入、BOM 成本穿透、实际领料与总账勾稽",
     units: [
       "sales_order",
@@ -60,7 +60,7 @@ export const DOWNSTREAM_MODULES: readonly DownstreamModule[] = [
   {
     key: "mrp",
     label: "MRP 与项目毛利",
-    path: "/mrp",
+    path: "/purchase/mrp",
     description: "供需计算、BOM 展开、备料齐套与项目三阶段毛利",
     units: [
       "sales_order",
@@ -87,7 +87,7 @@ export const DOWNSTREAM_MODULES: readonly DownstreamModule[] = [
   {
     key: "mrp-audit",
     label: "MRP 数据门禁巡检",
-    path: "/mrp-audit",
+    path: "/purchase/bom-gate",
     description: "无 BOM 订单、编码错位、BOM 变更 Diff 与下游单据门禁",
     units: [
       "sales_order",
@@ -107,7 +107,7 @@ export const DOWNSTREAM_MODULES: readonly DownstreamModule[] = [
   {
     key: "analytics",
     label: "综合经营分析",
-    path: "/analytics",
+    path: "/finance/analytics",
     description: "跨毛利/采购/应收/MRP 聚合与供应商采购比价钻取",
     units: [
       "sales_order",

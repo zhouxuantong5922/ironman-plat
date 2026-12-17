@@ -346,7 +346,7 @@ async def _load_bom_index(
                 """
                 SELECT COUNT(*) AS cnt, COALESCE(MAX(synced_at)::text, '') AS max_ts
                 FROM sync_ys_records
-                WHERE unit_key = 'mfg_bom' AND is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                WHERE unit_key = 'mfg_bom' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                 """
             )
         )
@@ -378,7 +378,7 @@ async def _load_bom_index(
                     FROM sync_ys_records
                     WHERE unit_key = 'mfg_bom'
                       AND is_mock = false
-                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                       AND (doc_code = ANY(:codes) OR project_code = ANY(:prjs))
                     """
                 ),
@@ -413,7 +413,7 @@ async def _load_bom_index(
             FROM sync_ys_records
             WHERE unit_key = 'mfg_bom'
               AND is_mock = false
-              AND COALESCE(status, '') <> 'DELETED'
+              AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
             """
         ).execution_options(yield_per=8000)
         stream = await db.stream(stmt)
@@ -454,7 +454,7 @@ async def _fetch_filtered_left_rows(
                 FROM sync_ys_records
                 WHERE unit_key = :unit_key
                   AND is_mock = false
-                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                 ORDER BY doc_date DESC NULLS LAST, id ASC
                 """
             ),
@@ -603,7 +603,7 @@ async def _prepare_and_iter_joined_rows(
                         FROM sync_ys_records
                         WHERE unit_key = 'scm_current_stock'
                           AND is_mock = false
-                          AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                         """
                     )
                 )
@@ -869,7 +869,7 @@ async def _prepare_and_iter_joined_rows(
                     """
                     SELECT doc_code, project_code, org_name, partner_name, material_name, status, raw_payload
                     FROM sync_ys_records
-                    WHERE unit_key = 'master_project' AND is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                    WHERE unit_key = 'master_project' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                     """
                 )
             )
@@ -880,7 +880,7 @@ async def _prepare_and_iter_joined_rows(
                     """
                     SELECT project_code, amount, raw_payload
                     FROM sync_ys_records
-                    WHERE unit_key = 'scm_material_out' AND is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                    WHERE unit_key = 'scm_material_out' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                     """
                 )
             )
@@ -891,7 +891,7 @@ async def _prepare_and_iter_joined_rows(
                     """
                     SELECT project_code, amount, raw_payload
                     FROM sync_ys_records
-                    WHERE unit_key = 'mfg_subcontract_order' AND is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                    WHERE unit_key = 'mfg_subcontract_order' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                     """
                 )
             )
@@ -1037,7 +1037,7 @@ async def _prepare_and_iter_joined_rows(
                     """
                     SELECT doc_code, partner_name, status, raw_payload
                     FROM sync_ys_records
-                    WHERE unit_key = 'master_vendor' AND is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                    WHERE unit_key = 'master_vendor' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                     """
                 )
             )
@@ -1048,7 +1048,7 @@ async def _prepare_and_iter_joined_rows(
                     """
                     SELECT doc_date, material_code, qty, amount, raw_payload
                     FROM sync_ys_records
-                    WHERE unit_key = 'fin_inventory_cost' AND is_mock = false AND COALESCE(status, '') <> 'DELETED'
+                    WHERE unit_key = 'fin_inventory_cost' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'
                     """
                 )
             )
