@@ -6,15 +6,27 @@ import {
   GitFork,
   History,
   ListChecks,
+  PauseCircle,
+  PlayCircle,
   RefreshCw,
   ScrollText,
   Settings2,
   ShieldAlert,
   ShieldCheck,
+  Wrench,
+  Zap,
 } from "lucide-react";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { useSyncStatusQuery } from "../../api/sync";
+// [YS_SYNC_UPGRADE_V2]
+import {
+  cleanupSyncZombiesApi,
+  pauseSyncWorkerApi,
+  resumeSyncWorkerApi,
+  triggerFastChannelApi,
+  useSyncSettingsQuery,
+  useSyncStatusQuery,
+} from "../../api/sync";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
@@ -63,6 +75,54 @@ export default function SyncPage() {
   const initialAnomalyStatus = searchParams.get("anomalyStatus") ?? undefined;
 
   const [joinExportOpen, setJoinExportOpen] = useState(false);
+  const [opsBusy, setOpsBusy] = useState<"fast" | "zombie" | "pause" | null>(null);
+  const [opsBanner, setOpsBanner] = useState<string | null>(null);
+  const settingsQuery = useSyncSettingsQuery();
+  const isWorkerPaused = settingsQuery.data?.worker_channel_mode === "paused";
+
+  const handleFastChannel = async () => {
+    setOpsBusy("fast");
+    setOpsBanner(null);
+    try {
+      const res = await triggerFastChannelApi();
+      setOpsBanner(res.message);
+      void statusQuery.refetch();
+    } catch (err) {
+      setOpsBanner(`快通道触发失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOpsBusy(null);
+    }
+  };
+
+  const handleCleanupZombies = async () => {
+    setOpsBusy("zombie");
+    setOpsBanner(null);
+    try {
+      const res = await cleanupSyncZombiesApi(false);
+      setOpsBanner(res.message);
+      void statusQuery.refetch();
+    } catch (err) {
+      setOpsBanner(`僵尸清理失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOpsBusy(null);
+    }
+  };
+  const handleToggleWorkerPause = async () => {
+    setOpsBusy("pause");
+    setOpsBanner(null);
+    try {
+      const res = isWorkerPaused
+        ? await resumeSyncWorkerApi()
+        : await pauseSyncWorkerApi();
+      setOpsBanner(res.message);
+      void settingsQuery.refetch();
+      void statusQuery.refetch();
+    } catch (err) {
+      setOpsBanner(`调度控制失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOpsBusy(null);
+    }
+  };
   const statusQuery = useSyncStatusQuery();
   const statusData = statusQuery.data;
 
@@ -98,6 +158,48 @@ export default function SyncPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
+            variant="default"
+            size="sm"
+            disabled={!statusData?.enabled || opsBusy !== null}
+            onClick={() => void handleFastChannel()}
+            title="按锚点优先顺序触发全部快通道单元（近 72h 热增量，跳过慢表）"
+          >
+            <Zap className="size-3.5" />
+            {opsBusy === "fast" ? "快通道入队中..." : "一键快通道 (近72h)"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={opsBusy !== null}
+            onClick={() => void handleCleanupZombies()}
+            title="清理开发环境休眠/重启残留的僵尸 running/queued 任务与过期限流冷却"
+          >
+            <Wrench className="size-3.5" />
+            {opsBusy === "zombie" ? "清理中..." : "清理僵尸任务"}
+          </Button>
+          <Button
+            variant={isWorkerPaused ? "default" : "outline"}
+            size="sm"
+            disabled={opsBusy !== null}
+            onClick={() => void handleToggleWorkerPause()}
+            title={
+              isWorkerPaused
+                ? "恢复 Worker 自动双通道调度（auto）"
+                : "下班或关机前一键安全暂停 Worker、保存当前页断点并释放运行态"
+            }
+          >
+            {isWorkerPaused ? (
+              <PlayCircle className="size-3.5" />
+            ) : (
+              <PauseCircle className="size-3.5" />
+            )}
+            {opsBusy === "pause"
+              ? "处理中..."
+              : isWorkerPaused
+                ? "恢复自动调度"
+                : "安全暂停 (关机前)"}
+          </Button>
+          <Button
             variant="outline"
             size="sm"
             onClick={() => void statusQuery.refetch()}
@@ -126,6 +228,14 @@ export default function SyncPage() {
           </Button>
         </div>
       </div>
+
+      {opsBanner && (
+        <Alert>
+          <ShieldCheck className="size-4" />
+          <AlertTitle>同步运维操作结果</AlertTitle>
+          <AlertDescription>{opsBanner}</AlertDescription>
+        </Alert>
+      )}
 
       {/* 下游消费影响提示（待同步/口径差异时自动提示受影响看板与 MRP 模块） */}
       <DownstreamImpactBanner statusData={statusData} />
@@ -175,6 +285,23 @@ export default function SyncPage() {
             }
           >
             Sync Worker: {statusData?.summary.worker_online ? "在线" : "离线"}
+          </Badge>
+          <Badge
+            variant="outline"
+            className={`font-mono text-[11px] ${
+              isWorkerPaused
+                ? "border-amber-400 text-amber-700 dark:text-amber-400"
+                : "border-sky-400 text-sky-700 dark:text-sky-400"
+            }`}
+          >
+            调度模式:{" "}
+            {isWorkerPaused
+              ? "已暂停（可安全关机）"
+              : `${settingsQuery.data?.worker_channel_mode ?? "auto"} (${String(
+                  settingsQuery.data?.fast_channel_start_hour ?? 7,
+                ).padStart(2, "0")}:00-${String(
+                  settingsQuery.data?.fast_channel_end_hour ?? 22,
+                ).padStart(2, "0")}:00)`}
           </Badge>
         </div>
         <span className="text-[11px] text-muted-foreground">

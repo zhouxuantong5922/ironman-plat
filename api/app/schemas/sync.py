@@ -83,6 +83,10 @@ class SyncWatermarkItem(SyncBaseModel):
     reconcile_purge_days_default: int = 7
     isolated_count: int = 0
     frozen_count: int = 0
+    # [YS_SYNC_UPGRADE_V2] 实测接口增量分级与归属通道
+    inc_tier: str = "A"
+    inc_filter_mode: str = "pubts_simplevo"
+    sync_channel: str = "fast"
 
 
 class SyncWatermarkListResponse(SyncBaseModel):
@@ -138,6 +142,14 @@ class SyncSettingsItem(SyncBaseModel):
     updated_at: str
     env_sync_enabled: bool = Field(description="环境变量硬熔断开关（只读展示，优先级高于库表）")
     env_sync_mode: str = Field(description="环境变量同步模式（mock | live）")
+    # [YS_SYNC_CONTROL_PLANE_V3]
+    worker_channel_mode: str = Field(
+        default="auto",
+        description="Worker 调度通道模式（auto | fast | slow | paused）",
+    )
+    fast_channel_start_hour: int = Field(default=7, description="白天快通道开始小时（CST 0~23）")
+    fast_channel_end_hour: int = Field(default=22, description="白天快通道结束小时（CST 1~24）")
+    worker_poll_seconds: int = Field(default=30, description="Worker 轮询周期（秒）")
 
 
 class SyncSettingsUpdateRequest(SyncBaseModel):
@@ -149,6 +161,10 @@ class SyncSettingsUpdateRequest(SyncBaseModel):
     auto_notify_on_anomaly: bool | None = None
     auto_sync_enabled: bool | None = None
     default_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
+    worker_channel_mode: Literal["auto", "fast", "slow", "paused"] | None = None
+    fast_channel_start_hour: int | None = Field(default=None, ge=0, le=23)
+    fast_channel_end_hour: int | None = Field(default=None, ge=1, le=24)
+    worker_poll_seconds: int | None = Field(default=None, ge=10, le=600)
 
 
 class SyncSettingsResponse(SyncBaseModel):
@@ -470,7 +486,7 @@ class JoinExportJobResponse(SyncBaseModel):
 
 
 class SyncTriggerRequest(SyncBaseModel):
-    mode: Literal["incremental", "full", "range", "diff"] = "incremental"
+    mode: Literal["incremental", "full", "range", "diff", "fast"] = "incremental"
     start_time: str | None = Field(default=None, alias="startTime")
     end_time: str | None = Field(default=None, alias="endTime")
     max_pages: int | None = Field(default=None, ge=1, le=200, alias="maxPages")
@@ -620,3 +636,28 @@ class SyncReconcileLogItem(SyncBaseModel):
 class SyncReconcileLogListResponse(SyncBaseModel):
     data: list[SyncReconcileLogItem]
     total: int
+
+
+class SyncFastChannelTriggerResponse(SyncBaseModel):
+    queued_units: list[str] = Field(default_factory=list)
+    skipped_units: list[str] = Field(default_factory=list)
+    total_queued: int = 0
+    message: str
+
+
+class SyncZombieCleanupResponse(SyncBaseModel):
+    cleaned_watermarks: list[str] = Field(default_factory=list)
+    cleaned_watermarks_count: int = 0
+    cleaned_backfill_jobs_count: int = 0
+    rate_limit_reset: bool = False
+    active_advisory_locks: int = 0
+    checked_at: str
+    message: str
+
+
+class SyncWorkerPauseResponse(SyncBaseModel):
+    paused: bool
+    worker_channel_mode: str
+    cleaned_watermarks_count: int = 0
+    active_advisory_locks: int = 0
+    message: str

@@ -80,6 +80,10 @@ export interface SyncWatermarkItem {
   readonly reconcile_purge_days_default?: number;
   readonly isolated_count?: number;
   readonly frozen_count?: number;
+  // [YS_SYNC_UPGRADE_V2]
+  readonly inc_tier?: "A" | "B" | "C" | "D" | string;
+  readonly inc_filter_mode?: string;
+  readonly sync_channel?: "fast" | "night_slow" | "snapshot" | string;
 }
 
 export interface SyncWatermarkListResponse {
@@ -126,6 +130,11 @@ export interface SyncSettingsItem {
   readonly updated_at: string;
   readonly env_sync_enabled: boolean;
   readonly env_sync_mode: string;
+  // [YS_SYNC_CONTROL_PLANE_V3]
+  readonly worker_channel_mode?: "auto" | "fast" | "slow" | "paused" | string;
+  readonly fast_channel_start_hour?: number;
+  readonly fast_channel_end_hour?: number;
+  readonly worker_poll_seconds?: number;
 }
 
 export interface SyncSettingsUpdateRequest {
@@ -137,6 +146,10 @@ export interface SyncSettingsUpdateRequest {
   readonly auto_notify_on_anomaly?: boolean;
   readonly auto_sync_enabled?: boolean;
   readonly default_interval_minutes?: number;
+  readonly worker_channel_mode?: "auto" | "fast" | "slow" | "paused";
+  readonly fast_channel_start_hour?: number;
+  readonly fast_channel_end_hour?: number;
+  readonly worker_poll_seconds?: number;
 }
 
 export interface PageMeta {
@@ -1235,4 +1248,56 @@ export async function fetchUnitReconcileLogsApi(
     { signal },
   );
   return parseJsonOrThrow<SyncReconcileLogListResponse>(res);
+}
+
+// [YS_SYNC_UPGRADE_V2]
+export interface SyncFastChannelTriggerResponse {
+  readonly queued_units: readonly string[];
+  readonly skipped_units: readonly string[];
+  readonly total_queued: number;
+  readonly message: string;
+}
+
+export interface SyncZombieCleanupResponse {
+  readonly cleaned_watermarks: readonly string[];
+  readonly cleaned_watermarks_count: number;
+  readonly cleaned_backfill_jobs_count: number;
+  readonly rate_limit_reset: boolean;
+  readonly active_advisory_locks: number;
+  readonly checked_at: string;
+  readonly message: string;
+}
+
+export async function triggerFastChannelApi(): Promise<SyncFastChannelTriggerResponse> {
+  const res = await authFetch("/api/sync/fast-channel/trigger", { method: "POST" });
+  return parseJsonOrThrow<SyncFastChannelTriggerResponse>(res);
+}
+
+export async function cleanupSyncZombiesApi(
+  forceAll = false,
+): Promise<SyncZombieCleanupResponse> {
+  const res = await authFetch(
+    `/api/sync/zombies/cleanup?force_all=${forceAll ? "true" : "false"}`,
+    { method: "POST" },
+  );
+  return parseJsonOrThrow<SyncZombieCleanupResponse>(res);
+}
+
+// [YS_SYNC_CONTROL_PLANE_V3]
+export interface SyncWorkerPauseResponse {
+  readonly paused: boolean;
+  readonly worker_channel_mode: string;
+  readonly cleaned_watermarks_count: number;
+  readonly active_advisory_locks: number;
+  readonly message: string;
+}
+
+export async function pauseSyncWorkerApi(): Promise<SyncWorkerPauseResponse> {
+  const res = await authFetch("/api/sync/worker/pause", { method: "POST" });
+  return parseJsonOrThrow<SyncWorkerPauseResponse>(res);
+}
+
+export async function resumeSyncWorkerApi(): Promise<SyncWorkerPauseResponse> {
+  const res = await authFetch("/api/sync/worker/resume", { method: "POST" });
+  return parseJsonOrThrow<SyncWorkerPauseResponse>(res);
 }

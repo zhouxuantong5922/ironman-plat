@@ -1,9 +1,11 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db.database import main_engine, ys_mirror_engine
+# [YS_SYNC_UPGRADE_V2]
+from app.db.database import MainSessionLocal, main_engine, ys_mirror_engine
 from app.modules.mrp_audit.router import router as mrp_audit_router
 from app.modules.mrp_audit.scheduler import start_scheduler, stop_scheduler
 from app.routers import (
@@ -22,15 +24,29 @@ from app.sync.dingtalk_sync import (
     start_dingtalk_sync_scheduler,
     stop_dingtalk_sync_scheduler,
 )
+from app.sync.ys_sync import cleanup_sync_zombies, graceful_shutdown_sync_tasks
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        async with MainSessionLocal() as db:
+            await cleanup_sync_zombies(
+                db,
+                force_all=False,
+                stale_minutes=2,
+                reason="API 服务启动自动清理残留僵尸同步状态",
+            )
+    except Exception:
+        logger.warning("API 启动清理僵尸同步状态跳过", exc_info=True)
     scheduler_handle = start_scheduler()
     dt_sync_task = start_dingtalk_sync_scheduler()
     try:
         yield
     finally:
+        await graceful_shutdown_sync_tasks(wait_seconds=6.0)
         await stop_dingtalk_sync_scheduler(dt_sync_task)
         await stop_scheduler(scheduler_handle)
         await main_engine.dispose()
