@@ -75,7 +75,7 @@ export function UiDesignPromptDialog() {
         <DialogFooter className="shrink-0 items-center justify-between sm:justify-between">
           <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <Sparkles className="size-3.5 text-blue-600" />
-            React 19 + FastAPI + PostgreSQL 16 + Casdoor OIDC RBAC
+            React 19 + FastAPI + PostgreSQL 16 + 钉钉 OAuth2 RBAC
           </span>
           <div className="flex items-center gap-2">
             <Button

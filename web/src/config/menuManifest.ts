@@ -913,7 +913,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
         priority: "P0",
         roles: ["it_admin"],
         imVisible: false,
-        desc: "对齐公司 135 人 / 13 一级部门结构与 Casdoor OIDC 统一认证，明确菜单级业务域可见性与敏感底价/毛利字段隔离边界。",
+        desc: "对齐公司 135 人 / 13 一级部门结构与钉钉统一身份认证（含本地管理员应急直登），明确菜单级业务域可见性与敏感底价/毛利字段隔离边界。",
         steps: [
           "核对 13 个一级部门对应的 YS 业务域映射",
           "确认敏感底价仅对控本/财务/管理层/IT 放行",

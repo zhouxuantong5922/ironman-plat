@@ -1,58 +1,45 @@
-export const AUTH_TOKEN_STORAGE_KEY = "ironman_access_token";
+export const LEGACY_TOKEN_STORAGE_KEY = "ironman_access_token";
 export const AUTH_UNAUTHORIZED_EVENT = "ironman:auth:unauthorized";
 
-export function getAccessToken(): string | null {
+/**
+ * 清理历史遗留的 localStorage 明文 Token（正式会话现已全面收口至后端签发的 HttpOnly Cookie）。
+ */
+export function clearLegacyStoredToken(): void {
   try {
-    return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
   } catch {
-    return null;
-  }
-}
-
-export function setAccessToken(token: string): void {
-  try {
-    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
-  } catch {
-    // ignore storage quota / private mode errors
-  }
-}
-
-export function clearAccessToken(): void {
-  try {
-    window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-  } catch {
-    // ignore storage errors
+    // ignore storage errors in private / restricted mode
   }
 }
 
 export function notifyUnauthorized(): void {
-  clearAccessToken();
+  clearLegacyStoredToken();
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT));
   }
 }
 
+export interface AuthFetchInit extends RequestInit {
+  /** 设为 true 时（如应用启动静默探测 /api/auth/me），遇到 401 不广播全局登出事件。 */
+  readonly suppressUnauthorizedEvent?: boolean;
+}
+
 /**
  * 统一认证 fetch 封装：
- * - 自动附带 Authorization: Bearer <token>；
- * - 遇到 HTTP 401 时清理本地无效 Token 并派发未认证事件，驱动前端跳转登录。
+ * - 默认设置 `credentials: "include"`，由浏览器自动携带与接收后端 `HttpOnly; SameSite=Lax` JWT Cookie；
+ * - 遇到 HTTP 401 时派发全局未认证事件，驱动前端会话失效收敛并跳转 `/login`。
  */
 export async function authFetch(
   input: RequestInfo | URL,
-  init?: RequestInit,
+  init?: AuthFetchInit,
 ): Promise<Response> {
-  const headers = new Headers(init?.headers);
-  const token = getAccessToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-
+  const { suppressUnauthorizedEvent = false, ...requestInit } = init ?? {};
   const response = await fetch(input, {
-    ...init,
-    headers,
+    ...requestInit,
+    credentials: requestInit.credentials ?? "include",
   });
 
-  if (response.status === 401) {
+  if (response.status === 401 && !suppressUnauthorizedEvent) {
     notifyUnauthorized();
   }
 
@@ -80,7 +67,7 @@ function extractDownloadFilename(
 }
 
 /**
- * 支持 Bearer Token 鉴权的流式文件下载（替代 window.open / <a href> 避免生产环境 401）。
+ * 支持 HttpOnly Cookie 鉴权的流式文件下载。
  */
 export async function downloadWithAuth(
   url: string,
