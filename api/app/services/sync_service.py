@@ -1,3 +1,4 @@
+import logging
 import math
 import time
 import uuid
@@ -33,6 +34,7 @@ from app.sync.ys_sync import (
     SYNC_CIRCUIT_BREAKER_DETAIL,
     UNIT_API_CONFIG_MAP,
     compute_watermark_diff,
+    get_unit_inc_contract,  # [YS_SYNC_UPGRADE_V2]
     is_background_sync_active,
     is_slice_capable_domain,
     parse_slice_range_extra,
@@ -41,6 +43,9 @@ from app.sync.ys_sync import (
     update_extra_params,
     utc_now_naive,
 )
+
+logger = logging.getLogger(__name__)
+_CONTROL_PLANE_DDL_READY = False
 
 DOMAIN_LANES: list[tuple[str, str]] = [
     ("org", "L0 组织与权限底座"),
@@ -350,7 +355,7 @@ async def list_watermarks(
 ) -> list[SyncWatermarkItem]:
     # 自动自愈僵尸 running / queued 状态：
     # 仅对“当前进程已无活跃后台任务”且超时的孤儿任务自动解锁，绝不误杀正常排队中的后台任务。
-    stale_cutoff = utc_now_naive() - timedelta(minutes=10)
+    stale_cutoff = utc_now_naive() - timedelta(minutes=5)
     in_flight_rows = (
         (
             await db.execute(
@@ -507,6 +512,9 @@ async def list_watermarks(
                 reconcile_purge_days_default=registry_meta.reconcile.purge_days_default,
                 isolated_count=isolated_cnt,
                 frozen_count=frozen_cnt,
+                inc_tier=str(get_unit_inc_contract(domain_key).get("tier") or "D"),
+                inc_filter_mode=str(get_unit_inc_contract(domain_key).get("filter_mode") or "full_only"),
+                sync_channel=str(get_unit_inc_contract(domain_key).get("channel") or "night_slow"),
             )
         )
     return items
@@ -606,6 +614,29 @@ async def update_unit_config(
     return _map_unit_config(refreshed)
 
 
+async def ensure_control_plane_columns(db: AsyncSession) -> None:
+    """幂等补齐 sync_ys_settings 统一控制面字段（免手动迁移）。"""
+    global _CONTROL_PLANE_DDL_READY
+    if _CONTROL_PLANE_DDL_READY:
+        return
+    try:
+        await db.execute(
+            text(
+                """
+                ALTER TABLE sync_ys_settings
+                    ADD COLUMN IF NOT EXISTS worker_channel_mode VARCHAR(16) NOT NULL DEFAULT 'auto',
+                    ADD COLUMN IF NOT EXISTS fast_channel_start_hour INTEGER NOT NULL DEFAULT 7,
+                    ADD COLUMN IF NOT EXISTS fast_channel_end_hour INTEGER NOT NULL DEFAULT 22,
+                    ADD COLUMN IF NOT EXISTS worker_poll_seconds INTEGER NOT NULL DEFAULT 30
+                """
+            )
+        )
+        await db.commit()
+        _CONTROL_PLANE_DDL_READY = True
+    except Exception:  # noqa: BLE001
+        logger.debug("跳过 sync_ys_settings 控制面字段补齐（表可能尚未初始化）")
+
+
 def _map_settings(r: Any) -> SyncSettingsItem:
     return SyncSettingsItem(
         id=str(r["id"]),
@@ -621,10 +652,23 @@ def _map_settings(r: Any) -> SyncSettingsItem:
         updated_at=_iso_req(r["updated_at"]),
         env_sync_enabled=settings.YS_SYNC_ENABLED,
         env_sync_mode=settings.YS_SYNC_MODE,
+        worker_channel_mode=str(r.get("worker_channel_mode") or "auto"),
+        fast_channel_start_hour=int(
+            7 if r.get("fast_channel_start_hour") is None else r.get("fast_channel_start_hour")
+        ),
+        fast_channel_end_hour=int(
+            22 if r.get("fast_channel_end_hour") is None else r.get("fast_channel_end_hour")
+        ),
+        worker_poll_seconds=int(
+            settings.YS_WORKER_POLL_SECONDS
+            if r.get("worker_poll_seconds") is None
+            else r.get("worker_poll_seconds")
+        ),
     )
 
 
 async def get_sync_settings(db: AsyncSession) -> SyncSettingsItem:
+    await ensure_control_plane_columns(db)
     row = (
         (await db.execute(text("SELECT * FROM sync_ys_settings ORDER BY id ASC LIMIT 1")))
         .mappings()
@@ -646,6 +690,10 @@ async def get_sync_settings(db: AsyncSession) -> SyncSettingsItem:
             updated_at=now.isoformat(),
             env_sync_enabled=settings.YS_SYNC_ENABLED,
             env_sync_mode=settings.YS_SYNC_MODE,
+            worker_channel_mode="auto",
+            fast_channel_start_hour=7,
+            fast_channel_end_hour=22,
+            worker_poll_seconds=settings.YS_WORKER_POLL_SECONDS,
         )
     return _map_settings(row)
 
@@ -656,6 +704,7 @@ async def update_sync_settings(
     *,
     operator_id: str | None = None,
 ) -> SyncSettingsItem:
+    await ensure_control_plane_columns(db)
     now = utc_now_naive()
     row = (
         (await db.execute(text("SELECT id FROM sync_ys_settings WHERE id = 'default'")))
@@ -670,11 +719,15 @@ async def update_sync_settings(
                 INSERT INTO sync_ys_settings (
                     id, dev_open_api_enabled, sync_source, qps_limit, max_pages_per_run,
                     page_size, auto_notify_on_anomaly, updated_by, updated_at,
-                    auto_sync_enabled, default_interval_minutes
+                    auto_sync_enabled, default_interval_minutes,
+                    worker_channel_mode, fast_channel_start_hour,
+                    fast_channel_end_hour, worker_poll_seconds
                 ) VALUES (
                     'default', :dev_open_api_enabled, :sync_source, :qps_limit,
                     :max_pages_per_run, :page_size, :auto_notify_on_anomaly, :updated_by,
-                    :updated_at, :auto_sync_enabled, :default_interval_minutes
+                    :updated_at, :auto_sync_enabled, :default_interval_minutes,
+                    :worker_channel_mode, :fast_channel_start_hour,
+                    :fast_channel_end_hour, :worker_poll_seconds
                 )
                 """
             ),
@@ -693,6 +746,18 @@ async def update_sync_settings(
                 "updated_at": now,
                 "auto_sync_enabled": bool(payload.auto_sync_enabled or False),
                 "default_interval_minutes": payload.default_interval_minutes or 60,
+                "worker_channel_mode": payload.worker_channel_mode or "auto",
+                "fast_channel_start_hour": (
+                    7 if payload.fast_channel_start_hour is None else payload.fast_channel_start_hour
+                ),
+                "fast_channel_end_hour": (
+                    22 if payload.fast_channel_end_hour is None else payload.fast_channel_end_hour
+                ),
+                "worker_poll_seconds": (
+                    settings.YS_WORKER_POLL_SECONDS
+                    if payload.worker_poll_seconds is None
+                    else payload.worker_poll_seconds
+                ),
             },
         )
     else:
@@ -707,6 +772,10 @@ async def update_sync_settings(
             "auto_notify_on_anomaly",
             "auto_sync_enabled",
             "default_interval_minutes",
+            "worker_channel_mode",
+            "fast_channel_start_hour",
+            "fast_channel_end_hour",
+            "worker_poll_seconds",
         ):
             val = getattr(payload, field_name)
             if val is not None:

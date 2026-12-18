@@ -41,6 +41,13 @@ export function SyncConfigTab() {
   const [autoNotify, setAutoNotify] = useState(true);
   const [autoSync, setAutoSync] = useState(false);
   const [defaultInterval, setDefaultInterval] = useState("60");
+  // [YS_SYNC_CONTROL_PLANE_V3]
+  const [workerChannelMode, setWorkerChannelMode] = useState<
+    "auto" | "fast" | "slow" | "paused"
+  >("auto");
+  const [fastStartHour, setFastStartHour] = useState("7");
+  const [fastEndHour, setFastEndHour] = useState("22");
+  const [workerPollSeconds, setWorkerPollSeconds] = useState("30");
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -60,6 +67,13 @@ export function SyncConfigTab() {
     setAutoNotify(s.auto_notify_on_anomaly);
     setAutoSync(s.auto_sync_enabled);
     setDefaultInterval(String(s.default_interval_minutes));
+    const mode = s.worker_channel_mode;
+    setWorkerChannelMode(
+      mode === "fast" || mode === "slow" || mode === "paused" ? mode : "auto",
+    );
+    setFastStartHour(String(s.fast_channel_start_hour ?? 7));
+    setFastEndHour(String(s.fast_channel_end_hour ?? 22));
+    setWorkerPollSeconds(String(s.worker_poll_seconds ?? 30));
   }, [s]);
 
   const handleSaveSettings = async () => {
@@ -77,8 +91,15 @@ export function SyncConfigTab() {
           10080,
           Math.max(5, Number(defaultInterval) || 60),
         ),
+        worker_channel_mode: workerChannelMode,
+        fast_channel_start_hour: Math.min(23, Math.max(0, Number(fastStartHour) || 7)),
+        fast_channel_end_hour: Math.min(24, Math.max(1, Number(fastEndHour) || 22)),
+        worker_poll_seconds: Math.min(600, Math.max(10, Number(workerPollSeconds) || 30)),
       });
-      setFeedback({ type: "success", text: "全局同步设置已保存。" });
+      setFeedback({
+        type: "success",
+        text: "全局同步设置与 Worker 控制面已保存（Worker 下个周期即时生效，无需重启）。",
+      });
     } catch (err) {
       setFeedback({
         type: "error",
@@ -266,6 +287,69 @@ export function SyncConfigTab() {
                 <span>异常自动通知责任人</span>
                 <Switch checked={autoNotify} onCheckedChange={setAutoNotify} />
               </div>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  Worker 调度通道模式（实时同步命令行）
+                </span>
+                <select
+                  className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
+                  value={workerChannelMode}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setWorkerChannelMode(
+                      v === "fast" || v === "slow" || v === "paused" ? v : "auto",
+                    );
+                  }}
+                >
+                  <option value="auto">auto（白天快通道 / 夜间慢表与对账）</option>
+                  <option value="fast">fast（仅快通道近 72h 热增量）</option>
+                  <option value="slow">slow（全量与慢表通道）</option>
+                  <option value="paused">paused（安全暂停自动调度）</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  快通道开始小时 (CST 0~23)
+                </span>
+                <Input
+                  type="number"
+                  min={0}
+                  max={23}
+                  className="h-8 text-xs"
+                  value={fastStartHour}
+                  onChange={(e) => setFastStartHour(e.target.value)}
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  快通道结束小时 (CST 1~24)
+                </span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={24}
+                  className="h-8 text-xs"
+                  value={fastEndHour}
+                  onChange={(e) => setFastEndHour(e.target.value)}
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  Worker 轮询周期（秒 10~600）
+                </span>
+                <Input
+                  type="number"
+                  min={10}
+                  max={600}
+                  className="h-8 text-xs"
+                  value={workerPollSeconds}
+                  onChange={(e) => setWorkerPollSeconds(e.target.value)}
+                />
+              </label>
             </div>
           )}
         </CardContent>

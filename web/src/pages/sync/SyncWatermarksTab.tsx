@@ -1260,12 +1260,32 @@ export function SyncWatermarksTab({
                             )}
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] font-normal text-muted-foreground">
+                            {/* // [YS_SYNC_UPGRADE_V2] */}
                             <span
                               className={`rounded border px-1 py-0.5 ${CATEGORY_BADGE_TONES[wm.sync_category ?? "master_data"] ?? CATEGORY_BADGE_TONES.master_data}`}
                               title={wm.dependency_hint || "Table Sync Registry 分类"}
                             >
                               {CATEGORY_LABELS[wm.sync_category ?? "master_data"] ?? wm.sync_category}
                             </span>
+                            {wm.inc_tier && (
+                              <span
+                                className={`rounded border px-1 py-0.5 font-mono ${
+                                  wm.sync_channel === "fast"
+                                    ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                    : wm.sync_channel === "night_slow"
+                                      ? "border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                                      : "border-slate-300 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                                }`}
+                                title={`实测增量分级：${wm.inc_tier}类 | 过滤模式：${wm.inc_filter_mode ?? "unknown"} | 通道：${wm.sync_channel ?? "unknown"}`}
+                              >
+                                {wm.inc_tier}类·
+                                {wm.sync_channel === "fast"
+                                  ? "快通道"
+                                  : wm.sync_channel === "night_slow"
+                                    ? "夜间慢通道"
+                                    : "快照"}
+                              </span>
+                            )}
                             {wm.upstream_anchor_table && (
                               <span title={wm.dependency_hint || ""}>
                                 依赖上游：{wm.upstream_anchor_table}

@@ -489,7 +489,7 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
     "fin_ar_event": {
         "path": "/iuap-api-gateway/yonbip/EFI/arPublicEvent/list",
         "style": "efi_paged",
-        "slice_backfill_by_month": True,
+        "slice_backfill_by_month": False,
     },
     "fin_collection": {
         "path": "/iuap-api-gateway/yonbip/EFI/collection/list",
@@ -498,7 +498,7 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
     "fin_ap_event": {
         "path": "/iuap-api-gateway/yonbip/EFI/apPublicEvent/list",
         "style": "efi_paged",
-        "slice_backfill_by_month": True,
+        "slice_backfill_by_month": False,
     },
     "fin_payment": {
         "path": "/iuap-api-gateway/yonbip/EFI/payment/list",
@@ -521,6 +521,74 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
         "style": "paged",
     },
 }
+
+
+# [YS_SYNC_UPGRADE_V2] 基于 34 接口实测诊断报告固化的增量过滤能力契约
+# tier: A(simpleVOs pubts 真生效) | B(替代过滤/日期窗口/仅全量) | C(会计期间) | D(快照)
+# filter_mode: pubts_simplevo | top_pubts_range | date_window | period_window | full_only | snapshot
+# channel: fast(白天快通道) | night_slow(夜间慢通道) | snapshot(低峰快照)
+UNIT_INC_CONTRACT_MAP: dict[str, dict[str, Any]] = {
+    # ---- A 类 (19 个)：simpleVOs(pubts) 实测生效 ----
+    "sales_order": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 10},
+    "scm_purchase_order": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 11},
+    "mfg_bom": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 20},
+    "sales_delivery": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 21},
+    "sales_out": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 22},
+    "sales_invoice": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 23},
+    "scm_apply": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 24},
+    "scm_arrival": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 25},
+    "scm_pur_in": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 26},
+    "scm_material_out": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 27},
+    "scm_product_in": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 28},
+    "scm_pur_invoice": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 29},
+    "mfg_production_order": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 30},
+    "mfg_subcontract_order": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 31},
+    "mfg_inspect_order": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 32},
+    "mfg_sales_forecast": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 33},
+    "fin_collection": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 34},
+    "fin_payment": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 35},
+    "org_staff": {"tier": "A", "filter_mode": "pubts_simplevo", "channel": "fast", "priority": 40},
+    # ---- B 类 (10 个)：按实测结果细分 ----
+    "master_project": {"tier": "B", "filter_mode": "top_pubts_range", "channel": "fast", "priority": 15},
+    "master_warehouse": {"tier": "B", "filter_mode": "top_pubts_range", "channel": "fast", "priority": 41},
+    "mfg_plan_order": {"tier": "B", "filter_mode": "date_window", "channel": "fast", "priority": 36},
+    "scm_current_stock": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 60},
+    "master_material": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 61},
+    "master_vendor": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 62},
+    "master_customer": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 63},
+    "fin_subject_balance": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 64},
+    "fin_ar_event": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 70},
+    "fin_ap_event": {"tier": "B", "filter_mode": "full_only", "channel": "night_slow", "priority": 71},
+    # ---- C 类 (1 个)：总账凭证按会计期间 ----
+    "fin_gl_voucher": {"tier": "C", "filter_mode": "period_window", "channel": "fast", "priority": 38},
+    # ---- D 类 (4 个)：低峰全量/联动快照 ----
+    "org_unit": {"tier": "D", "filter_mode": "snapshot", "channel": "snapshot", "priority": 80},
+    "org_dept": {"tier": "D", "filter_mode": "snapshot", "channel": "snapshot", "priority": 81},
+    "org_role": {"tier": "D", "filter_mode": "snapshot", "channel": "snapshot", "priority": 82},
+    "fin_inventory_cost": {"tier": "D", "filter_mode": "snapshot", "channel": "snapshot", "priority": 85},
+}
+
+
+def get_unit_inc_contract(domain: str) -> dict[str, Any]:
+    """返回同步单元的实测增量过滤契约（tier / filter_mode / channel / priority）。"""
+    return dict(
+        UNIT_INC_CONTRACT_MAP.get(
+            domain,
+            {"tier": "D", "filter_mode": "full_only", "channel": "night_slow", "priority": 90},
+        )
+    )
+
+
+def list_fast_channel_units() -> list[str]:
+    """返回所有可走白天快通道的单元 Key，按拓扑与业务优先级排序（锚点优先）。"""
+    return [
+        k
+        for k, v in sorted(
+            UNIT_INC_CONTRACT_MAP.items(),
+            key=lambda kv: (int(kv[1].get("priority", 99)), kv[0]),
+        )
+        if v.get("channel") == "fast"
+    ]
 
 # 一期遗留汇总镜像域（数据已由 sync_ys_records 对应能力单元承载，不直连 OpenAPI）
 LEGACY_SUMMARY_DOMAINS: dict[str, str] = {
@@ -1122,6 +1190,12 @@ class YsMirrorSyncRunner:
                 "accbookCode": str(api_cfg.get("accbook_code") or "0001"),
                 "pager": {"pageIndex": page, "pageSize": page_size},
             }
+            if cursor or start_time or end_time:
+                now_cst = utc_now_naive() + timedelta(hours=8)
+                cur_period = now_cst.strftime("%Y-%m")
+                prev_period = _prev_month_ym(cur_period)
+                payload["periodStart"] = (start_time[:7] if start_time and len(start_time) >= 7 else prev_period)
+                payload["periodEnd"] = (end_time[:7] if end_time and len(end_time) >= 7 else cur_period)
         elif style == "efi_paged":
             now_cst = utc_now_naive() + timedelta(hours=8)
             if pubts_start and pubts_end_lt:
@@ -1222,37 +1296,56 @@ class YsMirrorSyncRunner:
                 "params": batch_params,
             }
         elif style == "page_pager":
+            contract = get_unit_inc_contract(domain)
+            fmode = str(contract.get("filter_mode") or "full_only")
             payload = {
                 **base_payload,
                 "page": {"pageIndex": page, "pageSize": page_size},
             }
-            if pubts_start and pubts_end_lt:
-                payload["simpleVOs"] = [
-                    {"field": "pubts", "op": "egt", "value1": pubts_start},
-                    {"field": "pubts", "op": "lt", "value1": pubts_end_lt},
-                ]
-            elif cursor and len(cursor) >= 10:
-                payload["simpleVOs"] = [{"field": "pubts", "op": "egt", "value1": cursor}]
-            if start_time:
+            if fmode == "pubts_simplevo":
+                if pubts_start and pubts_end_lt:
+                    payload["simpleVOs"] = [
+                        {"field": "pubts", "op": "egt", "value1": pubts_start},
+                        {"field": "pubts", "op": "lt", "value1": pubts_end_lt},
+                    ]
+                elif cursor and len(cursor) >= 10:
+                    payload["simpleVOs"] = [{"field": "pubts", "op": "egt", "value1": cursor}]
+            elif fmode == "top_pubts_range":
+                now_cst_str = (utc_now_naive() + timedelta(hours=8)).strftime(FMT_DT)
+                if pubts_start and pubts_end_lt:
+                    payload["pubts"] = f"{pubts_start}~{pubts_end_lt}"
+                elif cursor and len(cursor) >= 10:
+                    payload["pubts"] = f"{cursor}~{now_cst_str}"
+            if start_time and fmode != "full_only":
                 payload["startTime"] = start_time
-            if end_time:
+            if end_time and fmode != "full_only":
                 payload["endTime"] = end_time
         else:
+            contract = get_unit_inc_contract(domain)
+            fmode = str(contract.get("filter_mode") or "pubts_simplevo")
             payload = {
                 **base_payload,
                 "pageIndex": page,
                 "pageSize": page_size,
             }
-            if pubts_start and pubts_end_lt:
-                payload["simpleVOs"] = [
-                    {"field": "pubts", "op": "egt", "value1": pubts_start},
-                    {"field": "pubts", "op": "lt", "value1": pubts_end_lt},
-                ]
-            elif cursor and len(cursor) >= 10:
-                payload["simpleVOs"] = [{"field": "pubts", "op": "egt", "value1": cursor}]
-            if start_time:
+            if fmode == "pubts_simplevo":
+                if pubts_start and pubts_end_lt:
+                    payload["simpleVOs"] = [
+                        {"field": "pubts", "op": "egt", "value1": pubts_start},
+                        {"field": "pubts", "op": "lt", "value1": pubts_end_lt},
+                    ]
+                elif cursor and len(cursor) >= 10:
+                    payload["simpleVOs"] = [{"field": "pubts", "op": "egt", "value1": cursor}]
+            elif fmode == "top_pubts_range":
+                now_cst_str = (utc_now_naive() + timedelta(hours=8)).strftime(FMT_DT)
+                if pubts_start and pubts_end_lt:
+                    payload["pubts"] = f"{pubts_start}~{pubts_end_lt}"
+                elif cursor and len(cursor) >= 10:
+                    payload["pubts"] = f"{cursor}~{now_cst_str}"
+            # full_only（如 scm_current_stock / master_material 等）严禁附带 simpleVOs(pubts)
+            if start_time and fmode != "full_only":
                 payload["startTime"] = start_time
-            if end_time:
+            if end_time and fmode != "full_only":
                 payload["endTime"] = end_time
 
         resp = await request_with_retry(
@@ -2062,6 +2155,22 @@ class YsMirrorSyncRunner:
                 _init_non_slice_backfill(reset=True)
             else:
                 _init_non_slice_backfill(reset=False)
+        elif sync_strategy == "fast":
+            contract = get_unit_inc_contract(domain)
+            if contract.get("channel") != "fast":
+                skip_reason = (
+                    f"归属 {contract.get('tier')} 类（{contract.get('channel')}），"
+                    "白天快通道自动跳过，留待夜间低峰执行"
+                )
+            else:
+                _setup_incremental(escalate=False)
+                phase = "fast_incremental"
+                # 快通道只保近 72 小时热增量，并与现有水位回溯 15 分钟取更近者，绝不被历史回填阻塞
+                recent_72h = (now + timedelta(hours=8) - timedelta(hours=72)).strftime(FMT_DT)
+                if not incremental_cursor or incremental_cursor < recent_72h:
+                    incremental_cursor = recent_72h
+                start_page = 1
+                page_limit = min(page_limit, 10)
         elif sync_strategy == "incremental":
             if not backfill_done:
                 if is_slice_capable:
@@ -2154,6 +2263,7 @@ class YsMirrorSyncRunner:
         completed_all_pages = False
         last_page_processed = start_page - 1
         latest_cursor = current_cursor
+        max_fetched_pubts: str | None = None
         latest_remote_total: int | None = None
         needs_full_rescan = False
         last_pp: int | None = None
@@ -2586,6 +2696,14 @@ class YsMirrorSyncRunner:
                     last_page_processed = page
                     records = page_data.get("records") or []
                     fetched_rows += len(records)
+                    for rec in records:
+                        p_val = str(rec.get("pubts") or "").strip()[:19]
+                        if (
+                            len(p_val) >= 19
+                            and p_val <= run_start_cst
+                            and (max_fetched_pubts is None or p_val > max_fetched_pubts)
+                        ):
+                            max_fetched_pubts = p_val
                     if page_data.get("remote_total") is not None:
                         latest_remote_total = int(page_data["remote_total"])
                     new_live, batch_len = await _apply_records(records)
@@ -2719,39 +2837,10 @@ class YsMirrorSyncRunner:
                     (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
                 )
                 local_count = local_after
-                reconcile_meta = parse_reconcile_marker(bf_marker)
-                already_reconciled = (
-                    reconcile_meta is not None
-                    and probed_total is not None
-                    and reconcile_meta[1] == probed_total
-                )
-                if (
-                    probed_total is not None
-                    and local_after < probed_total
-                    and not already_reconciled
-                ):
-                    if is_slice_capable:
-                        # 已完成首同步的切片表不再自动转全量切片；缺行由显式切片范围补采
-                        latest_cursor = run_start_cst
-                    else:
-                        needs_full_rescan = True
-                        if uc_exists:
-                            await db.execute(
-                                text(
-                                    """
-                                    UPDATE sync_ys_unit_configs
-                                    SET backfill_done = false,
-                                        backfill_next_page = 1,
-                                        backfill_started_at = NULL,
-                                        remote_total = :rt,
-                                        updated_at = :now
-                                    WHERE id = :domain
-                                    """
-                                ),
-                                {"rt": probed_total, "now": utc_now_naive(), "domain": domain},
-                            )
-                else:
-                    latest_cursor = run_start_cst
+                # [YS_SYNC_UPGRADE_V2] 严禁因 local_after < probed_total 自动重置 backfill_done=false 触发全量重扫；
+                # 差异交由夜间对账处理，白天始终推进至本轮实际最大 pubts（无新行时温和推进至 run_start_cst）。
+                advance_target = max_fetched_pubts or run_start_cst
+                latest_cursor = _later_cursor(current_cursor, advance_target)
                 await db.commit()
             elif is_live and phase == "slice_backfill" and completed_all_pages:
                 probed_total = await self.probe_remote_total(client, domain)
@@ -2876,46 +2965,9 @@ class YsMirrorSyncRunner:
                             },
                         )
                     await db.commit()
-            elif is_live and phase == "incremental":
-                if completed_all_pages:
-                    latest_cursor = run_start_cst
-                if completed_all_pages and not fast_incremental:
-                    eff_remote = (
-                        latest_remote_total
-                        if latest_remote_total is not None
-                        else known_remote_total
-                    )
-                    if eff_remote is not None:
-                        local_after = int(
-                            (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
-                        )
-                        local_count = local_after
-                        reconcile_meta = parse_reconcile_marker(bf_marker)
-                        already_reconciled = (
-                            reconcile_meta is not None and reconcile_meta[1] == eff_remote
-                        )
-                        if (
-                            local_after < eff_remote
-                            and not already_reconciled
-                            and not is_slice_capable
-                        ):
-                            needs_full_rescan = True
-                            if uc_exists:
-                                await db.execute(
-                                    text(
-                                        """
-                                        UPDATE sync_ys_unit_configs
-                                        SET backfill_done = false,
-                                            backfill_next_page = 1,
-                                            backfill_started_at = NULL,
-                                            remote_total = :rt,
-                                            updated_at = :now
-                                        WHERE id = :domain
-                                        """
-                                    ),
-                                    {"rt": eff_remote, "now": utc_now_naive(), "domain": domain},
-                                )
-                                await db.commit()
+            elif is_live and phase in ("incremental", "fast_incremental") and completed_all_pages:
+                advance_target = max_fetched_pubts or run_start_cst
+                latest_cursor = _later_cursor(current_cursor, advance_target)
 
             total_unit_rows = int(
                 (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
@@ -3499,3 +3551,143 @@ async def launch_background_unit_sync(
             "页面每 2.5 秒自动刷新进度与预计剩余时间"
         ),
     }
+
+
+# [YS_SYNC_UPGRADE_V2] 僵尸任务与残留锁治理（适配非 24 小时开发环境及生产自愈）
+async def cleanup_sync_zombies(
+    db: AsyncSession,
+    *,
+    force_all: bool = False,
+    stale_minutes: int = 3,
+    reason: str = "检测到残留僵尸任务，已自动重置并保留断点",
+) -> dict[str, Any]:
+    """清理卡死的 running/queued 水位线、回补任务及过期全局限流冷却，并检测 PG advisory lock。"""
+    now = utc_now_naive()
+    cutoff = now - timedelta(minutes=max(1, int(stale_minutes)))
+
+    wm_rows = (
+        await db.execute(
+            text(
+                "SELECT domain, status, updated_at FROM sync_ys_watermarks "
+                "WHERE status IN ('running', 'queued')"
+            )
+        )
+    ).mappings().all()
+
+    stale_domains: list[str] = []
+    for r in wm_rows:
+        dom = str(r["domain"])
+        if not force_all and is_background_sync_active(dom):
+            continue
+        if force_all or r["updated_at"] is None or r["updated_at"] < cutoff:
+            stale_domains.append(dom)
+
+    if stale_domains:
+        await db.execute(
+            text(
+                """
+                UPDATE sync_ys_watermarks
+                SET status = 'partial',
+                    last_error = :reason,
+                    sync_started_at = NULL,
+                    sync_phase = NULL,
+                    progress_pages = NULL,
+                    progress_total_pages = NULL,
+                    progress_rows = NULL,
+                    eta_seconds = NULL,
+                    updated_at = :now
+                WHERE domain = ANY(:domains)
+                """
+            ),
+            {"reason": reason, "now": now, "domains": stale_domains},
+        )
+
+    bf_res = await db.execute(
+        text(
+            """
+            UPDATE sync_ys_backfill_jobs
+            SET status = 'failed',
+                message = :reason,
+                finished_at = :now,
+                updated_at = :now
+            WHERE status IN ('running', 'queued')
+              AND (:force_all OR heartbeat_at IS NULL OR heartbeat_at < :cutoff)
+            """
+        ),
+        {"reason": reason, "now": now, "force_all": force_all, "cutoff": cutoff},
+    )
+    cleaned_backfill_jobs = int(bf_res.rowcount or 0)
+
+    # 重置异常偏远的全局限流冷却（例如关机/休眠或长惩罚遗留），避免重启后长时间空等
+    rate_reset = False
+    try:
+        rl_res = await db.execute(
+            text(
+                """
+                UPDATE sync_ys_rate_limit
+                SET next_allowed_at = (clock_timestamp() AT TIME ZONE 'UTC'),
+                    updated_at = (clock_timestamp() AT TIME ZONE 'UTC')
+                WHERE id = 'global'
+                  AND next_allowed_at > (clock_timestamp() AT TIME ZONE 'UTC') + interval '5 seconds'
+                """
+            )
+        )
+        rate_reset = bool((rl_res.rowcount or 0) > 0)
+    except Exception:  # noqa: BLE001
+        logger.debug("跳过 sync_ys_rate_limit 重置（表可能尚未初始化）")
+
+    advisory_locks_count = 0
+    try:
+        advisory_locks_count = int(
+            (
+                await db.execute(
+                    text(
+                        "SELECT COUNT(*) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND granted = true"
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+    except Exception:  # noqa: BLE001
+        advisory_locks_count = 0
+
+    await db.commit()
+    return {
+        "cleaned_watermarks": stale_domains,
+        "cleaned_watermarks_count": len(stale_domains),
+        "cleaned_backfill_jobs_count": cleaned_backfill_jobs,
+        "rate_limit_reset": rate_reset,
+        "active_advisory_locks": advisory_locks_count,
+        "checked_at": now.isoformat() + "Z",
+        "message": (
+            f"已清理 {len(stale_domains)} 个僵尸水位线、{cleaned_backfill_jobs} 个卡死回补任务"
+            + ("，并重置限流冷却" if rate_reset else "")
+            + (f"；当前 PG 残留 advisory lock={advisory_locks_count}" if advisory_locks_count else "")
+        ),
+    }
+
+
+async def graceful_shutdown_sync_tasks(wait_seconds: float = 8.0) -> None:
+    """服务关闭前向所有本进程同步任务发停止信号，等待安全退出并清理残留状态。"""
+    active_domains = list(_ACTIVE_CANCEL_EVENTS.keys())
+    for dom in active_domains:
+        request_stop_domain(dom)
+    tasks = [t for t in _ACTIVE_SYNC_TASKS.values() if not t.done()]
+    if tasks:
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=wait_seconds)
+        except TimeoutError:
+            for t in tasks:
+                t.cancel()
+    try:
+        async with MainSessionLocal() as db:
+            await cleanup_sync_zombies(
+                db,
+                force_all=True,
+                stale_minutes=0,
+                reason="服务正常停止，已保存断点并清理运行态",
+            )
+    except Exception:
+        logger.warning("关闭前清理同步状态失败", exc_info=True)
+

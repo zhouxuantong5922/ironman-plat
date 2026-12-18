@@ -23,6 +23,7 @@ from app.schemas.sync import (
     SyncConfirmBackfillResponse,
     SyncDeletedRecordsPurgeRequest,
     SyncDeletedRecordsPurgeResponse,
+    SyncFastChannelTriggerResponse,
     SyncLogPageResponse,
     SyncOrgMemberPageResponse,
     SyncReconcileExecuteRequest,
@@ -45,13 +46,18 @@ from app.schemas.sync import (
     SyncUnitConfigResponse,
     SyncUnitConfigUpdateRequest,
     SyncWatermarkListResponse,
+    SyncWorkerPauseResponse,
+    SyncZombieCleanupResponse,
 )
 from app.services import join_export_service, reconcile_service, sync_service
 from app.sync.ys_sync import (
     YsMirrorSyncRunner,
     assert_sync_enabled,
+    cleanup_sync_zombies,
+    graceful_shutdown_sync_tasks,
     launch_background_unit_sync,
-    request_stop_domain,
+    list_fast_channel_units,
+    request_stop_domain,  # [YS_SYNC_UPGRADE_V2]
 )
 
 router = APIRouter(prefix="/api/sync", tags=["ys-sync"])
@@ -741,3 +747,117 @@ async def retry_backfill_job(
         operator_id=str(user.get("sub") or "unknown"),
     )
     return SyncBackfillJobResponse(data=sync_service.map_backfill_job(job_dict))
+
+
+@router.post(
+    "/fast-channel/trigger",
+    response_model=SyncFastChannelTriggerResponse,
+    summary="一键按拓扑顺序触发白天快通道热增量（仅近 72h 变更，跳过慢表）",
+)
+async def trigger_fast_channel_sync(
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncFastChannelTriggerResponse:
+    assert_sync_enabled()
+    fast_units = list_fast_channel_units()
+    queued: list[str] = []
+    skipped: list[str] = []
+    operator = str(user.get("sub") or "admin")
+    for uk in fast_units:
+        res = await launch_background_unit_sync(
+            db,
+            domain=uk,
+            sync_strategy="fast",
+            max_pages=10,
+            operator_id=f"{operator}:fast-channel",
+        )
+        if res.get("status") in ("queued", "running"):
+            queued.append(uk)
+        else:
+            skipped.append(uk)
+    return SyncFastChannelTriggerResponse(
+        queued_units=queued,
+        skipped_units=skipped,
+        total_queued=len(queued),
+        message=f"已按锚点优先顺序将 {len(queued)} 个快通道单元加入近 72h 热增量队列（跳过慢表）",
+    )
+
+
+@router.post(
+    "/zombies/cleanup",
+    response_model=SyncZombieCleanupResponse,
+    summary="一键检测并清理僵尸同步任务（running/queued 水位线、卡死回补与过期限流冷却）",
+)
+async def cleanup_zombies_endpoint(
+    force_all: bool = False,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(require_roles("admin")),
+) -> SyncZombieCleanupResponse:
+    result = await cleanup_sync_zombies(
+        db,
+        force_all=force_all,
+        stale_minutes=2,
+        reason="管理员手动执行僵尸任务清理，已释放运行态并保留断点",
+    )
+    return SyncZombieCleanupResponse(**result)
+
+
+# [YS_SYNC_CONTROL_PLANE_V3]
+@router.post(
+    "/worker/pause",
+    response_model=SyncWorkerPauseResponse,
+    summary="安全暂停 Worker 自动调度并保存当前断点（关机/休眠前一键操作）",
+)
+async def pause_sync_worker_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncWorkerPauseResponse:
+    operator = str(user.get("sub") or "admin")
+    await sync_service.update_sync_settings(
+        db,
+        SyncSettingsUpdateRequest(worker_channel_mode="paused"),
+        operator_id=f"{operator}:pause",
+    )
+    await graceful_shutdown_sync_tasks(wait_seconds=4.0)
+    cleaned = await cleanup_sync_zombies(
+        db,
+        force_all=False,
+        stale_minutes=0,
+        reason="前端触发安全暂停（准备关机），已保存断点并释放运行态",
+    )
+    locks = int(cleaned.get("active_advisory_locks") or 0)
+    w_cnt = int(cleaned.get("cleaned_watermarks_count") or 0)
+    return SyncWorkerPauseResponse(
+        paused=True,
+        worker_channel_mode="paused",
+        cleaned_watermarks_count=w_cnt,
+        active_advisory_locks=locks,
+        message=(
+            f"已安全暂停 Worker 自动调度，清理运行态 {w_cnt} 项，"
+            f"当前 PG 残留锁={locks}（{'可安全关机或休眠' if locks == 0 else '请等待锁释放'}）"
+        ),
+    )
+
+
+@router.post(
+    "/worker/resume",
+    response_model=SyncWorkerPauseResponse,
+    summary="恢复 Worker 自动双通道调度（auto 模式）",
+)
+async def resume_sync_worker_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncWorkerPauseResponse:
+    operator = str(user.get("sub") or "admin")
+    await sync_service.update_sync_settings(
+        db,
+        SyncSettingsUpdateRequest(worker_channel_mode="auto"),
+        operator_id=f"{operator}:resume",
+    )
+    return SyncWorkerPauseResponse(
+        paused=False,
+        worker_channel_mode="auto",
+        cleaned_watermarks_count=0,
+        active_advisory_locks=0,
+        message="已恢复 Worker 自动双通道调度（auto：白天快通道 / 夜间慢表与对账）",
+    )
