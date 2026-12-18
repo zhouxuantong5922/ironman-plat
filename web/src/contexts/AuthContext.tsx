@@ -18,20 +18,19 @@ import {
 } from "../api/auth";
 import {
   AUTH_UNAUTHORIZED_EVENT,
-  clearAccessToken,
-  getAccessToken,
-  setAccessToken,
+  clearLegacyStoredToken,
 } from "../lib/auth-http";
 
-export const OIDC_STATE_STORAGE_KEY = "ironman_oidc_state";
-export const OIDC_RETURN_TO_STORAGE_KEY = "ironman_oidc_return_to";
+export const DINGTALK_STATE_STORAGE_KEY = "ironman_dt_oauth_state";
+export const AUTH_RETURN_TO_STORAGE_KEY = "ironman_auth_return_to";
 
 interface AuthContextValue {
   readonly config: AuthConfigResponse | null;
   readonly user: AuthUserInfo | null;
   readonly isLoading: boolean;
   readonly error: string | null;
-  readonly completeOidcLogin: (token: string, user: AuthUserInfo) => void;
+  readonly completeLogin: (user: AuthUserInfo) => void;
+  readonly markPasswordChanged: () => void;
   readonly logout: () => Promise<void>;
   readonly refreshSession: () => Promise<void>;
 }
@@ -47,27 +46,16 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   const bootstrap = useCallback(async () => {
     setIsLoading(true);
     setError(null);
+    clearLegacyStoredToken();
     try {
       const cfg = await fetchAuthConfig();
       setConfig(cfg);
 
-      if (cfg.dev_bypass) {
-        const me = await fetchAuthMe();
-        setUser(me);
-        return;
-      }
-
-      const token = getAccessToken();
-      if (!token) {
-        setUser(null);
-        return;
-      }
-
+      // HttpOnly Cookie 无法通过 document.cookie 读取，统一通过 /api/auth/me（credentials: include）探测当前会话
       try {
-        const me = await fetchAuthMe();
+        const me = await fetchAuthMe({ silentUnauthorized: true });
         setUser(me);
       } catch {
-        clearAccessToken();
         setUser(null);
       }
     } catch (err) {
@@ -92,22 +80,25 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     };
   }, []);
 
-  const completeOidcLogin = useCallback(
-    (token: string, nextUser: AuthUserInfo) => {
-      setAccessToken(token);
-      setUser(nextUser);
-      setError(null);
-    },
-    [],
-  );
+  const completeLogin = useCallback((nextUser: AuthUserInfo) => {
+    clearLegacyStoredToken();
+    setUser(nextUser);
+    setError(null);
+  }, []);
+
+  const markPasswordChanged = useCallback(() => {
+    setUser((prev) =>
+      prev ? { ...prev, must_change_password: false } : prev,
+    );
+  }, []);
 
   const logout = useCallback(async () => {
     try {
       await logoutAuthSession();
     } catch {
-      // 即使后端登出接口异常，本地也必须清理凭证
+      // 即使网络异常，前端也立即清空用户态
     } finally {
-      clearAccessToken();
+      clearLegacyStoredToken();
       setUser(null);
     }
   }, []);
@@ -118,11 +109,21 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       user,
       isLoading,
       error,
-      completeOidcLogin,
+      completeLogin,
+      markPasswordChanged,
       logout,
       refreshSession: bootstrap,
     }),
-    [config, user, isLoading, error, completeOidcLogin, logout, bootstrap],
+    [
+      config,
+      user,
+      isLoading,
+      error,
+      completeLogin,
+      markPasswordChanged,
+      logout,
+      bootstrap,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

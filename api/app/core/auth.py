@@ -1,186 +1,149 @@
 from collections.abc import Callable
 from typing import Any
 
-import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jwt import PyJWKClient, PyJWKClientError
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.security import decode_access_token
+from app.db.database import get_main_db
 
 security = HTTPBearer(auto_error=False)
 
-_jwk_clients: dict[str, PyJWKClient] = {}
 
+async def fetch_active_user_context(
+    db: AsyncSession,
+    user_id: str,
+) -> dict[str, Any]:
+    """按主键查询在职用户、主属部门名称与角色集合（不存在或已停用均抛出 HTTP 401）。"""
+    row = (
+        await db.execute(
+            text(
+                """
+                SELECT u.id,
+                       u.auth_type,
+                       u.username,
+                       u.name,
+                       u.job_number,
+                       u.title,
+                       u.is_active,
+                       u.must_change_password,
+                       d.name AS dept_name
+                FROM sys_users u
+                LEFT JOIN sys_departments d ON d.id = u.primary_dept_id
+                WHERE u.id = :user_id
+                """
+            ),
+            {"user_id": user_id},
+        )
+    ).mappings().first()
 
-def get_jwk_client(jwks_url: str) -> PyJWKClient:
-    """按 JWKS URL 缓存 PyJWKClient 实例，避免每次请求重复拉取公钥。"""
-    client = _jwk_clients.get(jwks_url)
-    if client is None:
-        client = PyJWKClient(jwks_url, cache_keys=True, lifespan=3600)
-        _jwk_clients[jwks_url] = client
-    return client
-
-
-def _extract_roles(claims: dict[str, Any]) -> list[str]:
-    """兼容 Casdoor / 钉钉同步 JWT 中的多种角色声明结构。"""
-    collected: list[str] = []
-    seen: set[str] = set()
-
-    def _add(role_name: str) -> None:
-        cleaned = role_name.strip()
-        if cleaned and cleaned.lower() not in seen:
-            seen.add(cleaned.lower())
-            collected.append(cleaned)
-
-    raw_roles = claims.get("roles")
-    if isinstance(raw_roles, list):
-        for item in raw_roles:
-            if isinstance(item, str):
-                _add(item)
-            elif isinstance(item, dict):
-                name = item.get("name") or item.get("displayName") or item.get("id")
-                if isinstance(name, str):
-                    _add(name)
-    elif isinstance(raw_roles, str):
-        for part in raw_roles.split(","):
-            _add(part)
-
-    raw_groups = claims.get("groups")
-    if isinstance(raw_groups, list):
-        for grp in raw_groups:
-            if isinstance(grp, str):
-                _add(grp)
-
-    if claims.get("isAdmin") is True or claims.get("isGlobalAdmin") is True:
-        _add("admin")
-
-    return collected
-
-
-def _normalize_oidc_claims(claims: dict[str, Any]) -> dict[str, Any]:
-    sub = str(claims.get("sub") or claims.get("id") or claims.get("name") or "").strip()
-    if not sub:
+    if row is None or not bool(row["is_active"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="令牌缺少有效的用户主体标识 (sub)",
+            detail="用户不存在或账号已被停用，请重新登录或联系管理员",
         )
 
-    display_name = (
-        claims.get("displayName")
-        or claims.get("name")
-        or claims.get("preferred_username")
-        or sub
-    )
-    email = claims.get("email")
-    owner = claims.get("owner")
-    roles = _extract_roles(claims)
+    role_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT role_code
+                FROM sys_user_roles
+                WHERE user_id = :user_id
+                ORDER BY role_code ASC
+                """
+            ),
+            {"user_id": user_id},
+        )
+    ).scalars().all()
 
-    admin_role_set = settings.oidc_admin_role_set
-    admin_user_set = settings.oidc_admin_user_set
+    roles = [str(r).strip() for r in role_rows if str(r).strip()]
+    if not roles:
+        roles = ["member"]
 
-    identity_candidates = {
-        str(v).strip().lower()
-        for v in (sub, claims.get("name"), claims.get("preferred_username"), email)
-        if v
-    }
-
-    is_admin = bool(
-        claims.get("isAdmin") is True
-        or claims.get("isGlobalAdmin") is True
-        or any(r.lower() in admin_role_set for r in roles)
-        or bool(identity_candidates & admin_user_set)
-    )
+    is_admin = any(r.lower() == "admin" for r in roles)
+    auth_type = str(row["auth_type"])
 
     return {
-        "sub": sub,
-        "name": str(display_name),
-        "email": str(email) if email else None,
-        "owner": str(owner) if owner else None,
+        "id": str(row["id"]),
+        "sub": str(row["id"]),
+        "auth_type": auth_type,
+        "auth_mode": auth_type,
+        "username": str(row["username"]) if row["username"] else None,
+        "name": str(row["name"]),
+        "dept_name": str(row["dept_name"]) if row["dept_name"] else None,
+        "title": str(row["title"]) if row["title"] else None,
         "roles": roles,
         "is_admin": is_admin,
-        "auth_mode": "oidc",
+        "must_change_password": bool(row["must_change_password"]),
     }
 
 
-def verify_oidc_token(token: str) -> dict[str, Any]:
-    """使用 Casdoor JWKS 公钥校验 OIDC JWT（RS256/ES256），返回标准化用户上下文。"""
-    jwks_url = settings.oidc_jwks_url_effective
-    if not jwks_url:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="OIDC 认证未配置（缺少 OIDC_ISSUER / OIDC_JWKS_URL），拒绝放行未验签令牌",
-        )
-
-    try:
-        jwk_client = get_jwk_client(jwks_url)
-        signing_key = jwk_client.get_signing_key_from_jwt(token)
-
-        issuer = settings.OIDC_ISSUER.strip().rstrip("/") or None
-        audience = settings.oidc_audience_effective or None
-
-        decode_kwargs: dict[str, Any] = {
-            "algorithms": ["RS256", "ES256"],
-            "options": {
-                "require": ["exp"],
-                "verify_signature": True,
-                "verify_exp": True,
-                "verify_iss": bool(issuer),
-                "verify_aud": bool(audience),
-            },
-        }
-        if issuer:
-            decode_kwargs["issuer"] = issuer
-        if audience:
-            decode_kwargs["audience"] = audience
-
-        claims = jwt.decode(token, signing_key.key, **decode_kwargs)
-    except jwt.ExpiredSignatureError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="访问令牌已过期，请重新登录",
-        ) from exc
-    except (jwt.InvalidTokenError, PyJWKClientError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"无效的访问令牌或签名校验失败: {exc}",
-        ) from exc
-
-    return _normalize_oidc_claims(claims)
+def _extract_request_token(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    """优先从 HttpOnly Cookie 读取平台 JWT，未命中时回退读取 Authorization: Bearer 头。"""
+    cookie_token = request.cookies.get(settings.AUTH_COOKIE_NAME)
+    if cookie_token and cookie_token.strip():
+        return cookie_token.strip()
+    if credentials and credentials.credentials and credentials.credentials.strip():
+        return credentials.credentials.strip()
+    return None
 
 
 async def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
+    db: AsyncSession = Depends(get_main_db),
 ) -> dict[str, Any]:
-    """统一认证入口：生产环境强制 Casdoor OIDC JWT 验签，开发环境支持开关免登。"""
+    """统一认证依赖：业务路由无需感知用户来自钉钉扫码还是本地管理员直登。"""
     if settings.auth_dev_bypass_active:
         return {
+            "id": "dev-admin",
             "sub": "dev-admin",
+            "auth_type": "local",
+            "auth_mode": "dev_bypass",
+            "username": "dev-admin",
             "name": "Dev Admin",
-            "email": "dev@ironman.local",
-            "owner": "built-in",
+            "dept_name": "数字化部（开发免登）",
+            "title": "开发管理员",
             "roles": ["admin"],
             "is_admin": True,
-            "auth_mode": "dev_bypass",
+            "must_change_password": False,
         }
 
-    if not credentials or not credentials.credentials:
+    token = _extract_request_token(request, credentials)
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing Bearer Token",
+            detail="未登录或缺少有效的认证凭证（Cookie / Bearer Token）",
         )
 
-    return verify_oidc_token(credentials.credentials)
+    claims = decode_access_token(token)
+    user_id = str(claims.get("sub") or "").strip()
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="令牌缺少用户标识 (sub)",
+        )
+
+    return await fetch_active_user_context(db, user_id)
 
 
 def require_roles(*allowed_roles: str) -> Callable[..., Any]:
-    """RBAC 角色守卫依赖工厂：管理员 (is_admin=True) 或具备任一允许角色时放行。"""
+    """RBAC 角色守卫依赖工厂：管理员 (is_admin=True / 'admin' in roles) 或具备任一允许角色时放行。"""
     normalized_allowed = {r.strip().lower() for r in allowed_roles if r.strip()}
 
     async def _guard(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
         if user.get("is_admin") is True:
             return user
         user_roles = {str(r).strip().lower() for r in (user.get("roles") or [])}
+        if "admin" in user_roles:
+            return user
         if normalized_allowed and (user_roles & normalized_allowed):
             return user
         required_str = ", ".join(sorted(normalized_allowed)) or "admin"

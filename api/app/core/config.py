@@ -63,15 +63,33 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     WEKNORA_BASE_URL: str = "http://127.0.0.1:8080"
 
-    # Casdoor OIDC 统一认证
-    OIDC_ISSUER: str = ""
-    OIDC_CLIENT_ID: str = ""
-    OIDC_CLIENT_SECRET: str = ""
-    OIDC_JWKS_URL: str = ""
-    OIDC_AUDIENCE: str = ""
-    OIDC_ADMIN_ROLES: str = "admin,super_admin,owner"
-    OIDC_ADMIN_USERS: str = ""
+    # 统一身份认证（平台 JWT + HttpOnly Cookie + 本地管理员兜底，零 Casdoor 依赖）
     AUTH_DEV_BYPASS: bool = True
+    AUTH_JWT_SECRET: str = "dev-only-ironman-jwt-secret-change-in-production-32bytes"
+    AUTH_JWT_ALGORITHM: str = "HS256"
+    AUTH_JWT_EXPIRE_HOURS: int = 12
+    AUTH_COOKIE_NAME: str = "ironman_access_token"
+    COOKIE_SECURE: bool = False
+    AUTH_LOGIN_MAX_ATTEMPTS: int = 5
+    AUTH_LOGIN_LOCKOUT_SECONDS: int = 900
+
+    # 钉钉主身份源（OAuth2 扫码登录 + 通讯录同步；未配置时本地管理员仍可独立登录）
+    DINGTALK_CLIENT_ID: str = ""
+    DINGTALK_CLIENT_SECRET: str = ""
+    # 兼容历史钉钉环境变量命名（钉钉新版 Client ID / Secret 即旧版 AppKey / AppSecret）
+    DINGTALK_APP_KEY: str = ""
+    DINGTALK_APP_SECRET: str = ""
+    DINGTALK_CORP_ID: str = ""
+    # 预设钉钉超级管理员 unionId（支持逗号分隔多个，通讯录同步时自动授予 admin 角色）
+    DINGTALK_ADMIN_UNION_ID: str = ""
+    # 历史只读保护开关（本平台仅做离职 is_active=false 软停用，从不物理删除用户记录）
+    DINGTALK_ALLOW_DELETE: bool = False
+    # 支持相对路径（默认 /auth/callback，由后端结合请求头自动拼装完整域名）或完整 URL
+    DINGTALK_REDIRECT_URI: str = "/auth/callback"
+    DINGTALK_SYNC_ENABLED: bool = False
+    DINGTALK_SYNC_MODE: str = "mock"  # mock | live
+    DINGTALK_SYNC_INTERVAL_MINUTES: int = 60
+    DINGTALK_API_TIMEOUT_SECONDS: float = 20.0
 
     @property
     def auth_dev_bypass_active(self) -> bool:
@@ -79,27 +97,24 @@ class Settings(BaseSettings):
         return bool(self.AUTH_DEV_BYPASS and self.NODE_ENV != "production")
 
     @property
-    def oidc_jwks_url_effective(self) -> str:
-        if self.OIDC_JWKS_URL.strip():
-            return self.OIDC_JWKS_URL.strip()
-        issuer = self.OIDC_ISSUER.strip().rstrip("/")
-        if issuer:
-            return f"{issuer}/.well-known/jwks"
-        return ""
+    def effective_dingtalk_client_id(self) -> str:
+        return self.DINGTALK_CLIENT_ID.strip() or self.DINGTALK_APP_KEY.strip()
 
     @property
-    def oidc_audience_effective(self) -> str:
-        if self.OIDC_AUDIENCE.strip():
-            return self.OIDC_AUDIENCE.strip()
-        return self.OIDC_CLIENT_ID.strip()
+    def effective_dingtalk_client_secret(self) -> str:
+        return self.DINGTALK_CLIENT_SECRET.strip() or self.DINGTALK_APP_SECRET.strip()
 
     @property
-    def oidc_admin_role_set(self) -> set[str]:
-        return {r.strip().lower() for r in self.OIDC_ADMIN_ROLES.split(",") if r.strip()}
+    def dingtalk_admin_union_ids(self) -> set[str]:
+        return {
+            item.strip()
+            for item in self.DINGTALK_ADMIN_UNION_ID.split(",")
+            if item.strip()
+        }
 
     @property
-    def oidc_admin_user_set(self) -> set[str]:
-        return {u.strip().lower() for u in self.OIDC_ADMIN_USERS.split(",") if u.strip()}
+    def dingtalk_oauth_configured(self) -> bool:
+        return bool(self.effective_dingtalk_client_id and self.effective_dingtalk_client_secret)
 
     @property
     def main_db_url(self) -> str:

@@ -3,7 +3,9 @@ import {
   ChevronRight,
   Database,
   FileCode2,
+  KeyRound,
   Layers,
+  Loader2,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -11,11 +13,14 @@ import {
   RefreshCw,
   ShieldCheck,
   UserCheck,
+  Users,
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
+import { triggerDingTalkDirectorySync } from "../api/auth";
 import { useHealthQuery } from "../api/health";
+import { ROLE_SHORT_LABELS } from "../api/rbac";
 import {
   ALL_MENU_ITEMS,
   findMenuItemByPathname,
@@ -37,6 +42,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "#components/ui/tooltip";
+import { ChangePasswordDialog } from "../pages/auth/ChangePasswordDialog";
 import { UiDesignPromptDialog } from "../pages/portal/UiDesignPromptDialog";
 
 function DbStatusLight({
@@ -100,12 +106,13 @@ const FILTER_PILLS: readonly {
 export default function AppLayout() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { user, logout } = useAuth();
+  const { user, logout, markPasswordChanged } = useAuth();
   const { data, isLoading, isError, isFetching, refetch } = useHealthQuery();
 
   const {
     role,
     setRole,
+    canSwitchRolePerspective,
     uiMode,
     setUiMode,
     entryMode,
@@ -121,10 +128,37 @@ export default function AppLayout() {
   const [collapsedDomains, setCollapsedDomains] = useState<
     Record<string, boolean>
   >({});
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [dtSyncing, setDtSyncing] = useState(false);
+  const [dtSyncHint, setDtSyncHint] = useState<string | null>(null);
+
+  const isForceChangePwd = Boolean(
+    user &&
+      user.auth_mode !== "dev_bypass" &&
+      user.auth_type === "local" &&
+      user.must_change_password,
+  );
 
   const handleLogout = async () => {
     await logout();
     navigate("/login", { replace: true });
+  };
+
+  const handleDingTalkSync = async () => {
+    setDtSyncing(true);
+    setDtSyncHint(null);
+    try {
+      const res = await triggerDingTalkDirectorySync();
+      setDtSyncHint(
+        `[${res.mode}] 已同步 ${res.departments_upserted} 部门 / ${res.users_upserted} 在职 / 停用 ${res.users_deactivated}`,
+      );
+    } catch (err) {
+      setDtSyncHint(
+        err instanceof Error ? `同步失败：${err.message}` : "钉钉通讯录同步失败",
+      );
+    } finally {
+      setDtSyncing(false);
+    }
   };
 
   const toggleDomain = (domainId: string) => {
@@ -165,12 +199,12 @@ export default function AppLayout() {
 
         {/* 左侧 8 大 YS 业务域分域导航栏 */}
         <aside
-          className={`fixed top-0 left-0 z-40 flex h-screen w-72 shrink-0 flex-col border-r border-slate-200 bg-white transition-all duration-200 lg:sticky dark:border-border dark:bg-card ${
+          className={`fixed top-0 left-0 z-40 flex h-screen w-72 shrink-0 flex-col border-r border-slate-200 bg-white transition-all duration-200 dark:border-border dark:bg-card ${
             mobileOpen ? "translate-x-0" : "-translate-x-full"
           } ${
             desktopSidebarCollapsed
-              ? "lg:-ml-72 lg:translate-x-0"
-              : "lg:ml-0 lg:translate-x-0"
+              ? "lg:hidden"
+              : "lg:sticky lg:translate-x-0"
           }`}
         >
           {/* 品牌区 */}
@@ -350,34 +384,105 @@ export default function AppLayout() {
             </div>
 
             {user && (
-              <div className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-200/90 bg-white px-2.5 py-1.5 text-[11px] dark:border-border dark:bg-background">
-                <span className="flex min-w-0 items-center gap-1 truncate font-medium text-slate-800 dark:text-foreground">
-                  <UserCheck className="size-3.5 shrink-0 text-blue-600" />
-                  <span className="truncate">{user.name}</span>
-                </span>
-                <div className="flex shrink-0 items-center gap-1">
-                  <Badge
-                    variant={user.is_admin ? "default" : "secondary"}
-                    data-size="sm"
-                  >
-                    {user.auth_mode === "dev_bypass"
-                      ? "免登管理员"
-                      : user.is_admin
-                        ? "管理员"
-                        : (user.roles[0] ?? "员工")}
-                  </Badge>
-                  {user.auth_mode !== "dev_bypass" && (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="h-5 px-1 text-[10px]"
-                      onClick={() => void handleLogout()}
+              <div className="space-y-1.5 rounded-lg border border-slate-200/90 bg-white px-2.5 py-2 text-[11px] dark:border-border dark:bg-background">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1 truncate font-semibold text-slate-800 dark:text-foreground">
+                      <UserCheck className="size-3.5 shrink-0 text-blue-600" />
+                      <span className="truncate">{user.name}</span>
+                    </div>
+                    {user.dept_name && (
+                      <div className="truncate pl-4.5 text-[10px] text-slate-500 dark:text-muted-foreground">
+                        {user.dept_name}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Badge variant="outline" data-size="sm">
+                      {user.auth_mode === "dev_bypass"
+                        ? "开发免登"
+                        : user.auth_type === "local"
+                          ? "本地运维"
+                          : "钉钉"}
+                    </Badge>
+                    <Badge
+                      variant={user.is_admin ? "default" : "secondary"}
+                      data-size="sm"
                     >
-                      <LogOut className="size-3" />
-                      退出
-                    </Button>
-                  )}
+                      {user.is_admin ? "管理员" : (user.roles[0] ?? "员工")}
+                    </Badge>
+                  </div>
                 </div>
+
+                {(user.is_admin || user.auth_mode !== "dev_bypass") && (
+                  <div className="flex flex-wrap items-center justify-end gap-1 border-t border-slate-100 pt-1.5 dark:border-border">
+                    {(user.is_admin ||
+                      user.roles.includes("it_admin")) && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="h-5 gap-1 px-1.5 text-[10px]"
+                        onClick={() => {
+                          setMobileOpen(false);
+                          navigate("/platform/rbac");
+                        }}
+                        title="管理钉钉同步部门、人员列表与单人/批量角色赋权"
+                      >
+                        <ShieldCheck className="size-3 text-blue-600" />
+                        人员赋权
+                      </Button>
+                    )}
+
+                    {user.is_admin && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="h-5 gap-1 px-1.5 text-[10px]"
+                        disabled={dtSyncing}
+                        onClick={() => void handleDingTalkSync()}
+                        title="立即从钉钉同步企业部门树与在职成员通讯录"
+                      >
+                        {dtSyncing ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <Users className="size-3" />
+                        )}
+                        同步钉钉
+                      </Button>
+                    )}
+
+                    {user.auth_mode !== "dev_bypass" &&
+                      user.auth_type === "local" && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="h-5 gap-1 px-1.5 text-[10px]"
+                          onClick={() => setChangePwdOpen(true)}
+                        >
+                          <KeyRound className="size-3" />
+                          改密
+                        </Button>
+                      )}
+
+                    {user.auth_mode !== "dev_bypass" && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="h-5 gap-1 px-1.5 text-[10px]"
+                        onClick={() => void handleLogout()}
+                      >
+                        <LogOut className="size-3" />
+                        退出
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                {dtSyncHint && (
+                  <div className="rounded bg-slate-50 px-2 py-1 text-[10px] leading-snug text-slate-600 dark:bg-muted dark:text-muted-foreground">
+                    {dtSyncHint}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -498,28 +603,43 @@ export default function AppLayout() {
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <label
-                  htmlFor="portalRoleSelect"
-                  className="hidden text-xs font-medium text-slate-500 md:inline dark:text-muted-foreground"
-                >
-                  角色视角:
-                </label>
-                <select
-                  id="portalRoleSelect"
-                  value={role}
-                  onChange={(e) =>
-                    setRole(e.target.value as RolePerspectiveKey)
-                  }
-                  className="h-8 max-w-[230px] rounded-lg border border-blue-200 bg-blue-50/80 px-2 text-xs font-semibold text-blue-900 focus:ring-2 focus:ring-blue-500 focus:outline-none dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200"
-                >
-                  {(Object.keys(ROLE_META) as RolePerspectiveKey[]).map((rk) => (
-                    <option key={rk} value={rk}>
-                      {ROLE_META[rk].selectLabel}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {canSwitchRolePerspective ? (
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor="portalRoleSelect"
+                    className="hidden text-xs font-medium text-slate-500 md:inline dark:text-muted-foreground"
+                  >
+                    角色视角预览:
+                  </label>
+                  <select
+                    id="portalRoleSelect"
+                    value={role}
+                    onChange={(e) =>
+                      setRole(e.target.value as RolePerspectiveKey)
+                    }
+                    className="h-8 max-w-[230px] rounded-lg border border-blue-200 bg-blue-50/80 px-2 text-xs font-semibold text-blue-900 focus:ring-2 focus:ring-blue-500 focus:outline-none dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200"
+                  >
+                    {(Object.keys(ROLE_META) as RolePerspectiveKey[]).map(
+                      (rk) => (
+                        <option key={rk} value={rk}>
+                          {ROLE_META[rk].selectLabel}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+              ) : (
+                user && (
+                  <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs dark:border-border dark:bg-muted/40">
+                    <span className="text-muted-foreground">已赋角色:</span>
+                    <span className="font-semibold text-blue-700 dark:text-blue-300">
+                      {user.roles
+                        .map((rc) => ROLE_SHORT_LABELS[rc] ?? rc)
+                        .join(" + ")}
+                    </span>
+                  </div>
+                )
+              )}
 
               <Button
                 size="xs"
@@ -588,6 +708,16 @@ export default function AppLayout() {
           </main>
         </div>
       </div>
+
+      {/* 首次登录强制改密 / 本地管理员主动改密弹窗 */}
+      <ChangePasswordDialog
+        open={isForceChangePwd || changePwdOpen}
+        forced={isForceChangePwd}
+        username={user?.username ?? user?.name}
+        onOpenChange={setChangePwdOpen}
+        onPasswordChanged={markPasswordChanged}
+        onLogout={() => void handleLogout()}
+      />
 
       {/* 全局唯一的界面设计规范提示词弹窗 */}
       <UiDesignPromptDialog />
