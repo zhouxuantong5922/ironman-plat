@@ -43,6 +43,7 @@ import {
   TooltipTrigger,
 } from "#components/ui/tooltip";
 import { ChangePasswordDialog } from "../pages/auth/ChangePasswordDialog";
+import { QuickFeedbackDock } from "../components/QuickFeedbackDock";
 import { UiDesignPromptDialog } from "../pages/portal/UiDesignPromptDialog";
 
 function DbStatusLight({
@@ -127,7 +128,7 @@ export default function AppLayout() {
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [collapsedDomains, setCollapsedDomains] = useState<
     Record<string, boolean>
-  >({});
+  >(() => Object.fromEntries(MENU_DOMAINS.map((d) => [d.id, true])));
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [dtSyncing, setDtSyncing] = useState(false);
   const [dtSyncHint, setDtSyncHint] = useState<string | null>(null);
@@ -718,6 +719,9 @@ export default function AppLayout() {
         onPasswordChanged={markPasswordChanged}
         onLogout={() => void handleLogout()}
       />
+
+      {/* 全局右侧悬浮：需求与反馈快捷抽屉 */}
+      <QuickFeedbackDock />
 
       {/* 全局唯一的界面设计规范提示词弹窗 */}
       <UiDesignPromptDialog />

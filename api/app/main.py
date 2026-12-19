@@ -18,6 +18,7 @@ from app.routers import (
     mrp,
     rbac,
     receivables,
+    requirements,
     sync,
 )
 from app.sync.dingtalk_sync import (
@@ -77,4 +78,5 @@ app.include_router(receivables.router)
 app.include_router(mrp.router)
 app.include_router(analytics.router)
 app.include_router(fde.router)
+app.include_router(requirements.router)
 app.include_router(mrp_audit_router)
