@@ -23,6 +23,9 @@ import BlueprintPage from "./pages/portal/BlueprintPage";
 import PlannedModulePage from "./pages/portal/PlannedModulePage";
 import RbacMatrixPage from "./pages/portal/RbacMatrixPage";
 import SandboxGalleryPage from "./pages/portal/SandboxGalleryPage";
+import DigitalEmployeesOrgPage from "./pages/digital-employees";
+import HelpDocsPage from "./pages/help";
+import RequirementsPage from "./pages/requirements";
 import SyncPage from "./pages/sync";
 import SyncTopologyPage from "./pages/sync/topology";
 
@@ -74,6 +77,9 @@ export default function App() {
                 {/* 门户入口：总览与权限蓝图 */}
                 <Route index element={<HomePage />} />
                 <Route path="blueprint" element={<BlueprintPage />} />
+                <Route path="requirements" element={<RequirementsPage />} />
+                <Route path="help" element={<HelpDocsPage />} />
+                <Route path="digital-employees" element={<DigitalEmployeesOrgPage />} />
 
                 {/* 1. 销售域（已建设拆分模块） */}
                 <Route

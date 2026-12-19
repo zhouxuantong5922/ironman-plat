@@ -11,13 +11,12 @@ def _default_test_auth_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "NODE_ENV", "development")
     monkeypatch.setattr(settings, "AUTH_DEV_BYPASS", True)
 
-from urllib.parse import urlparse
 
 DESTRUCTIVE_TEST_FILES = {"test_auth.py", "test_rbac.py", "test_mrp_audit.py"}
 
 
 def _is_isolated_test_db() -> bool:
-    db_name = (urlparse(settings.DATABASE_URL).path or "").lstrip("/").lower()
+    db_name = (settings.DB_DATABASE or "").strip().lower()
     return db_name.endswith("_test") or db_name.startswith("test_")
 
 
