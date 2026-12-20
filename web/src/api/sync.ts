@@ -1301,3 +1301,102 @@ export async function resumeSyncWorkerApi(): Promise<SyncWorkerPauseResponse> {
   const res = await authFetch("/api/sync/worker/resume", { method: "POST" });
   return parseJsonOrThrow<SyncWorkerPauseResponse>(res);
 }
+
+
+// [PROD_YS_MANUAL_IMPORT_V1]
+export interface ProdImportConnPayload {
+  readonly host?: string;
+  readonly port?: number;
+  readonly database?: string;
+  readonly username?: string;
+  readonly password?: string;
+}
+
+export interface ProdImportStartPayload extends ProdImportConnPayload {
+  readonly tables?: readonly string[];
+}
+
+export interface ProdImportTableMeta {
+  readonly table_name: string;
+  readonly label: string;
+  readonly default_selected: boolean;
+}
+
+export interface ProdImportJobInfo {
+  readonly status: "idle" | "running" | "succeeded" | "failed";
+  readonly current_table: string | null;
+  readonly completed_tables: number;
+  readonly total_tables: number;
+  readonly total_rows: number;
+  readonly per_table_counts: Readonly<Record<string, number>>;
+  readonly skipped_tables: readonly string[];
+  readonly started_at: string | null;
+  readonly finished_at: string | null;
+  readonly elapsed_seconds: number;
+  readonly error_message: string | null;
+  readonly last_triggered_by: string | null;
+  readonly source_summary: string | null;
+}
+
+export interface ProdImportStatusResponse {
+  readonly allowed: boolean;
+  readonly block_reason: string | null;
+  readonly password_configured: boolean;
+  readonly default_host: string;
+  readonly default_port: number;
+  readonly default_database: string;
+  readonly default_username: string;
+  readonly target_summary: string;
+  readonly available_tables: readonly ProdImportTableMeta[];
+  readonly job: ProdImportJobInfo;
+}
+
+export interface ProdImportTestTableRow {
+  readonly table_name: string;
+  readonly label: string;
+  readonly exists: boolean;
+  readonly row_count: number;
+}
+
+export interface ProdImportTestResponse {
+  readonly ok: boolean;
+  readonly source_summary: string;
+  readonly server_version: string;
+  readonly total_rows: number;
+  readonly tables: readonly ProdImportTestTableRow[];
+  readonly message: string;
+}
+
+export interface ProdImportStartResponse {
+  readonly started: boolean;
+  readonly selected_tables: readonly string[];
+  readonly source_summary: string | null;
+  readonly message: string;
+}
+
+export async function fetchProdImportStatusApi(): Promise<ProdImportStatusResponse> {
+  const res = await authFetch("/api/sync/prod-import/status");
+  return parseJsonOrThrow<ProdImportStatusResponse>(res);
+}
+
+export async function testProdImportConnectionApi(
+  payload: ProdImportConnPayload,
+): Promise<ProdImportTestResponse> {
+  const res = await authFetch("/api/sync/prod-import/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<ProdImportTestResponse>(res);
+}
+
+export async function startProdImportApi(
+  payload: ProdImportStartPayload,
+): Promise<ProdImportStartResponse> {
+  const res = await authFetch("/api/sync/prod-import/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<ProdImportStartResponse>(res);
+}

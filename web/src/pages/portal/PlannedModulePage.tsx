@@ -8,6 +8,7 @@ import {
   PRIORITY_META,
   ROLE_META,
 } from "../../config/menuManifest";
+import { findDependenciesForRoute } from "../../config/hubBlueprintData";
 import { usePortalView } from "../../contexts/PortalViewContext";
 import { Button } from "#components/ui/button";
 
@@ -39,6 +40,7 @@ export default function PlannedModulePage() {
   }
 
   const Icon = item.icon;
+  const unlockDeps = findDependenciesForRoute(item.route);
   const prio = PRIORITY_META[item.priority];
   const erp = ERP_TAG_META[item.erpTag];
 
@@ -120,6 +122,43 @@ export default function PlannedModulePage() {
           <p className="leading-relaxed">
             本模块当前处于<strong className="text-slate-700 dark:text-slate-300">待建设（灰色标记）</strong>状态，菜单位置与权限归属已按用友 YS 业务域先行锁定，后续按批次接入真实镜像与 API，不在未投产前展示模拟假数据。
           </p>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 text-xs dark:border-amber-900/50 dark:bg-amber-950/20">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold text-amber-900 dark:text-amber-300">
+                🔓 推进本功能落地需要以下团队前置支持：
+              </span>
+              <div className="flex items-center gap-2">
+                <Link
+                  to="/blueprint?tab=dependencies"
+                  className="font-semibold text-blue-700 hover:underline"
+                >
+                  查看全公司解锁矩阵 →
+                </Link>
+                <Link
+                  to="/requirements?mode=submit"
+                  className="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+                >
+                  补充本模块需求
+                </Link>
+              </div>
+            </div>
+            <div className="mt-2 space-y-2">
+              {unlockDeps.map((dep) => (
+                <div
+                  key={dep.id}
+                  className="rounded-lg border border-amber-200/80 bg-white/90 p-2.5 text-slate-700 dark:border-border dark:bg-card"
+                >
+                  <div className="font-semibold text-slate-900 dark:text-foreground">
+                    【{dep.team}】需提供：{dep.input}
+                  </div>
+                  <div className="mt-1 text-[11px] text-blue-700">
+                    到位后即可解锁：{dep.unlocks}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div className="rounded-lg border border-slate-200 bg-white/80 p-3 dark:border-slate-800 dark:bg-slate-950/40">
             <div className="text-[11px] text-slate-400">规划开放角色范围：</div>
             <div className="mt-1 font-medium text-slate-700 dark:text-slate-300">

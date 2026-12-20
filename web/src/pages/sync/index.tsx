@@ -2,6 +2,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Database,
+  DatabaseBackup,
   FileSpreadsheet,
   GitFork,
   History,
@@ -32,6 +33,7 @@ import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
 import { DownstreamImpactBanner } from "./DownstreamImpactBanner";
 import { JoinExportDialog } from "./JoinExportDialog";
+import { ProdImportDialog } from "./ProdImportDialog";
 import { SyncAnomaliesTab } from "./SyncAnomaliesTab";
 import { SyncBackfillTab } from "./SyncBackfillTab";
 import { SyncConfigTab } from "./SyncConfigTab";
@@ -75,6 +77,7 @@ export default function SyncPage() {
   const initialAnomalyStatus = searchParams.get("anomalyStatus") ?? undefined;
 
   const [joinExportOpen, setJoinExportOpen] = useState(false);
+  const [prodImportOpen, setProdImportOpen] = useState(false);
   const [opsBusy, setOpsBusy] = useState<"fast" | "zombie" | "pause" | null>(null);
   const [opsBanner, setOpsBanner] = useState<string | null>(null);
   const settingsQuery = useSyncSettingsQuery();
@@ -209,6 +212,15 @@ export default function SyncPage() {
               className={`size-3.5 ${statusQuery.isFetching ? "animate-spin" : ""}`}
             />
             刷新状态
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setProdImportOpen(true)}
+            title="手动从生产 PostgreSQL 库（只读）导入 sync_ys_* 同步数据到本地"
+          >
+            <DatabaseBackup className="size-3.5 text-blue-600" />
+            从生产库导入 YS 数据
           </Button>
           <Button
             variant="outline"
@@ -426,6 +438,14 @@ export default function SyncPage() {
       <JoinExportDialog
         open={joinExportOpen}
         onClose={() => setJoinExportOpen(false)}
+      />
+      <ProdImportDialog
+        open={prodImportOpen}
+        onOpenChange={setProdImportOpen}
+        onImportCompleted={() => {
+          setOpsBanner("已从生产库完成 YS 同步数据手动导入，正在刷新最新统计。");
+          void statusQuery.refetch();
+        }}
       />
     </div>
   );

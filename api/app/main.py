@@ -9,6 +9,7 @@ from app.db.database import MainSessionLocal, main_engine, ys_mirror_engine
 from app.modules.mrp_audit.router import router as mrp_audit_router
 from app.modules.mrp_audit.scheduler import start_scheduler, stop_scheduler
 from app.routers import (
+    ai_hub,
     analytics,
     auth,
     cockpit,
@@ -19,6 +20,7 @@ from app.routers import (
     rbac,
     receivables,
     requirements,
+    roadmap,
     sync,
 )
 from app.sync.dingtalk_sync import (
@@ -79,4 +81,6 @@ app.include_router(mrp.router)
 app.include_router(analytics.router)
 app.include_router(fde.router)
 app.include_router(requirements.router)
+app.include_router(roadmap.router)
+app.include_router(ai_hub.router)
 app.include_router(mrp_audit_router)
