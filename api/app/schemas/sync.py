@@ -661,3 +661,74 @@ class SyncWorkerPauseResponse(SyncBaseModel):
     cleaned_watermarks_count: int = 0
     active_advisory_locks: int = 0
     message: str
+
+
+# [PROD_YS_MANUAL_IMPORT_V1]
+class ProdImportConnRequest(SyncBaseModel):
+    host: str | None = None
+    port: int | None = None
+    database: str | None = None
+    username: str | None = None
+    password: str | None = None
+
+
+class ProdImportStartRequest(ProdImportConnRequest):
+    tables: list[str] | None = None
+
+
+class ProdImportTableMeta(SyncBaseModel):
+    table_name: str
+    label: str
+    default_selected: bool = True
+
+
+class ProdImportJobInfo(SyncBaseModel):
+    status: str = "idle"
+    current_table: str | None = None
+    completed_tables: int = 0
+    total_tables: int = 0
+    total_rows: int = 0
+    per_table_counts: dict[str, int] = Field(default_factory=dict)
+    skipped_tables: list[str] = Field(default_factory=list)
+    started_at: str | None = None
+    finished_at: str | None = None
+    elapsed_seconds: float = 0.0
+    error_message: str | None = None
+    last_triggered_by: str | None = None
+    source_summary: str | None = None
+
+
+class ProdImportStatusResponse(SyncBaseModel):
+    allowed: bool
+    block_reason: str | None = None
+    password_configured: bool = False
+    default_host: str
+    default_port: int
+    default_database: str
+    default_username: str
+    target_summary: str
+    available_tables: list[ProdImportTableMeta] = Field(default_factory=list)
+    job: ProdImportJobInfo
+
+
+class ProdImportTestTableRow(SyncBaseModel):
+    table_name: str
+    label: str
+    exists: bool
+    row_count: int = 0
+
+
+class ProdImportTestResponse(SyncBaseModel):
+    ok: bool
+    source_summary: str
+    server_version: str = ""
+    total_rows: int = 0
+    tables: list[ProdImportTestTableRow] = Field(default_factory=list)
+    message: str
+
+
+class ProdImportStartResponse(SyncBaseModel):
+    started: bool
+    selected_tables: list[str] = Field(default_factory=list)
+    source_summary: str | None = None
+    message: str

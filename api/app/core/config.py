@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     DB_YS_MIRROR_USERNAME: str = "postgres"
     DB_YS_MIRROR_PASSWORD: str = ""
 
+    # 手动从生产源库导入 YS 同步数据（仅开发/测试环境手动点击触发，密码存 .env 不入库）
+    PROD_IMPORT_HOST: str = "192.168.60.206"
+    PROD_IMPORT_PORT: int = 15432
+    PROD_IMPORT_DATABASE: str = "ironman_prod"
+    PROD_IMPORT_USERNAME: str = "ironman-app"
+    PROD_IMPORT_PASSWORD: str = ""
+
     # 同步任务控制参数（环境变量级硬熔断优先级高于数据库 sync_ys_settings）
     YS_SYNC_ENABLED: bool = False
     YS_SYNC_MODE: str = "mock"  # mock | live
@@ -59,9 +66,21 @@ class Settings(BaseSettings):
     MRP_AUDIT_RECIPIENTS_PLANNING: str = ""
     MRP_AUDIT_RECIPIENTS_PURCHASING: str = ""
 
-    # AI 服务底座
+    # AI 服务底座与多模型密级路由（支持 mock / live 热切换）
+    AI_GATEWAY_MODE: str = "mock"  # mock | live
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    OLLAMA_DEFAULT_MODEL: str = "gpt-oss:20b"
     WEKNORA_BASE_URL: str = "http://127.0.0.1:8080"
+    WEKNORA_API_KEY: str = ""
+    WEKNORA_KB_ID: str = ""
+    DEEPSEEK_API_KEY: str = ""
+    DEEPSEEK_BASE_URL: str = "https://api.deepseek.com/v1"
+    DEEPSEEK_MODEL: str = "deepseek-chat"
+    QWEN_API_KEY: str = ""
+    QWEN_BASE_URL: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    QWEN_MODEL: str = "qwen-plus"
+    CODEX_RUNNER_ENABLED: bool = False
+    CODEX_CLI_CMD: str = "codex"
 
     # 统一身份认证（平台 JWT + HttpOnly Cookie + 本地管理员兜底，零 Casdoor 依赖）
     AUTH_DEV_BYPASS: bool = True

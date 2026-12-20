@@ -15,6 +15,11 @@ from app.schemas.sync import (
     JoinExportPresetsResponse,
     JoinExportPreviewRequest,
     JoinExportPreviewResponse,
+    ProdImportConnRequest,
+    ProdImportStartRequest,
+    ProdImportStartResponse,
+    ProdImportStatusResponse,
+    ProdImportTestResponse,
     SyncAnomalyPageResponse,
     SyncAnomalyResolveResponse,
     SyncBackfillJobListResponse,
@@ -49,7 +54,12 @@ from app.schemas.sync import (
     SyncWorkerPauseResponse,
     SyncZombieCleanupResponse,
 )
-from app.services import join_export_service, reconcile_service, sync_service
+from app.services import (
+    join_export_service,
+    prod_import_service,
+    reconcile_service,
+    sync_service,
+)
 from app.sync.ys_sync import (
     YsMirrorSyncRunner,
     assert_sync_enabled,
@@ -861,3 +871,56 @@ async def resume_sync_worker_endpoint(
         active_advisory_locks=0,
         message="已恢复 Worker 自动双通道调度（auto：白天快通道 / 夜间慢表与对账）",
     )
+
+
+# [PROD_YS_MANUAL_IMPORT_V1]
+@router.get(
+    "/prod-import/status",
+    response_model=ProdImportStatusResponse,
+    summary="查询手动从生产库导入 YS 同步数据的配置状态与当前进度",
+)
+async def get_prod_import_status_endpoint(
+    _user: dict = Depends(get_current_user),
+) -> ProdImportStatusResponse:
+    return ProdImportStatusResponse(**prod_import_service.get_prod_import_status())
+
+
+@router.post(
+    "/prod-import/test",
+    response_model=ProdImportTestResponse,
+    summary="测试连接生产源库（只读）并统计 YS 同步表行数",
+)
+async def test_prod_import_connection_endpoint(
+    payload: ProdImportConnRequest,
+    _user: dict = Depends(require_roles("admin")),
+) -> ProdImportTestResponse:
+    data = await prod_import_service.test_prod_connection(
+        host=payload.host,
+        port=payload.port,
+        database=payload.database,
+        username=payload.username,
+        password=payload.password,
+    )
+    return ProdImportTestResponse(**data)
+
+
+@router.post(
+    "/prod-import/start",
+    response_model=ProdImportStartResponse,
+    summary="手动触发从生产源库导入 YS 同步表到本地（仅开发/测试环境可用）",
+)
+async def start_prod_import_endpoint(
+    payload: ProdImportStartRequest,
+    user: dict = Depends(require_roles("admin")),
+) -> ProdImportStartResponse:
+    operator = str(user.get("sub") or "admin")
+    data = await prod_import_service.start_prod_import(
+        tables=payload.tables,
+        host=payload.host,
+        port=payload.port,
+        database=payload.database,
+        username=payload.username,
+        password=payload.password,
+        operator=operator,
+    )
+    return ProdImportStartResponse(**data)

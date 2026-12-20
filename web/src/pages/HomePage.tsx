@@ -17,6 +17,7 @@ import {
   ROLE_META,
   STATUS_META,
 } from "../config/menuManifest";
+import { findRoleGuide } from "../config/hubBlueprintData";
 import { usePortalView } from "../contexts/PortalViewContext";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
@@ -34,6 +35,7 @@ export default function HomePage() {
   const { role, uiMode, isItemVisible } = usePortalView();
 
   const roleMeta = ROLE_META[role];
+  const roleGuide = findRoleGuide(role);
   const overallHealthy = !isLoading && !isError && data?.status === "ok";
 
   const roleItems = ALL_MENU_ITEMS.filter(
@@ -71,10 +73,31 @@ export default function HomePage() {
           </p>
         </div>
 
-        <Button size="sm" variant="outline" render={<Link to="/blueprint" />}>
-          <GitMerge className="size-3.5" />
-          查看 8 大分域与 135 人赋权总图
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" render={<Link to="/help" />}>
+            界面使用帮助
+          </Button>
+          <Button size="sm" variant="outline" render={<Link to="/blueprint" />}>
+            <GitMerge className="size-3.5" />
+            协同中枢全景蓝图
+          </Button>
+        </div>
+
+        {/* 本岗位上下游协作与新人快速定位条 */}
+        <div className="mt-2 grid w-full grid-cols-1 gap-2 border-t border-slate-100 pt-3 text-xs md:grid-cols-3 dark:border-border">
+          <div className="rounded-xl bg-slate-50/90 px-3 py-2 dark:bg-muted/30">
+            <span className="font-semibold text-slate-500">← 上游输入：</span>
+            <span className="text-slate-700 dark:text-foreground">{roleGuide.upstream}</span>
+          </div>
+          <div className="rounded-xl bg-blue-50/70 px-3 py-2 dark:bg-blue-950/30">
+            <span className="font-semibold text-blue-700">★ 本岗核心：</span>
+            <span className="text-slate-800 dark:text-foreground">{roleGuide.coreWork}</span>
+          </div>
+          <div className="rounded-xl bg-emerald-50/70 px-3 py-2 dark:bg-emerald-950/30">
+            <span className="font-semibold text-emerald-700">交付下游 →：</span>
+            <span className="text-slate-700 dark:text-foreground">{roleGuide.downstream}</span>
+          </div>
+        </div>
       </div>
 
       {/* 系统与双库底座状态 */}
