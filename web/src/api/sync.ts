@@ -130,11 +130,15 @@ export interface SyncSettingsItem {
   readonly updated_at: string;
   readonly env_sync_enabled: boolean;
   readonly env_sync_mode: string;
-  // [YS_SYNC_CONTROL_PLANE_V3]
+  // [YS_SYNC_CONTROL_PLANE_V3] [YS_SYNC_V4_GOVERNANCE]
   readonly worker_channel_mode?: "auto" | "fast" | "slow" | "paused" | string;
   readonly fast_channel_start_hour?: number;
   readonly fast_channel_end_hour?: number;
   readonly worker_poll_seconds?: number;
+  readonly freeze_grace_days?: number;
+  readonly daytime_qps_limit?: number;
+  readonly night_qps_limit?: number;
+  readonly night_reconcile_enabled?: boolean;
 }
 
 export interface SyncSettingsUpdateRequest {
@@ -150,6 +154,10 @@ export interface SyncSettingsUpdateRequest {
   readonly fast_channel_start_hour?: number;
   readonly fast_channel_end_hour?: number;
   readonly worker_poll_seconds?: number;
+  readonly freeze_grace_days?: number;
+  readonly daytime_qps_limit?: number;
+  readonly night_qps_limit?: number;
+  readonly night_reconcile_enabled?: boolean;
 }
 
 export interface PageMeta {

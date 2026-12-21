@@ -1,14 +1,17 @@
-"""Ironman-Platform 用友 YonSuite 独立同步 Worker（双通道调度 + 数据库统一控制面）。
+"""Ironman-Platform 用友 YonSuite 独立同步 Worker（V4 双时段治理调度）。
 
 运行方式：
-  uv run python -m app.sync.worker                 # 默认按数据库控制面实时调度（推荐）
+  uv run python -m app.sync.worker                      # 默认按数据库控制面实时调度（推荐）
   uv run python -m app.sync.worker --once --channel fast
   uv run python -m app.sync.worker --once --channel slow
 
-前端「单元配置与全局设置」修改的通道模式、快通道起止小时、轮询周期均实时生效，无需重启 Worker。
+双时段策略（CST，默认支持跨午夜区间）：
+  - 夜间加速窗口（默认 18:00 -> 次日 08:00）：按 L0主数据 -> L1源头锚点 -> L2执行单 -> L3财务账
+    拓扑顺序加速同步全部到期单元，并自动执行终态冻结（缓冲期由 freeze_grace_days 控制，默认 7 天）。
+  - 白天慢速保鲜窗口（默认 08:00 -> 18:00）：仅以低 QPS 慢速保鲜 8 张核心活跃表，避免抢占白天资源。
 """
 
-# [YS_SYNC_UPGRADE_V2] [YS_SYNC_CONTROL_PLANE_V3]
+# [YS_SYNC_UPGRADE_V2] [YS_SYNC_CONTROL_PLANE_V3] [YS_SYNC_V4_GOVERNANCE]
 from __future__ import annotations
 
 import argparse
@@ -23,8 +26,11 @@ from sqlalchemy import text
 
 from app.core.config import settings
 from app.db.database import MainSessionLocal, main_engine
+from app.services.reconcile_service import apply_freeze_rules
 from app.services.sync_service import ensure_control_plane_columns
 from app.sync.ys_sync import (
+    DAYTIME_CORE_UNITS,
+    LEGACY_SUMMARY_DOMAINS,
     YsMirrorSyncRunner,
     cleanup_sync_zombies,
     get_unit_inc_contract,
@@ -36,13 +42,24 @@ from app.sync.ys_sync import (
 logger = logging.getLogger("ironman.sync.worker")
 
 _STOP_EVENT = asyncio.Event()
-_FAST_START_HOUR = int(os.getenv("YS_FAST_CHANNEL_START_HOUR", "7"))
-_FAST_END_HOUR = int(os.getenv("YS_FAST_CHANNEL_END_HOUR", "22"))
+_NIGHT_START_HOUR = int(os.getenv("YS_NIGHT_ACCEL_START_HOUR", "18"))
+_NIGHT_END_HOUR = int(os.getenv("YS_NIGHT_ACCEL_END_HOUR", "8"))
+_DAYTIME_CORE_SET = frozenset(DAYTIME_CORE_UNITS)
+
+
+def _in_window(start_hour: int, end_hour: int, *, hour_cst: int | None = None) -> bool:
+    """判断当前 CST 小时是否处于目标时间窗内（完整支持跨午夜，如 18 -> 8）。"""
+    h = (utc_now_naive() + timedelta(hours=8)).hour if hour_cst is None else hour_cst
+    if start_hour == end_hour:
+        return True
+    if start_hour < end_hour:
+        return start_hour <= h < end_hour
+    return h >= start_hour or h < end_hour
 
 
 def _in_fast_window(start_hour: int, end_hour: int) -> bool:
-    now_cst = utc_now_naive() + timedelta(hours=8)
-    return start_hour <= now_cst.hour < end_hour
+    """兼容旧版调用名：判断当前是否处于夜间加速同步窗口。"""
+    return _in_window(start_hour, end_hour)
 
 
 async def _load_control_plane(db: Any) -> dict[str, Any]:
@@ -53,7 +70,9 @@ async def _load_control_plane(db: Any) -> dict[str, Any]:
                 text(
                     """
                     SELECT worker_channel_mode, fast_channel_start_hour,
-                           fast_channel_end_hour, worker_poll_seconds
+                           fast_channel_end_hour, worker_poll_seconds,
+                           freeze_grace_days, daytime_qps_limit,
+                           night_qps_limit, night_reconcile_enabled
                     FROM sync_ys_settings
                     WHERE id = 'default'
                     LIMIT 1
@@ -67,19 +86,23 @@ async def _load_control_plane(db: Any) -> dict[str, Any]:
     if not row:
         return {
             "worker_channel_mode": "auto",
-            "fast_channel_start_hour": _FAST_START_HOUR,
-            "fast_channel_end_hour": _FAST_END_HOUR,
+            "fast_channel_start_hour": _NIGHT_START_HOUR,
+            "fast_channel_end_hour": _NIGHT_END_HOUR,
             "worker_poll_seconds": max(10, settings.YS_WORKER_POLL_SECONDS),
+            "freeze_grace_days": 7,
+            "daytime_qps_limit": 2,
+            "night_qps_limit": 5,
+            "night_reconcile_enabled": True,
         }
     return {
         "worker_channel_mode": str(row.get("worker_channel_mode") or "auto"),
         "fast_channel_start_hour": int(
-            _FAST_START_HOUR
+            _NIGHT_START_HOUR
             if row.get("fast_channel_start_hour") is None
             else row.get("fast_channel_start_hour")
         ),
         "fast_channel_end_hour": int(
-            _FAST_END_HOUR
+            _NIGHT_END_HOUR
             if row.get("fast_channel_end_hour") is None
             else row.get("fast_channel_end_hour")
         ),
@@ -90,6 +113,23 @@ async def _load_control_plane(db: Any) -> dict[str, Any]:
                 if row.get("worker_poll_seconds") is None
                 else row.get("worker_poll_seconds")
             ),
+        ),
+        "freeze_grace_days": max(
+            0,
+            int(7 if row.get("freeze_grace_days") is None else row.get("freeze_grace_days")),
+        ),
+        "daytime_qps_limit": max(
+            1,
+            int(2 if row.get("daytime_qps_limit") is None else row.get("daytime_qps_limit")),
+        ),
+        "night_qps_limit": max(
+            1,
+            int(5 if row.get("night_qps_limit") is None else row.get("night_qps_limit")),
+        ),
+        "night_reconcile_enabled": (
+            True
+            if row.get("night_reconcile_enabled") is None
+            else bool(row.get("night_reconcile_enabled"))
         ),
     }
 
@@ -134,17 +174,18 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                 "poll_seconds": cp["worker_poll_seconds"],
             }
 
+        # 语义映射：
+        # - night_accel (对应 cli/db 的 fast): 夜间 18:00-08:00 全量拓扑加速 + 自动终态冻结
+        # - day_core    (对应 cli/db 的 slow): 白天 08:00-18:00 仅慢速保鲜 8 张核心活跃表
         if channel_override in ("fast", "slow"):
-            active_channel = channel_override
+            active_channel = "night_accel" if channel_override == "fast" else "day_core"
         elif db_mode in ("fast", "slow"):
-            active_channel = db_mode
+            active_channel = "night_accel" if db_mode == "fast" else "day_core"
         else:
             active_channel = (
-                "fast"
-                if _in_fast_window(
-                    cp["fast_channel_start_hour"], cp["fast_channel_end_hour"]
-                )
-                else "slow"
+                "night_accel"
+                if _in_window(cp["fast_channel_start_hour"], cp["fast_channel_end_hour"])
+                else "day_core"
             )
 
         settings_row = (
@@ -200,37 +241,62 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
     candidates: list[tuple[int, str, int, dict[str, Any]]] = []
     for row in due_rows:
         unit_key = str(row["id"])
+        if unit_key in LEGACY_SUMMARY_DOMAINS:
+            continue
         interval_min = max(5, int(row["interval_minutes"] or 60))
         contract = get_unit_inc_contract(unit_key)
-        if active_channel == "fast" and contract.get("channel") != "fast":
+        # 白天工作时段：仅同步 8 张核心活跃表（慢速低扰保鲜）
+        if active_channel == "day_core" and unit_key not in _DAYTIME_CORE_SET:
             continue
         candidates.append((int(contract.get("priority", 50)), unit_key, interval_min, contract))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
-    batch_limit = 8 if active_channel == "fast" else 4
+    batch_limit = 8 if active_channel == "night_accel" else 3
 
     for _prio, unit_key, interval_min, contract in candidates[:batch_limit]:
         if _STOP_EVENT.is_set():
             logger.info("Worker 收到停止信号，本轮剩余单元延后至下次启动")
             break
-        strategy = "fast" if active_channel == "fast" else "incremental"
-        unit_max_pages = min(default_max_pages, 10) if active_channel == "fast" else default_max_pages
+        is_night = active_channel == "night_accel"
+        strategy = "incremental"
+        unit_max_pages = default_max_pages if is_night else min(default_max_pages, 10)
         try:
             async with MainSessionLocal() as db:
-                res = await runner.sync_domain(
+                res = await runner.run_unit_sync(
                     db,
                     domain=unit_key,
                     max_pages=unit_max_pages,
                     operator_id=f"ys-sync-worker:{active_channel}",
                     sync_strategy=strategy,
                 )
+                frozen_cnt = 0
+                if is_night and cp["night_reconcile_enabled"]:
+                    try:
+                        frozen_cnt = await apply_freeze_rules(
+                            db,
+                            unit_key,
+                            commit=False,
+                            grace_days=cp["freeze_grace_days"],
+                        )
+                    except Exception:
+                        logger.warning("夜间自动终态冻结跳过 (%s)", unit_key, exc_info=True)
+
                 has_more = bool(res.get("has_more"))
-                eff_interval = min(interval_min, 15) if active_channel == "fast" else interval_min
-                next_run = utc_now_naive() + (
-                    timedelta(minutes=1)
-                    if (has_more and active_channel != "fast")
-                    else timedelta(minutes=eff_interval)
-                )
+                if is_night:
+                    next_run = utc_now_naive() + (
+                        timedelta(minutes=1) if has_more else timedelta(minutes=interval_min)
+                    )
+                else:
+                    # 白天核心表慢速保鲜：每 60~120 分钟一轮，避免频繁打扰 ERP
+                    day_interval = max(60, min(interval_min, 120))
+                    next_run = utc_now_naive() + timedelta(minutes=day_interval)
+
+                freeze_note = f" | 自动冻结 {frozen_cnt} 条" if frozen_cnt > 0 else ""
+                summary_msg = (
+                    f"[{active_channel}/{contract.get('tier')}] "
+                    f"{res.get('message') or ''}{freeze_note}"
+                )[:500]
+
                 await db.execute(
                     text(
                         """
@@ -245,7 +311,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                     {
                         "now": utc_now_naive(),
                         "next_run": next_run,
-                        "msg": f"[{active_channel}/{contract.get('tier')}] {res.get('message') or ''}"[:500],
+                        "msg": summary_msg,
                         "unit_key": unit_key,
                     },
                 )
@@ -271,7 +337,10 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                         {
                             "now": utc_now_naive(),
                             "next_run": utc_now_naive() + timedelta(minutes=retry_minutes),
-                            "msg": f"[{active_channel}] 自动同步失败（{retry_minutes} 分钟后重试）: {err_msg}"[:500],
+                            "msg": (
+                                f"[{active_channel}] 自动同步失败"
+                                f"（{retry_minutes} 分钟后重试）: {err_msg}"
+                            )[:500],
                             "unit_key": unit_key,
                         },
                     )
@@ -355,7 +424,7 @@ def main() -> None:
         "--channel",
         choices=["auto", "fast", "slow"],
         default="auto",
-        help="调度通道：auto（读取前端数据库配置）| fast（强制快通道）| slow（强制慢通道）",
+        help="调度通道：auto（夜间18-08加速/白天08-18核心慢速）| fast（强制夜间加速）| slow（强制白天核心）",
     )
     args = parser.parse_args()
     asyncio.run(run_worker_loop(once=args.once, channel=args.channel))

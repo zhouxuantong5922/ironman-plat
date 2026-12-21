@@ -45,9 +45,14 @@ export function SyncConfigTab() {
   const [workerChannelMode, setWorkerChannelMode] = useState<
     "auto" | "fast" | "slow" | "paused"
   >("auto");
-  const [fastStartHour, setFastStartHour] = useState("7");
-  const [fastEndHour, setFastEndHour] = useState("22");
+  const [fastStartHour, setFastStartHour] = useState("18");
+  const [fastEndHour, setFastEndHour] = useState("8");
   const [workerPollSeconds, setWorkerPollSeconds] = useState("30");
+  // [YS_SYNC_V4_CONFIG]
+  const [freezeGraceDays, setFreezeGraceDays] = useState("7");
+  const [daytimeQpsLimit, setDaytimeQpsLimit] = useState("2");
+  const [nightQpsLimit, setNightQpsLimit] = useState("5");
+  const [nightReconcileEnabled, setNightReconcileEnabled] = useState(true);
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -71,9 +76,13 @@ export function SyncConfigTab() {
     setWorkerChannelMode(
       mode === "fast" || mode === "slow" || mode === "paused" ? mode : "auto",
     );
-    setFastStartHour(String(s.fast_channel_start_hour ?? 7));
-    setFastEndHour(String(s.fast_channel_end_hour ?? 22));
+    setFastStartHour(String(s.fast_channel_start_hour ?? 18));
+    setFastEndHour(String(s.fast_channel_end_hour ?? 8));
     setWorkerPollSeconds(String(s.worker_poll_seconds ?? 30));
+    setFreezeGraceDays(String(s.freeze_grace_days ?? 7));
+    setDaytimeQpsLimit(String(s.daytime_qps_limit ?? 2));
+    setNightQpsLimit(String(s.night_qps_limit ?? 5));
+    setNightReconcileEnabled(s.night_reconcile_enabled ?? true);
   }, [s]);
 
   const handleSaveSettings = async () => {
@@ -92,9 +101,13 @@ export function SyncConfigTab() {
           Math.max(5, Number(defaultInterval) || 60),
         ),
         worker_channel_mode: workerChannelMode,
-        fast_channel_start_hour: Math.min(23, Math.max(0, Number(fastStartHour) || 7)),
-        fast_channel_end_hour: Math.min(24, Math.max(1, Number(fastEndHour) || 22)),
+        fast_channel_start_hour: Math.min(23, Math.max(0, Number(fastStartHour) || 0)),
+        fast_channel_end_hour: Math.min(24, Math.max(0, Number(fastEndHour) || 0)),
         worker_poll_seconds: Math.min(600, Math.max(10, Number(workerPollSeconds) || 30)),
+        freeze_grace_days: Math.min(90, Math.max(0, Number(freezeGraceDays) || 0)),
+        daytime_qps_limit: Math.min(10, Math.max(1, Number(daytimeQpsLimit) || 2)),
+        night_qps_limit: Math.min(10, Math.max(1, Number(nightQpsLimit) || 5)),
+        night_reconcile_enabled: nightReconcileEnabled,
       });
       setFeedback({
         type: "success",
@@ -302,16 +315,16 @@ export function SyncConfigTab() {
                     );
                   }}
                 >
-                  <option value="auto">auto（白天快通道 / 夜间慢表与对账）</option>
-                  <option value="fast">fast（仅快通道近 72h 热增量）</option>
-                  <option value="slow">slow（全量与慢表通道）</option>
+                  <option value="auto">auto（夜间18-08加速+对账 / 白天08-18核心慢速）</option>
+                  <option value="fast">fast（强制全量拓扑加速模式）</option>
+                  <option value="slow">slow（强制仅 8 张核心表慢速保鲜）</option>
                   <option value="paused">paused（安全暂停自动调度）</option>
                 </select>
               </label>
 
               <label className="space-y-1">
                 <span className="text-muted-foreground">
-                  快通道开始小时 (CST 0~23)
+                  夜间加速开始小时 (CST 0~23，默认 18)
                 </span>
                 <Input
                   type="number"
@@ -325,11 +338,11 @@ export function SyncConfigTab() {
 
               <label className="space-y-1">
                 <span className="text-muted-foreground">
-                  快通道结束小时 (CST 1~24)
+                  夜间加速结束小时 (CST 0~24，默认 8，支持跨零点)
                 </span>
                 <Input
                   type="number"
-                  min={1}
+                  min={0}
                   max={24}
                   className="h-8 text-xs"
                   value={fastEndHour}
@@ -350,6 +363,59 @@ export function SyncConfigTab() {
                   onChange={(e) => setWorkerPollSeconds(e.target.value)}
                 />
               </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  终态冻结缓冲观察期（天 0~90，默认 7）
+                </span>
+                <Input
+                  type="number"
+                  min={0}
+                  max={90}
+                  className="h-8 text-xs"
+                  value={freezeGraceDays}
+                  onChange={(e) => setFreezeGraceDays(e.target.value)}
+                />
+                <span className="block text-[10px] text-muted-foreground">
+                  单据结案/关闭满该天数后自动冻结，不再重复扫描
+                </span>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  白天核心慢速 QPS 上限 (1~10)
+                </span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={10}
+                  className="h-8 text-xs"
+                  value={daytimeQpsLimit}
+                  onChange={(e) => setDaytimeQpsLimit(e.target.value)}
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  夜间加速同步 QPS 上限 (1~10)
+                </span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={10}
+                  className="h-8 text-xs"
+                  value={nightQpsLimit}
+                  onChange={(e) => setNightQpsLimit(e.target.value)}
+                />
+              </label>
+
+              <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+                <span>夜间自动冻结与对账</span>
+                <Switch
+                  checked={nightReconcileEnabled}
+                  onCheckedChange={setNightReconcileEnabled}
+                />
+              </div>
             </div>
           )}
         </CardContent>

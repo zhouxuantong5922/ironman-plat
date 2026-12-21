@@ -147,9 +147,22 @@ class SyncSettingsItem(SyncBaseModel):
         default="auto",
         description="Worker 调度通道模式（auto | fast | slow | paused）",
     )
-    fast_channel_start_hour: int = Field(default=7, description="白天快通道开始小时（CST 0~23）")
-    fast_channel_end_hour: int = Field(default=22, description="白天快通道结束小时（CST 1~24）")
+    fast_channel_start_hour: int = Field(
+        default=18, description="夜间加速同步开始小时（CST 0~23，支持跨午夜）"
+    )
+    fast_channel_end_hour: int = Field(
+        default=8, description="夜间加速同步结束小时（CST 0~24，支持跨午夜）"
+    )
     worker_poll_seconds: int = Field(default=30, description="Worker 轮询周期（秒）")
+    # [YS_SYNC_V4_SETTINGS]
+    freeze_grace_days: int = Field(
+        default=7, description="单据进入终态后的冻结缓冲观察期（天，默认 7 天）"
+    )
+    daytime_qps_limit: int = Field(default=2, description="白天工作时段（08-18）慢速保鲜 QPS 上限")
+    night_qps_limit: int = Field(default=5, description="夜间加速时段（18-08）同步 QPS 上限")
+    night_reconcile_enabled: bool = Field(
+        default=True, description="夜间加速时段自动执行活跃单据终态冻结与对账"
+    )
 
 
 class SyncSettingsUpdateRequest(SyncBaseModel):
@@ -163,8 +176,13 @@ class SyncSettingsUpdateRequest(SyncBaseModel):
     default_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
     worker_channel_mode: Literal["auto", "fast", "slow", "paused"] | None = None
     fast_channel_start_hour: int | None = Field(default=None, ge=0, le=23)
-    fast_channel_end_hour: int | None = Field(default=None, ge=1, le=24)
+    fast_channel_end_hour: int | None = Field(default=None, ge=0, le=24)
     worker_poll_seconds: int | None = Field(default=None, ge=10, le=600)
+    # [YS_SYNC_V4_SETTINGS_REQ]
+    freeze_grace_days: int | None = Field(default=None, ge=0, le=90)
+    daytime_qps_limit: int | None = Field(default=None, ge=1, le=10)
+    night_qps_limit: int | None = Field(default=None, ge=1, le=10)
+    night_reconcile_enabled: bool | None = None
 
 
 class SyncSettingsResponse(SyncBaseModel):

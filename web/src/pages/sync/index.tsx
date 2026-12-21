@@ -1,6 +1,5 @@
 import {
   AlertCircle,
-  AlertTriangle,
   Database,
   DatabaseBackup,
   FileSpreadsheet,
@@ -19,7 +18,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
-// [YS_SYNC_UPGRADE_V2]
+// [YS_SYNC_UPGRADE_V2] [YS_SYNC_V4_GOVERNANCE]
 import {
   cleanupSyncZombiesApi,
   pauseSyncWorkerApi,
@@ -42,48 +41,73 @@ import { SyncRecordsTab } from "./SyncRecordsTab";
 import { SyncTopologyView } from "./SyncTopologyView";
 import { SyncWatermarksTab } from "./SyncWatermarksTab";
 
-type SyncTabKey =
-  | "watermarks"
-  | "records"
-  | "topology"
-  | "anomalies"
-  | "backfill"
-  | "logs"
-  | "config";
-
-const VALID_TABS: readonly SyncTabKey[] = [
-  "watermarks",
-  "records",
-  "topology",
-  "anomalies",
-  "backfill",
-  "logs",
-  "config",
-];
+type SyncTabKey = "overview" | "governance" | "records" | "strategy";
+type GovernanceSubTab = "anomalies" | "topology";
+type StrategySubTab = "config" | "backfill" | "logs";
 
 function parseTab(raw: string | null): SyncTabKey {
-  if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
-    return raw as SyncTabKey;
+  switch (raw) {
+    case "overview":
+    case "watermarks":
+      return "overview";
+    case "governance":
+    case "anomalies":
+    case "topology":
+      return "governance";
+    case "records":
+      return "records";
+    case "strategy":
+    case "config":
+    case "backfill":
+    case "logs":
+      return "strategy";
+    default:
+      return "overview";
   }
-  return "watermarks";
 }
 
 export default function SyncPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = parseTab(searchParams.get("tab"));
+  const rawTab = searchParams.get("tab");
+  const activeTab = parseTab(rawTab);
   const initialUnit = searchParams.get("unit") ?? undefined;
   const initialGroup = searchParams.get("group") ?? undefined;
   const initialAnomalyUnit = searchParams.get("anomalyUnit") ?? undefined;
   const initialAnomalyStatus = searchParams.get("anomalyStatus") ?? undefined;
 
+  const [govSubTab, setGovSubTab] = useState<GovernanceSubTab>(
+    rawTab === "topology" ? "topology" : "anomalies",
+  );
+  const [strategySubTab, setStrategySubTab] = useState<StrategySubTab>(
+    rawTab === "backfill" ? "backfill" : rawTab === "logs" ? "logs" : "config",
+  );
+
   const [joinExportOpen, setJoinExportOpen] = useState(false);
   const [prodImportOpen, setProdImportOpen] = useState(false);
   const [opsBusy, setOpsBusy] = useState<"fast" | "zombie" | "pause" | null>(null);
   const [opsBanner, setOpsBanner] = useState<string | null>(null);
-  const settingsQuery = useSyncSettingsQuery();
-  const isWorkerPaused = settingsQuery.data?.worker_channel_mode === "paused";
 
-  const handleFastChannel = async () => {
+  const settingsQuery = useSyncSettingsQuery();
+  const statusQuery = useSyncStatusQuery();
+  const statusData = statusQuery.data;
+  const isWorkerPaused = settingsQuery.data?.worker_channel_mode === "paused";
+  const isProd = statusData?.node_env === "production";
+
+  const nightStart = String(settingsQuery.data?.fast_channel_start_hour ?? 18).padStart(2, "0");
+  const nightEnd = String(settingsQuery.data?.fast_channel_end_hour ?? 8).padStart(2, "0");
+  const graceDays = settingsQuery.data?.freeze_grace_days ?? 7;
+
+  const setTab = (next: SyncTabKey, extra?: Record<string, string>) => {
+    const sp = new URLSearchParams({ tab: next });
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v) sp.set(k, v);
+      }
+    }
+    setSearchParams(sp);
+  };
+
+  const handleQueueCoreTables = async () => {
     setOpsBusy("fast");
     setOpsBanner(null);
     try {
@@ -91,7 +115,7 @@ export default function SyncPage() {
       setOpsBanner(res.message);
       void statusQuery.refetch();
     } catch (err) {
-      setOpsBanner(`快通道触发失败：${err instanceof Error ? err.message : String(err)}`);
+      setOpsBanner(`核心表入队失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setOpsBusy(null);
     }
@@ -105,11 +129,12 @@ export default function SyncPage() {
       setOpsBanner(res.message);
       void statusQuery.refetch();
     } catch (err) {
-      setOpsBanner(`僵尸清理失败：${err instanceof Error ? err.message : String(err)}`);
+      setOpsBanner(`僵尸锁清理失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setOpsBusy(null);
     }
   };
+
   const handleToggleWorkerPause = async () => {
     setOpsBusy("pause");
     setOpsBanner(null);
@@ -126,22 +151,10 @@ export default function SyncPage() {
       setOpsBusy(null);
     }
   };
-  const statusQuery = useSyncStatusQuery();
-  const statusData = statusQuery.data;
-
-  const setTab = (next: SyncTabKey, extra?: Record<string, string>) => {
-    const sp = new URLSearchParams({ tab: next });
-    if (extra) {
-      for (const [k, v] of Object.entries(extra)) {
-        if (v) sp.set(k, v);
-      }
-    }
-    setSearchParams(sp);
-  };
 
   return (
     <div className="flex flex-col gap-4">
-      {/* 顶部标题与操作栏 */}
+      {/* 顶部标题与精简操作栏 */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <div className="text-xs font-medium text-muted-foreground">
@@ -151,11 +164,13 @@ export default function SyncPage() {
             用友 YonSuite 数据同步中心
           </h1>
           <p className="text-[13px] leading-relaxed text-muted-foreground">
-            统一纳管 11 张 <code>sync_ys_*</code> 核心治理表：覆盖 37 水位线监控、单单元调度配置、
+            纳管 34 个活跃同步单元（L0 主数据 / L1 源头锚点 / L2 执行单 / L3 财务账），
+            共{" "}
             {statusData
               ? `${statusData.summary.records_count.toLocaleString("zh-CN")} 行`
-              : "68 万+ 行"}
-            单据镜像分页穿透、异常台账闭环、历史区间回补、6 泳道业财拓扑、同步日志与全局限流配置及流式 CSV 联表导出。
+              : "68 万+ 行"}{" "}
+            镜像数据。夜间 {nightStart}:00–{nightEnd}:00 加速同步与终态冻结（缓冲期 {graceDays} 天），
+            白天慢速保鲜 8 张核心活跃表。
           </p>
         </div>
 
@@ -164,32 +179,17 @@ export default function SyncPage() {
             variant="default"
             size="sm"
             disabled={!statusData?.enabled || opsBusy !== null}
-            onClick={() => void handleFastChannel()}
-            title="按锚点优先顺序触发全部快通道单元（近 72h 热增量，跳过慢表）"
+            onClick={() => void handleQueueCoreTables()}
+            title="将 8 张白天核心活跃表加入独立 Sync Worker 串行优先队列（不阻塞 API）"
           >
             <Zap className="size-3.5" />
-            {opsBusy === "fast" ? "快通道入队中..." : "一键快通道 (近72h)"}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={opsBusy !== null}
-            onClick={() => void handleCleanupZombies()}
-            title="清理开发环境休眠/重启残留的僵尸 running/queued 任务与过期限流冷却"
-          >
-            <Wrench className="size-3.5" />
-            {opsBusy === "zombie" ? "清理中..." : "清理僵尸任务"}
+            {opsBusy === "fast" ? "入队中..." : "立即同步核心表 (8张)"}
           </Button>
           <Button
             variant={isWorkerPaused ? "default" : "outline"}
             size="sm"
             disabled={opsBusy !== null}
             onClick={() => void handleToggleWorkerPause()}
-            title={
-              isWorkerPaused
-                ? "恢复 Worker 自动双通道调度（auto）"
-                : "下班或关机前一键安全暂停 Worker、保存当前页断点并释放运行态"
-            }
           >
             {isWorkerPaused ? (
               <PlayCircle className="size-3.5" />
@@ -199,8 +199,18 @@ export default function SyncPage() {
             {opsBusy === "pause"
               ? "处理中..."
               : isWorkerPaused
-                ? "恢复自动调度"
-                : "安全暂停 (关机前)"}
+                ? "恢复 Worker"
+                : "暂停 Worker"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={opsBusy !== null}
+            onClick={() => void handleCleanupZombies()}
+            title="清理异常中断残留的僵尸同步锁"
+          >
+            <Wrench className="size-3.5" />
+            {opsBusy === "zombie" ? "清理中..." : "清理僵尸锁"}
           </Button>
           <Button
             variant="outline"
@@ -211,33 +221,19 @@ export default function SyncPage() {
             <RefreshCw
               className={`size-3.5 ${statusQuery.isFetching ? "animate-spin" : ""}`}
             />
-            刷新状态
+            刷新
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setProdImportOpen(true)}
-            title="手动从生产 PostgreSQL 库（只读）导入 sync_ys_* 同步数据到本地"
-          >
-            <DatabaseBackup className="size-3.5 text-blue-600" />
-            从生产库导入 YS 数据
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setJoinExportOpen(true)}
-          >
-            <FileSpreadsheet className="size-3.5" />
-            组合关联导出
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            render={<Link to="/platform/ys-sync/topology" />}
-          >
-            <GitFork className="size-3.5" />
-            全屏拓扑视图
-          </Button>
+          {!isProd && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setProdImportOpen(true)}
+              title="仅开发/测试环境可见：从生产 PostgreSQL 只读导入 YS 镜像数据"
+            >
+              <DatabaseBackup className="size-3.5 text-blue-600" />
+              开发导数
+            </Button>
+          )}
         </div>
       </div>
 
@@ -249,10 +245,9 @@ export default function SyncPage() {
         </Alert>
       )}
 
-      {/* 下游消费影响提示（待同步/口径差异时自动提示受影响看板与 MRP 模块） */}
       <DownstreamImpactBanner statusData={statusData} />
 
-      {/* 环境与硬熔断状态横幅 */}
+      {/* 运行状态横幅 */}
       <div
         className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
           statusData?.enabled
@@ -267,21 +262,10 @@ export default function SyncPage() {
             <ShieldAlert className="size-4 text-amber-600" />
           )}
           <span className="font-semibold text-foreground">
-            {statusData?.enabled
-              ? "外部用友 API 同步已启用"
-              : "当前环境已熔断用友 API 同步"}
+            {statusData?.enabled ? "用友 API 同步已启用" : "当前环境已熔断用友 API 同步"}
           </span>
           <Badge variant="outline" className="font-mono text-[11px]">
-            NODE_ENV: {statusData?.node_env ?? "—"}
-          </Badge>
-          <Badge variant="outline" className="font-mono text-[11px]">
-            YS_SYNC_MODE: {statusData?.mode ?? "mock"}
-          </Badge>
-          <Badge
-            variant={statusData?.enabled ? "default" : "secondary"}
-            className="font-mono text-[11px]"
-          >
-            YS_SYNC_ENABLED: {String(statusData?.enabled ?? false)}
+            {statusData?.node_env ?? "—"} / {statusData?.mode ?? "mock"}
           </Badge>
           <Badge
             variant="outline"
@@ -292,8 +276,8 @@ export default function SyncPage() {
             }`}
             title={
               statusData?.summary.worker_heartbeat_at
-                ? `同步 Worker 最近心跳：${statusData.summary.worker_heartbeat_at}`
-                : "同步 Worker 尚未上报心跳"
+                ? `Sync Worker 最近心跳：${statusData.summary.worker_heartbeat_at}`
+                : "Sync Worker 尚未上报心跳"
             }
           >
             Sync Worker: {statusData?.summary.worker_online ? "在线" : "离线"}
@@ -306,19 +290,13 @@ export default function SyncPage() {
                 : "border-sky-400 text-sky-700 dark:text-sky-400"
             }`}
           >
-            调度模式:{" "}
             {isWorkerPaused
-              ? "已暂停（可安全关机）"
-              : `${settingsQuery.data?.worker_channel_mode ?? "auto"} (${String(
-                  settingsQuery.data?.fast_channel_start_hour ?? 7,
-                ).padStart(2, "0")}:00-${String(
-                  settingsQuery.data?.fast_channel_end_hour ?? 22,
-                ).padStart(2, "0")}:00)`}
+              ? "调度已暂停"
+              : `双时段: 夜间加速 ${nightStart}:00-${nightEnd}:00 / 白天核心慢速 | 冻结缓冲 ${graceDays} 天`}
           </Badge>
         </div>
         <span className="text-[11px] text-muted-foreground">
-          {statusData?.guard_message ??
-            "正在校验环境级硬熔断状态（环境变量优先级高于库表配置）"}
+          {statusData?.guard_message ?? "所有后台同步统一由独立 Sync Worker 串行执行"}
         </span>
       </div>
 
@@ -334,70 +312,121 @@ export default function SyncPage() {
         </Alert>
       )}
 
-      {/* 模块化标签页切换栏 */}
-      <div className="flex flex-wrap gap-1.5 border-b pb-2">
-        {(
-          [
-            {
-              key: "watermarks",
-              label: `概览与水位线 (${statusData?.summary.watermarks_count ?? 0})`,
-              icon: ListChecks,
-            },
-            {
-              key: "records",
-              label: `单据镜像明细 (${(statusData?.summary.records_count ?? 0).toLocaleString("zh-CN")})`,
-              icon: Database,
-            },
-            {
-              key: "topology",
-              label: "业财工程拓扑",
-              icon: GitFork,
-            },
-            {
-              key: "anomalies",
-              label: `异常台账 (${statusData?.summary.open_anomalies_count ?? 0})`,
-              icon: AlertTriangle,
-            },
-            {
-              key: "backfill",
-              label: `历史回补 (${statusData?.summary.backfill_jobs_count ?? 0})`,
-              icon: History,
-            },
-            {
-              key: "logs",
-              label: "同步日志",
-              icon: ScrollText,
-            },
-            {
-              key: "config",
-              label: "单元配置与全局设置",
-              icon: Settings2,
-            },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          return (
-            <Button
-              key={tab.key}
-              size="sm"
-              variant={activeTab === tab.key ? "default" : "ghost"}
-              onClick={() => setTab(tab.key)}
-            >
-              <Icon className="size-3.5" aria-hidden />
-              {tab.label}
+      {/* 精简为 4 个职责清晰的顶层视图 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+        <div className="flex flex-wrap gap-1.5">
+          {(
+            [
+              {
+                key: "overview",
+                label: "同步总览与血缘调度 (34)",
+                icon: ListChecks,
+              },
+              {
+                key: "governance",
+                label: `异常、对账与拓扑 (${statusData?.summary.open_anomalies_count ?? 0})`,
+                icon: GitFork,
+              },
+              {
+                key: "records",
+                label: `单据镜像与导出 (${(statusData?.summary.records_count ?? 0).toLocaleString("zh-CN")})`,
+                icon: Database,
+              },
+              {
+                key: "strategy",
+                label: "双时段策略、回补与日志",
+                icon: Settings2,
+              },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            return (
+              <Button
+                key={tab.key}
+                size="sm"
+                variant={activeTab === tab.key ? "default" : "ghost"}
+                onClick={() => setTab(tab.key)}
+              >
+                <Icon className="size-3.5" aria-hidden />
+                {tab.label}
+              </Button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {activeTab === "records" && (
+            <Button variant="outline" size="sm" onClick={() => setJoinExportOpen(true)}>
+              <FileSpreadsheet className="size-3.5" />
+              组合关联导出
             </Button>
-          );
-        })}
+          )}
+          {activeTab === "governance" && (
+            <Button
+              variant="outline"
+              size="sm"
+              render={<Link to="/platform/ys-sync/topology" />}
+            >
+              <GitFork className="size-3.5" />
+              全屏拓扑
+            </Button>
+          )}
+        </div>
       </div>
 
-      {/* 各业务子视图 */}
-      {activeTab === "watermarks" && (
+      {/* 视图 1：同步总览与血缘调度 */}
+      {activeTab === "overview" && (
         <SyncWatermarksTab
           statusData={statusData}
           onOpenUnitRecords={(unitKey) => setTab("records", { unit: unitKey })}
         />
       )}
 
+      {/* 视图 2：异常、对账与拓扑 */}
+      {activeTab === "governance" && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            <Button
+              size="xs"
+              variant={govSubTab === "anomalies" ? "secondary" : "ghost"}
+              onClick={() => setGovSubTab("anomalies")}
+            >
+              异常台账与闭环 ({statusData?.summary.open_anomalies_count ?? 0})
+            </Button>
+            <Button
+              size="xs"
+              variant={govSubTab === "topology" ? "secondary" : "ghost"}
+              onClick={() => setGovSubTab("topology")}
+            >
+              业财血缘拓扑视图
+            </Button>
+          </div>
+          {govSubTab === "anomalies" ? (
+            <SyncAnomaliesTab
+              initialUnitKey={initialAnomalyUnit}
+              initialStatus={initialAnomalyStatus}
+            />
+          ) : (
+            <SyncTopologyView
+              onOpenUnitRecords={(unitKey, domainGroup) =>
+                setTab("records", {
+                  unit: unitKey,
+                  ...(domainGroup ? { group: domainGroup } : {}),
+                })
+              }
+              onOpenUnitAnomalies={(unitKey) => {
+                setGovSubTab("anomalies");
+                setTab("governance", {
+                  anomalyUnit: unitKey,
+                  anomalyStatus: "open",
+                });
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {/* 视图 3：单据镜像与关联导出 */}
       {activeTab === "records" && (
         <SyncRecordsTab
           initialUnitKey={initialUnit}
@@ -405,35 +434,40 @@ export default function SyncPage() {
         />
       )}
 
-      {activeTab === "topology" && (
-        <SyncTopologyView
-          onOpenUnitRecords={(unitKey, domainGroup) =>
-            setTab("records", {
-              unit: unitKey,
-              ...(domainGroup ? { group: domainGroup } : {}),
-            })
-          }
-          onOpenUnitAnomalies={(unitKey) =>
-            setTab("anomalies", {
-              anomalyUnit: unitKey,
-              anomalyStatus: "open",
-            })
-          }
-        />
+      {/* 视图 4：双时段策略、回补与日志 */}
+      {activeTab === "strategy" && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            <Button
+              size="xs"
+              variant={strategySubTab === "config" ? "secondary" : "ghost"}
+              onClick={() => setStrategySubTab("config")}
+            >
+              <Settings2 className="size-3" />
+              双时段与单元配置
+            </Button>
+            <Button
+              size="xs"
+              variant={strategySubTab === "backfill" ? "secondary" : "ghost"}
+              onClick={() => setStrategySubTab("backfill")}
+            >
+              <History className="size-3" />
+              历史区间回补 ({statusData?.summary.backfill_jobs_count ?? 0})
+            </Button>
+            <Button
+              size="xs"
+              variant={strategySubTab === "logs" ? "secondary" : "ghost"}
+              onClick={() => setStrategySubTab("logs")}
+            >
+              <ScrollText className="size-3" />
+              同步运行日志
+            </Button>
+          </div>
+          {strategySubTab === "config" && <SyncConfigTab />}
+          {strategySubTab === "backfill" && <SyncBackfillTab statusData={statusData} />}
+          {strategySubTab === "logs" && <SyncLogsTab />}
+        </div>
       )}
-
-      {activeTab === "anomalies" && (
-        <SyncAnomaliesTab
-          initialUnitKey={initialAnomalyUnit}
-          initialStatus={initialAnomalyStatus}
-        />
-      )}
-
-      {activeTab === "backfill" && <SyncBackfillTab statusData={statusData} />}
-
-      {activeTab === "logs" && <SyncLogsTab />}
-
-      {activeTab === "config" && <SyncConfigTab />}
 
       <JoinExportDialog
         open={joinExportOpen}

@@ -769,27 +769,39 @@ async def trigger_fast_channel_sync(
     user: dict = Depends(require_roles("admin")),
 ) -> SyncFastChannelTriggerResponse:
     assert_sync_enabled()
-    fast_units = list_fast_channel_units()
-    queued: list[str] = []
-    skipped: list[str] = []
-    operator = str(user.get("sub") or "admin")
-    for uk in fast_units:
-        res = await launch_background_unit_sync(
-            db,
-            domain=uk,
-            sync_strategy="fast",
-            max_pages=10,
-            operator_id=f"{operator}:fast-channel",
-        )
-        if res.get("status") in ("queued", "running"):
-            queued.append(uk)
-        else:
-            skipped.append(uk)
+    # [YS_SYNC_V4_QUEUE] 废除 API 进程内并发轰炸，改为写入数据库调度队列交由独立 Worker 串行执行
+    from sqlalchemy import text
+
+    from app.sync.ys_sync import utc_now_naive
+
+    core_units = list_fast_channel_units()
+    now = utc_now_naive()
+    await db.execute(
+        text(
+            """
+            UPDATE sync_ys_unit_configs
+            SET auto_sync_enabled = true,
+                next_run_at = :now,
+                last_run_message = :msg,
+                updated_at = :now
+            WHERE id = ANY(:units)
+            """
+        ),
+        {
+            "now": now,
+            "units": core_units,
+            "msg": f"[queued] 已由 {user.get('sub') or 'admin'} 加入 Worker 串行优先队列，等待拉取",
+        },
+    )
+    await db.commit()
     return SyncFastChannelTriggerResponse(
-        queued_units=queued,
-        skipped_units=skipped,
-        total_queued=len(queued),
-        message=f"已按锚点优先顺序将 {len(queued)} 个快通道单元加入近 72h 热增量队列（跳过慢表）",
+        queued_units=core_units,
+        skipped_units=[],
+        total_queued=len(core_units),
+        message=(
+            f"已将 {len(core_units)} 张核心活跃表加入独立 Sync Worker 串行优先队列"
+            "（不再在 API 进程并发抢锁，请确保自动同步开关与 Worker 在线）"
+        ),
     )
 
 

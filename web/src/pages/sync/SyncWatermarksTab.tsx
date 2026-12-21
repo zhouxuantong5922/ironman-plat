@@ -265,10 +265,11 @@ export function SyncWatermarksTab({
     return allItems
       .filter((item) => {
         if (onlyDiff && !hasRowDiff(item)) return false;
-        if (
-          categoryFilter !== "all" &&
-          (item.sync_category ?? "master_data") !== categoryFilter
-        ) {
+        // [YS_SYNC_V4_HIDE_LEGACY] 默认隐藏 3 个一期废弃 legacy 汇总域，仅在主动筛选 legacy 时显示
+        const itemCat = item.sync_category ?? "master_data";
+        if (categoryFilter === "all") {
+          if (itemCat === "legacy") return false;
+        } else if (itemCat !== categoryFilter) {
           return false;
         }
         if (!kw) return true;
