@@ -579,16 +579,27 @@ def get_unit_inc_contract(domain: str) -> dict[str, Any]:
     )
 
 
+# [YS_SYNC_V4_GOVERNANCE] 白天工作时段（08:00-18:00）慢速保鲜的 8 张核心活跃表
+DAYTIME_CORE_UNITS: tuple[str, ...] = (
+    "sales_order",
+    "scm_purchase_order",
+    "mfg_bom",
+    "sales_out",
+    "scm_pur_in",
+    "scm_material_out",
+    "fin_collection",
+    "scm_current_stock",
+)
+
+
+def list_daytime_core_units() -> list[str]:
+    """返回白天工作时段（08:00-18:00）慢速保鲜的核心活跃表（8 张）。"""
+    return list(DAYTIME_CORE_UNITS)
+
+
 def list_fast_channel_units() -> list[str]:
-    """返回所有可走白天快通道的单元 Key，按拓扑与业务优先级排序（锚点优先）。"""
-    return [
-        k
-        for k, v in sorted(
-            UNIT_INC_CONTRACT_MAP.items(),
-            key=lambda kv: (int(kv[1].get("priority", 99)), kv[0]),
-        )
-        if v.get("channel") == "fast"
-    ]
+    """返回优先队列同步的核心表清单（V4 统一收敛为 8 张白天核心活跃表）。"""
+    return list(DAYTIME_CORE_UNITS)
 
 # 一期遗留汇总镜像域（数据已由 sync_ys_records 对应能力单元承载，不直连 OpenAPI）
 LEGACY_SUMMARY_DOMAINS: dict[str, str] = {

@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# [仅在生产机 CentOS 9 执行] 标准化增量发布与一键回滚脚本
+# [仅在生产机 CentOS 9 执行] 标准化发布脚本（支持数据库与应用彻底解耦）
+#
+# 说明：
+#   - 生产 PostgreSQL 16 为独立外部库，容器启动（docker compose up/restart）绝不会自动改库。
+#   - 推荐将【数据库升级】与【应用镜像发布】拆成两步独立执行，完全可控：
 #
 # 用法：
-#   bash scripts/deploy_prod.sh v1.1.0        # 自动导包 -> 备份 -> 增量迁移 -> 启动 -> 健康验收
-#   bash scripts/deploy_prod.sh               # 按当前 .env 中的 IMAGE_TAG 发布
-#   bash scripts/deploy_prod.sh --rollback    # 一键回滚到上一次成功发布的镜像版本
+#   bash scripts/deploy_prod.sh --db-preview v1.1.0  # [仅预览] 查看当前 DB 版本与待执行 DDL SQL（不改库、不重启容器）
+#   bash scripts/deploy_prod.sh --db-only    v1.1.0  # [仅升级DB] 备份 schema + 执行 alembic upgrade head（不改 .env、不重启容器）
+#   bash scripts/deploy_prod.sh --app-only   v1.1.0  # [仅发应用] 导入镜像 + 更新 .env IMAGE_TAG + 重启容器 + 健康检查（不触碰 DB）
+#   bash scripts/deploy_prod.sh --all        v1.1.0  # [合并模式] 依次执行 导包 -> 备份+DB迁移 -> 应用重启+验收（等同直接传 v1.1.0）
+#   bash scripts/deploy_prod.sh --rollback           # [一键回滚] 仅切回上一版应用镜像（绝不触碰数据库）
 #
 # 可选环境变量：
 #   SKIP_DB_BACKUP=1   跳过迁移前 pg_dump 备份
@@ -26,9 +32,24 @@ SKIP_DB_BACKUP="${SKIP_DB_BACKUP:-0}"
 HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-60}"
 
 if docker info >/dev/null 2>&1; then
-    DOCKER="docker"
+    DOCKER_PREFIX=()
 else
-    DOCKER="sudo docker"
+    DOCKER_PREFIX=(sudo)
+fi
+
+run_docker() {
+    "${DOCKER_PREFIX[@]}" docker "$@"
+}
+
+run_compose_with_tag() {
+    local tag="$1"
+    shift
+    "${DOCKER_PREFIX[@]}" env IMAGE_TAG="${tag}" docker compose "$@"
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    sed -n '2,20p' "$0"
+    exit 0
 fi
 
 if [ ! -f "${COMPOSE_FILE}" ]; then
@@ -55,9 +76,50 @@ set_env_image_tag() {
     fi
 }
 
+load_images_if_needed() {
+    local tag="$1"
+    local tar_file="${DEPLOY_DIR}/dist-images/ironman-images-${tag}.tar.gz"
+    local sha_file="${tar_file}.sha256"
+    if [ -f "${tar_file}" ]; then
+        if [ -f "${sha_file}" ]; then
+            echo "==> 校验镜像包 SHA256: $(basename "${tar_file}")"
+            (cd "${DEPLOY_DIR}/dist-images" && sha256sum -c "$(basename "${sha_file}")")
+        fi
+        echo "==> 导入离线 Docker 镜像: $(basename "${tar_file}")"
+        run_docker load < "${tar_file}"
+    elif [ "${PULL_IMAGES}" = "1" ]; then
+        echo "==> 从镜像仓库拉取镜像 (${tag})"
+        run_compose_with_tag "${tag}" pull
+    else
+        echo "==> 未发现离线包 ${tar_file}，将直接使用本机已加载的 ${tag} 镜像"
+    fi
+}
+
+backup_db_schema() {
+    local tag="$1"
+    if [ "${SKIP_DB_BACKUP}" = "1" ]; then
+        echo "==> 已按 SKIP_DB_BACKUP=1 跳过迁移前 schema 备份"
+        return 0
+    fi
+    local db_url_raw
+    db_url_raw="$(read_env_value "DATABASE_URL")"
+    local db_url_pg="${db_url_raw/postgresql+asyncpg:\/\//postgresql://}"
+    if command -v pg_dump >/dev/null 2>&1 && [ -n "${db_url_pg}" ]; then
+        local bk_file="${BACKUP_DIR}/pre-release-${tag}-$(date +%Y%m%d_%H%M%S).sql.gz"
+        echo "==> 迁移前自动备份表结构 -> $(basename "${bk_file}")"
+        if pg_dump --schema-only "${db_url_pg}" | gzip -c > "${bk_file}"; then
+            ls -lh "${bk_file}"
+        else
+            echo "WARN: pg_dump 备份失败，请确认数据库连通性（如需跳过可加 SKIP_DB_BACKUP=1）" >&2
+            rm -f "${bk_file}"
+        fi
+    else
+        echo "==> 宿主机未安装 pg_dump，跳过自动 schema 备份（建议定期在 PG 主机留存备份）"
+    fi
+}
+
 mkdir -p "${BACKUP_DIR}" "${DEPLOY_DIR}/dist-images"
 
-# 1. 安全门禁校验
 NODE_ENV_VAL="$(read_env_value "NODE_ENV")"
 BYPASS_VAL="$(read_env_value "AUTH_DEV_BYPASS")"
 API_PORT_VAL="$(read_env_value "API_HOST_PORT")"
@@ -78,83 +140,110 @@ if grep -vE '^[[:space:]]*#' "${ENV_FILE}" | grep -qE 'REPLACE_ME_|replace-with-
     exit 1
 fi
 
-# 2. 解析目标版本或回滚指令
-MODE="release"
-TARGET_TAG="${1:-}"
-if [ "${TARGET_TAG}" = "--rollback" ]; then
-    MODE="rollback"
-    if [ ! -f "${LAST_TAG_FILE}" ]; then
-        echo "ERROR: 未找到上一版本记录 (${LAST_TAG_FILE})，无法自动回滚" >&2
-        exit 1
-    fi
-    TARGET_TAG="$(cat "${LAST_TAG_FILE}")"
-    echo "==> [PROD][ROLLBACK] 准备回滚：${CURRENT_TAG} -> ${TARGET_TAG}"
-elif [ -n "${TARGET_TAG}" ]; then
-    echo "==> [PROD][RELEASE] 准备增量发布：${CURRENT_TAG} -> ${TARGET_TAG}"
-else
-    TARGET_TAG="${CURRENT_TAG}"
-    echo "==> [PROD][RELEASE] 按当前 .env IMAGE_TAG=${TARGET_TAG} 发布"
-fi
+MODE="all"
+TARGET_TAG=""
+case "${1:-}" in
+    --db-preview)
+        MODE="db-preview"
+        TARGET_TAG="${2:-${CURRENT_TAG}}"
+        ;;
+    --db-only)
+        MODE="db-only"
+        TARGET_TAG="${2:-${CURRENT_TAG}}"
+        ;;
+    --app-only)
+        MODE="app-only"
+        TARGET_TAG="${2:-${CURRENT_TAG}}"
+        ;;
+    --all)
+        MODE="all"
+        TARGET_TAG="${2:-${CURRENT_TAG}}"
+        ;;
+    --rollback)
+        MODE="rollback"
+        if [ ! -f "${LAST_TAG_FILE}" ]; then
+            echo "ERROR: 未找到上一版本记录 (${LAST_TAG_FILE})，无法自动回滚" >&2
+            exit 1
+        fi
+        TARGET_TAG="$(cat "${LAST_TAG_FILE}")"
+        ;;
+    -h|--help)
+        sed -n '2,20p' "$0"
+        exit 0
+        ;;
+    "")
+        MODE="all"
+        TARGET_TAG="${CURRENT_TAG}"
+        ;;
+    *)
+        MODE="all"
+        TARGET_TAG="$1"
+        ;;
+esac
 
 cd "${DEPLOY_DIR}"
 
-# 3. 离线包校验与导入（若 dist-images 中存在对应版本的 tar.gz）
-TAR_FILE="${DEPLOY_DIR}/dist-images/ironman-images-${TARGET_TAG}.tar.gz"
-SHA_FILE="${TAR_FILE}.sha256"
-if [ "${MODE}" = "release" ] && [ -f "${TAR_FILE}" ]; then
-    if [ -f "${SHA_FILE}" ]; then
-        echo "==> [1/5] 校验镜像包 SHA256: $(basename "${TAR_FILE}")"
-        (cd "${DEPLOY_DIR}/dist-images" && sha256sum -c "$(basename "${SHA_FILE}")")
+echo "============================================================"
+echo "[PROD] 铁人平台生产发布 (mode=${MODE})"
+echo "  CURRENT_TAG : ${CURRENT_TAG}"
+echo "  TARGET_TAG  : ${TARGET_TAG}"
+echo "============================================================"
+
+# ---------- 模式 1：仅预览数据库待执行 DDL（不改库、不改 .env、不重启容器） ----------
+if [ "${MODE}" = "db-preview" ]; then
+    load_images_if_needed "${TARGET_TAG}"
+    echo "==> 查询生产库当前 Alembic 版本"
+    CURR_REV="$(run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic current 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
+    echo "    当前生产库 revision: ${CURR_REV:-<空库/未初始化>}"
+    echo "==> 目标镜像 ${TARGET_TAG} 的最新 head 版本："
+    run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic heads
+    if [ -n "${CURR_REV}" ]; then
+        echo "==> 待执行增量 DDL SQL 预览 (${CURR_REV} -> head，仅打印不执行)："
+        run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade "${CURR_REV}:head" --sql
     fi
-    echo "==> [2/5] 导入离线 Docker 镜像: $(basename "${TAR_FILE}")"
-    ${DOCKER} load < "${TAR_FILE}"
-elif [ "${PULL_IMAGES}" = "1" ]; then
-    echo "==> [1-2/5] 从镜像仓库拉取镜像"
-    ${DOCKER} compose pull
-else
-    echo "==> [1-2/5] 未发现离线包 ${TAR_FILE}，将直接使用本机已存在的 ${TARGET_TAG} 镜像"
+    echo "✅ [PROD][DB-PREVIEW] 预览完成（未修改数据库，未重启任何业务容器）。"
+    exit 0
 fi
 
-# 4. 更新 .env 中的 IMAGE_TAG（并记录上一版本供回滚）
+# ---------- 模式 2：仅执行数据库表结构升级（不改 .env、绝不重启业务容器） ----------
+if [ "${MODE}" = "db-only" ]; then
+    load_images_if_needed "${TARGET_TAG}"
+    backup_db_schema "${TARGET_TAG}"
+    echo "==> 执行 Alembic 增量迁移 (alembic upgrade head，使用镜像 ${TARGET_TAG})"
+    run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade head
+    echo "$(date -Iseconds) | mode=db-only | from=${CURRENT_TAG} | to=${TARGET_TAG} | status=OK" >> "${HISTORY_LOG}"
+    echo "✅ [PROD][DB-ONLY] 数据库迁移完成！业务容器与 .env IMAGE_TAG 均保持不变。"
+    echo "下一步可独立发布应用镜像："
+    echo "  bash scripts/deploy_prod.sh --app-only ${TARGET_TAG}"
+    exit 0
+fi
+
+# ---------- 模式 3/4/5：app-only / all / rollback ----------
+if [ "${MODE}" != "rollback" ]; then
+    load_images_if_needed "${TARGET_TAG}"
+fi
+
+if [ "${MODE}" = "all" ]; then
+    backup_db_schema "${TARGET_TAG}"
+    echo "==> 执行 Alembic 增量迁移 (alembic upgrade head)"
+    run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade head
+elif [ "${MODE}" = "app-only" ]; then
+    echo "==> [APP-ONLY] 跳过数据库迁移（仅更新并重启应用容器）"
+elif [ "${MODE}" = "rollback" ]; then
+    echo "==> [ROLLBACK] 跳过数据库迁移（保留当前数据库表结构，避免数据丢失）"
+fi
+
 if [ "${TARGET_TAG}" != "${CURRENT_TAG}" ]; then
-    if [ "${MODE}" = "release" ]; then
+    if [ "${MODE}" != "rollback" ]; then
         echo "${CURRENT_TAG}" > "${LAST_TAG_FILE}"
     fi
     set_env_image_tag "${TARGET_TAG}"
     echo "    已更新 .env IMAGE_TAG=${TARGET_TAG}（旧版本 ${CURRENT_TAG} 已记入 .last_image_tag）"
 fi
 
-# 5. 迁移前自动轻量备份数据库（仅正常发版且宿主机有 pg_dump 时执行）
-if [ "${MODE}" = "release" ] && [ "${SKIP_DB_BACKUP}" != "1" ]; then
-    DB_URL_RAW="$(read_env_value "DATABASE_URL")"
-    DB_URL_PG="${DB_URL_RAW/postgresql+asyncpg:\/\//postgresql://}"
-    if command -v pg_dump >/dev/null 2>&1 && [ -n "${DB_URL_PG}" ]; then
-        BK_FILE="${BACKUP_DIR}/pre-release-${TARGET_TAG}-$(date +%Y%m%d_%H%M%S).sql.gz"
-        echo "==> [3/5] 迁移前自动备份表结构与配置表 -> $(basename "${BK_FILE}")"
-        if pg_dump --schema-only "${DB_URL_PG}" | gzip -c > "${BK_FILE}"; then
-            ls -lh "${BK_FILE}"
-        else
-            echo "WARN: pg_dump 备份失败，请确认数据库连通性（如需跳过可加 SKIP_DB_BACKUP=1）" >&2
-            rm -f "${BK_FILE}"
-        fi
-    else
-        echo "==> [3/5] 宿主机未安装 pg_dump，跳过自动 schema 备份（建议定期在 PG 主机留存备份）"
-    fi
-fi
+echo "==> 启动/滚动更新业务容器 (api, web, sync-worker)"
+run_docker compose up -d
 
-# 6. 数据库增量迁移（回滚模式不降级表结构，确保数据安全）
-if [ "${MODE}" = "release" ]; then
-    echo "==> [4/5] 执行 Alembic 增量迁移 (alembic upgrade head)"
-    ${DOCKER} compose run --rm --no-deps api alembic upgrade head
-else
-    echo "==> [4/5] 回滚模式跳过 Alembic 迁移（保留当前数据库表结构，避免数据丢失）"
-fi
-
-# 7. 启动/平滑重建容器
-echo "==> [5/5] 启动服务 (api, web, sync-worker)"
-${DOCKER} compose up -d
-
-# 8. 健康检查验收
 HEALTH_URL="http://127.0.0.1:${API_PORT_VAL}/api/health"
 echo "==> 轮询健康检查接口: ${HEALTH_URL}"
 
@@ -177,8 +266,8 @@ while [ "${ELAPSED}" -lt "${HEALTH_TIMEOUT_SECONDS}" ]; do
 done
 
 if [ -z "${HEALTH_BODY}" ]; then
-    echo "ERROR: 健康检查超时 (${HEALTH_TIMEOUT_SECONDS}s)，请检查日志：${DOCKER} compose logs --tail=80 api" >&2
-    ${DOCKER} compose ps
+    echo "ERROR: 健康检查超时 (${HEALTH_TIMEOUT_SECONDS}s)，请检查日志：docker compose logs --tail=80 api" >&2
+    run_docker compose ps
     exit 1
 fi
 
@@ -193,5 +282,5 @@ esac
 
 echo "$(date -Iseconds) | mode=${MODE} | from=${CURRENT_TAG} | to=${TARGET_TAG} | status=OK" >> "${HISTORY_LOG}"
 echo ""
-echo "✅ [PROD] 发布成功！当前运行版本: ${TARGET_TAG}"
-${DOCKER} compose ps
+echo "✅ [PROD] 发布成功！mode=${MODE}，当前运行版本: ${TARGET_TAG}"
+run_docker compose ps

@@ -625,9 +625,13 @@ async def ensure_control_plane_columns(db: AsyncSession) -> None:
                 """
                 ALTER TABLE sync_ys_settings
                     ADD COLUMN IF NOT EXISTS worker_channel_mode VARCHAR(16) NOT NULL DEFAULT 'auto',
-                    ADD COLUMN IF NOT EXISTS fast_channel_start_hour INTEGER NOT NULL DEFAULT 7,
-                    ADD COLUMN IF NOT EXISTS fast_channel_end_hour INTEGER NOT NULL DEFAULT 22,
-                    ADD COLUMN IF NOT EXISTS worker_poll_seconds INTEGER NOT NULL DEFAULT 30
+                    ADD COLUMN IF NOT EXISTS fast_channel_start_hour INTEGER NOT NULL DEFAULT 18,
+                    ADD COLUMN IF NOT EXISTS fast_channel_end_hour INTEGER NOT NULL DEFAULT 8,
+                    ADD COLUMN IF NOT EXISTS worker_poll_seconds INTEGER NOT NULL DEFAULT 30,
+                    ADD COLUMN IF NOT EXISTS freeze_grace_days INTEGER NOT NULL DEFAULT 7,
+                    ADD COLUMN IF NOT EXISTS daytime_qps_limit INTEGER NOT NULL DEFAULT 2,
+                    ADD COLUMN IF NOT EXISTS night_qps_limit INTEGER NOT NULL DEFAULT 5,
+                    ADD COLUMN IF NOT EXISTS night_reconcile_enabled BOOLEAN NOT NULL DEFAULT true
                 """
             )
         )
@@ -654,15 +658,29 @@ def _map_settings(r: Any) -> SyncSettingsItem:
         env_sync_mode=settings.YS_SYNC_MODE,
         worker_channel_mode=str(r.get("worker_channel_mode") or "auto"),
         fast_channel_start_hour=int(
-            7 if r.get("fast_channel_start_hour") is None else r.get("fast_channel_start_hour")
+            18 if r.get("fast_channel_start_hour") is None else r.get("fast_channel_start_hour")
         ),
         fast_channel_end_hour=int(
-            22 if r.get("fast_channel_end_hour") is None else r.get("fast_channel_end_hour")
+            8 if r.get("fast_channel_end_hour") is None else r.get("fast_channel_end_hour")
         ),
         worker_poll_seconds=int(
             settings.YS_WORKER_POLL_SECONDS
             if r.get("worker_poll_seconds") is None
             else r.get("worker_poll_seconds")
+        ),
+        freeze_grace_days=int(
+            7 if r.get("freeze_grace_days") is None else r.get("freeze_grace_days")
+        ),
+        daytime_qps_limit=int(
+            2 if r.get("daytime_qps_limit") is None else r.get("daytime_qps_limit")
+        ),
+        night_qps_limit=int(
+            5 if r.get("night_qps_limit") is None else r.get("night_qps_limit")
+        ),
+        night_reconcile_enabled=(
+            True
+            if r.get("night_reconcile_enabled") is None
+            else bool(r.get("night_reconcile_enabled"))
         ),
     )
 
@@ -691,9 +709,13 @@ async def get_sync_settings(db: AsyncSession) -> SyncSettingsItem:
             env_sync_enabled=settings.YS_SYNC_ENABLED,
             env_sync_mode=settings.YS_SYNC_MODE,
             worker_channel_mode="auto",
-            fast_channel_start_hour=7,
-            fast_channel_end_hour=22,
+            fast_channel_start_hour=18,
+            fast_channel_end_hour=8,
             worker_poll_seconds=settings.YS_WORKER_POLL_SECONDS,
+            freeze_grace_days=7,
+            daytime_qps_limit=2,
+            night_qps_limit=5,
+            night_reconcile_enabled=True,
         )
     return _map_settings(row)
 
@@ -776,6 +798,10 @@ async def update_sync_settings(
             "fast_channel_start_hour",
             "fast_channel_end_hour",
             "worker_poll_seconds",
+            "freeze_grace_days",
+            "daytime_qps_limit",
+            "night_qps_limit",
+            "night_reconcile_enabled",
         ):
             val = getattr(payload, field_name)
             if val is not None:

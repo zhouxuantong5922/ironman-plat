@@ -444,12 +444,90 @@ async def preview_reconcile(
     }
 
 
-async def apply_freeze_rules(
-    db: AsyncSession, unit_key: str, *, commit: bool = True
+async def _resolve_freeze_grace_days(
+    db: AsyncSession, meta: TableSyncMeta, override: int | None
 ) -> int:
+    if override is not None:
+        return max(0, int(override))
+    if meta.freeze_condition and meta.freeze_condition.grace_days is not None:
+        return max(0, int(meta.freeze_condition.grace_days))
+    try:
+        val = (
+            await db.execute(
+                text("SELECT freeze_grace_days FROM sync_ys_settings WHERE id = 'default' LIMIT 1")
+            )
+        ).scalar()
+        if val is not None:
+            return max(0, int(val))
+    except Exception:  # noqa: BLE001
+        return 7
+    return 7
+
+
+async def apply_freeze_rules(
+    db: AsyncSession,
+    unit_key: str,
+    *,
+    commit: bool = True,
+    grace_days: int | None = None,
+) -> int:
+    # [YS_SYNC_V4_FREEZE] 支持单据自终态冻结 (self_terminal) 与上游级联冻结，带可配置缓冲观察期
     meta = get_table_meta(unit_key)
-    if meta.freeze_condition is None:
+    fc = meta.freeze_condition
+    if fc is None:
         return 0
+    eff_grace = await _resolve_freeze_grace_days(db, meta, grace_days)
+    now = utc_now_naive()
+    cutoff = now - timedelta(days=eff_grace)
+
+    if fc.type == "self_terminal":
+        is_terminal = _terminal_matcher(meta)
+        if is_terminal is None:
+            return 0
+        rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT id, raw_payload, pubts, synced_at
+                    FROM sync_ys_records
+                    WHERE unit_key = :unit_key
+                      AND is_mock = false
+                      AND is_frozen = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                      AND COALESCE(synced_at, :now) <= :cutoff
+                    """
+                ),
+                {"unit_key": unit_key, "now": now, "cutoff": cutoff},
+            )
+        ).mappings().all()
+        freeze_ids: list[str] = []
+        for row in rows:
+            payload = parse_json_payload(row["raw_payload"])
+            if is_terminal(payload):
+                freeze_ids.append(str(row["id"]))
+        if not freeze_ids:
+            if commit:
+                await db.commit()
+            return 0
+        res = await db.execute(
+            text(
+                """
+                UPDATE sync_ys_records
+                SET is_frozen = true,
+                    frozen_at = COALESCE(frozen_at, :now),
+                    last_reconciled_at = :now
+                WHERE unit_key = :unit_key
+                  AND id = ANY(:ids)
+                  AND is_frozen = false
+                """
+            ),
+            {"now": now, "unit_key": unit_key, "ids": freeze_ids},
+        )
+        if commit:
+            await db.commit()
+        return int(res.rowcount or 0)
+
     await ensure_keys_backfilled(db, unit_key)
     await ensure_keys_backfilled(db, meta.upstream_anchor_table or "")
     anchor_ctx = await _load_anchor_context(db, meta)
@@ -458,7 +536,6 @@ async def apply_freeze_rules(
         if commit:
             await db.commit()
         return 0
-    now = utc_now_naive()
     res = await db.execute(
         text(
             """
@@ -470,9 +547,10 @@ async def apply_freeze_rules(
               AND anchor_key = ANY(:anchors)
               AND is_frozen = false
               AND COALESCE(sync_status, 'active') = 'active'
+              AND COALESCE(synced_at, :now) <= :cutoff
             """
         ),
-        {"now": now, "unit_key": unit_key, "anchors": terminal_keys},
+        {"now": now, "unit_key": unit_key, "anchors": terminal_keys, "cutoff": cutoff},
     )
     if commit:
         await db.commit()

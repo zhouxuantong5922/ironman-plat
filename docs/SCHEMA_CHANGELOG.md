@@ -1,0 +1,27 @@
+# 数据库表结构变更台账（SCHEMA_CHANGELOG）
+
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-20 11:52 UTC）。
+> 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
+
+## 版本演进总览
+
+| 序号 | 版本号 (`revision`) | 上一版本 | 变更说明 | 新增表 | 新增/变更字段 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `ceafa8ed829c` | `None (Baseline)` | baseline_legacy_tables | - | - |
+| 2 | `8f3c2a1b9d4e` | `ceafa8ed829c` | mrp_audit_tables | `mrp_audit_runs`, `mrp_audit_issues`, `mrp_audit_bom_snapshots`, `mrp_audit_notify_logs` | - |
+| 3 | `c3a9f1b2d4e5` | `8f3c2a1b9d4e` | sync_control_enhancements | `sync_ys_rate_limit` | - |
+| 4 | `d4e5f6a7b8c9` | `c3a9f1b2d4e5` | sync governance fields and reconcile audit | `sync_ys_reconcile_logs` | +`sync_ys_records.sync_status`, +`sync_ys_records.is_frozen`, +`sync_ys_records.frozen_at`, +`sync_ys_records.last_reconciled_at`, +`sync_ys_records.biz_key`, +`sync_ys_records.anchor_key`, +`sync_ys_settings.worker_heartbeat_at` |
+| 5 | `e5f6a7b8c9d0` | `d4e5f6a7b8c9` | auth_dingtalk_and_local_users | `sys_departments`, `sys_users`, `sys_user_roles` | - |
+| 6 | `a7b8c9d0e1f2` | `e5f6a7b8c9d0` | requirement_intake_table | `sys_requirement_intakes` | - |
+| 7 | `b8c9d0e1f2a3` | `a7b8c9d0e1f2` | roadmap_eval_and_ai_hub | `sys_platform_roadmap_items`, `sys_ai_provider_configs`, `sys_ai_audit_logs` | - |
+| 8 | `c9d0e1f2a3b4` | `b8c9d0e1f2a3` | Add sys_ai_chat_sessions and sys_ai_chat_messages for per-user AI history. | `sys_ai_chat_sessions`, `sys_ai_chat_messages` | - |
+
+## 发版前 DDL 干跑预览命令（不修改数据库）
+
+```bash
+# 1. 在生产机查看当前数据库所处版本
+docker compose run --rm --no-deps api alembic current
+
+# 2. 在开发机 api/ 目录打印从生产版本升级到最新 head 的完整 SQL（仅预览不执行）
+cd api && uv run alembic upgrade <生产当前revision>:head --sql
+```

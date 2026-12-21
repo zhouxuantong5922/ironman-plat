@@ -1,7 +1,10 @@
-"""通用数据同步表依赖注册表（Table Sync Registry）。
+"""通用数据同步表依赖注册表（Table Sync Registry · V4 源头血缘与终态冻结）。
 
-统一声明各同步单元的分类、上下游锚点、关联键、冻结条件与对账规则；
-同步引擎、对账服务与前端监控页均从本注册表读取元数据，避免硬编码单一业务表。
+统一声明全部 34 个同步单元的：
+- 四层血缘定位（L0 基础主数据 / L1 核心业务源头 / L2 锚点执行单 / L3 财务结果账）
+- 上下游锚点依赖与关联键
+- 终态冻结条件（支持 self_terminal 单据自冻结 + all_upstream_terminal 级联冻结，配合缓冲观察期）
+- 对账规则（孤儿单 / 远端已删 / 历史重复）
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SyncCategory = Literal["anchor", "anchor_driven", "master_data", "ledger", "legacy"]
+LineageTier = Literal["L0_master", "L1_source", "L2_execution", "L3_finance", "legacy"]
 _KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
@@ -37,12 +41,13 @@ class TerminalCondition(BaseModel):
 
 
 class FreezeCondition(BaseModel):
-    type: Literal["all_upstream_terminal"] = "all_upstream_terminal"
-    upstream_unit: str
+    type: Literal["all_upstream_terminal", "self_terminal"] = "all_upstream_terminal"
+    upstream_unit: str | None = None
     join_fields: list[str] = Field(default_factory=lambda: ["productId", "productCode"])
     join_by_anchor_key: bool = True
     terminal_when: list[TerminalCondition] = Field(default_factory=list)
     require_all_related: bool = True
+    grace_days: int | None = None
 
 
 class ReconcileRule(BaseModel):
@@ -63,6 +68,9 @@ class ReconcileRule(BaseModel):
 class DisplayMeta(BaseModel):
     group_label: str = ""
     dependency_hint: str = ""
+    lineage_tier: LineageTier = "L0_master"
+    is_source: bool = False
+    daytime_core: bool = False
 
 
 class TableSyncMeta(BaseModel):
@@ -80,26 +88,35 @@ class TableSyncMeta(BaseModel):
     display: DisplayMeta = Field(default_factory=DisplayMeta)
 
 
-_ANCHOR_UNITS = {"sales_order", "scm_purchase_order"}
+_ANCHOR_UNITS = {"sales_order", "scm_purchase_order", "mfg_sales_forecast", "scm_apply"}
 _ANCHOR_DRIVEN_UNITS = {
     "mfg_bom",
     "mfg_production_order",
     "mfg_subcontract_order",
     "mfg_plan_order",
-    "mfg_sales_forecast",
     "mfg_inspect_order",
     "sales_delivery",
     "sales_out",
     "sales_invoice",
-    "scm_apply",
     "scm_arrival",
     "scm_pur_in",
     "scm_material_out",
     "scm_product_in",
     "scm_pur_invoice",
+    "scm_current_stock",
 }
 _LEDGER_PREFIXES = ("fin_",)
 _LEGACY_UNITS = {"sales_contracts", "purchase_orders", "cost_ledgers"}
+_DAYTIME_CORE_SET = {
+    "sales_order",
+    "scm_purchase_order",
+    "mfg_bom",
+    "sales_out",
+    "scm_pur_in",
+    "scm_material_out",
+    "fin_collection",
+    "scm_current_stock",
+}
 
 _OVERRIDES: dict[str, TableSyncMeta] = {
     "sales_order": TableSyncMeta(
@@ -109,9 +126,31 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
         sync_category="anchor",
         anchor_key_extract=KeyExtractRule(fields=["productId", "productCode"]),
         business_key_extract=KeyExtractRule(fields=["orderId", "orderDetailId"]),
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(
+                    field="statusCode",
+                    values=["ENDORDER", "CLOSED", "CANCELLED", "INVALID"],
+                ),
+                TerminalCondition(
+                    field="nextStatusName",
+                    values=["ENDORDER", "已关闭", "已终止"],
+                ),
+            ],
+        ),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+            remote_key_fields=["orderId", "orderDetailId"],
+        ),
         display=DisplayMeta(
-            group_label="核心锚点表",
-            dependency_hint="销售订单明细作为 BOM 等下游表的有效锚点",
+            group_label="L1 商业总源头（核心锚点）",
+            dependency_hint="驱动 BOM / 发货 / 出库 / 开票 / 生产工单 / 应收等 9 张下游表与全部 5 大看板",
+            lineage_tier="L1_source",
+            is_source=True,
+            daytime_core=True,
         ),
     ),
     "scm_purchase_order": TableSyncMeta(
@@ -121,9 +160,28 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
         sync_category="anchor",
         anchor_key_extract=KeyExtractRule(fields=["productId", "productCode"]),
         business_key_extract=KeyExtractRule(fields=["id", "purchaseOrders_id"]),
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(
+                    field="statusCode",
+                    values=["ENDORDER", "CLOSED", "CANCELLED", "INVALID"],
+                ),
+                TerminalCondition(field="status", values=["CLOSED", "2", "3"]),
+            ],
+        ),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+            remote_key_fields=["id", "purchaseOrders_id"],
+        ),
         display=DisplayMeta(
-            group_label="核心锚点表",
-            dependency_hint="采购订单明细作为到货/入库/发票等下游表的锚点",
+            group_label="L1 采购总源头（核心锚点）",
+            dependency_hint="驱动到货 / 采购入库 / 采购发票 / 委外 / 应付等下游表与毛利/MRP 看板",
+            lineage_tier="L1_source",
+            is_source=True,
+            daytime_core=True,
         ),
     ),
     "mfg_bom": TableSyncMeta(
@@ -154,7 +212,9 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
             upstream_unit="sales_order",
             join_fields=["productId", "productCode"],
             join_by_anchor_key=True,
-            terminal_when=[TerminalCondition(field="statusCode", values=["ENDORDER"])],
+            terminal_when=[
+                TerminalCondition(field="statusCode", values=["ENDORDER", "CLOSED", "CANCELLED"])
+            ],
             require_all_related=True,
         ),
         reconcile=ReconcileRule(
@@ -170,28 +230,207 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
             allow_purge=True,
         ),
         display=DisplayMeta(
-            group_label="锚点驱动表（依赖销售订单）",
-            dependency_hint="sales_order.productId/productCode → mfg_bom.productId/productCode",
+            group_label="L2 锚点执行单（依赖销售订单）",
+            dependency_hint="sales_order.productId/productCode → mfg_bom；影响毛利成本穿透、MRP 齐套与 BOM 门禁",
+            lineage_tier="L2_execution",
+            is_source=False,
+            daytime_core=True,
+        ),
+    ),
+    "mfg_production_order": TableSyncMeta(
+        unit_key="mfg_production_order",
+        title="生产订单",
+        domain_group="mfg",
+        sync_category="anchor_driven",
+        upstream_anchor_table="sales_order",
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(
+                    field="statusCode",
+                    values=["CLOSED", "FINISHED", "COMPLETED", "CANCELLED"],
+                ),
+                TerminalCondition(field="orderStatus", values=["CLOSED", "COMPLETED", "2", "3"]),
+            ],
+        ),
+        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        display=DisplayMeta(
+            group_label="L2 锚点执行单（生产执行）",
+            dependency_hint="依赖销售订单与 BOM，驱动材料出库与产品入库",
+            lineage_tier="L2_execution",
+            is_source=False,
+            daytime_core=False,
+        ),
+    ),
+    "sales_out": TableSyncMeta(
+        unit_key="sales_out",
+        title="销售出库单",
+        domain_group="sales",
+        sync_category="anchor_driven",
+        upstream_anchor_table="sales_order",
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(field="status", values=["1", "CLOSED", "AUDITED", "POSTED"]),
+                TerminalCondition(field="statusCode", values=["CLOSED", "ENDORDER", "CANCELLED"]),
+            ],
+        ),
+        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        display=DisplayMeta(
+            group_label="L2 锚点执行单（销售履约）",
+            dependency_hint="依赖销售订单/发货单，影响订单毛利与收入确认",
+            lineage_tier="L2_execution",
+            is_source=False,
+            daytime_core=True,
+        ),
+    ),
+    "scm_pur_in": TableSyncMeta(
+        unit_key="scm_pur_in",
+        title="采购入库单",
+        domain_group="scm",
+        sync_category="anchor_driven",
+        upstream_anchor_table="scm_purchase_order",
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(field="status", values=["1", "CLOSED", "AUDITED", "POSTED"]),
+                TerminalCondition(field="statusCode", values=["CLOSED", "ENDORDER", "CANCELLED"]),
+            ],
+        ),
+        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        display=DisplayMeta(
+            group_label="L2 锚点执行单（采购履约）",
+            dependency_hint="依赖采购订单，影响 MRP 齐套、库存成本与采购结算",
+            lineage_tier="L2_execution",
+            is_source=False,
+            daytime_core=True,
+        ),
+    ),
+    "scm_material_out": TableSyncMeta(
+        unit_key="scm_material_out",
+        title="材料出库单",
+        domain_group="scm",
+        sync_category="anchor_driven",
+        upstream_anchor_table="mfg_production_order",
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(field="status", values=["1", "CLOSED", "AUDITED", "POSTED"]),
+                TerminalCondition(field="statusCode", values=["CLOSED", "ENDORDER", "CANCELLED"]),
+            ],
+        ),
+        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        display=DisplayMeta(
+            group_label="L2 锚点执行单（生产领料）",
+            dependency_hint="依赖生产订单，直接决定订单实际材料成本与毛利准确性",
+            lineage_tier="L2_execution",
+            is_source=False,
+            daytime_core=True,
+        ),
+    ),
+    "fin_collection": TableSyncMeta(
+        unit_key="fin_collection",
+        title="收款单",
+        domain_group="fin",
+        sync_category="ledger",
+        upstream_anchor_table="fin_ar_event",
+        freeze_condition=FreezeCondition(
+            type="self_terminal",
+            terminal_when=[
+                TerminalCondition(field="status", values=["1", "CLOSED", "AUDITED", "POSTED"]),
+                TerminalCondition(field="verifyState", values=["2", "AUDITED"]),
+            ],
+        ),
+        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        display=DisplayMeta(
+            group_label="L3 财务核销账（资金回笼）",
+            dependency_hint="影响驾驶舱应收逾期核销与经营回款现金流",
+            lineage_tier="L3_finance",
+            is_source=False,
+            daytime_core=True,
+        ),
+    ),
+    "scm_current_stock": TableSyncMeta(
+        unit_key="scm_current_stock",
+        title="现存量快照",
+        domain_group="scm",
+        sync_category="anchor_driven",
+        display=DisplayMeta(
+            group_label="L2 实时库存快照",
+            dependency_hint="全量库存状态快照，影响 MRP 齐套计算与呆滞预警",
+            lineage_tier="L2_execution",
+            is_source=False,
+            daytime_core=True,
         ),
     ),
 }
 
 
 def _default_meta(unit_key: str) -> TableSyncMeta:
+    daytime_core = unit_key in _DAYTIME_CORE_SET
     if unit_key in _LEGACY_UNITS:
-        category: SyncCategory = "legacy"
-    elif unit_key in _ANCHOR_UNITS:
-        category = "anchor"
-    elif unit_key in _ANCHOR_DRIVEN_UNITS:
-        category = "anchor_driven"
-    elif unit_key.startswith(_LEDGER_PREFIXES):
-        category = "ledger"
-    else:
-        category = "master_data"
+        return TableSyncMeta(
+            unit_key=unit_key,
+            domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
+            sync_category="legacy",
+            display=DisplayMeta(
+                group_label="历史废弃汇总域（不连 API）",
+                dependency_hint="一期过渡表，已由细粒度能力单元替代",
+                lineage_tier="legacy",
+                is_source=False,
+                daytime_core=False,
+            ),
+        )
+    if unit_key in _ANCHOR_UNITS:
+        return TableSyncMeta(
+            unit_key=unit_key,
+            domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
+            sync_category="anchor",
+            display=DisplayMeta(
+                group_label="L1 需求/计划源头单",
+                dependency_hint="MRP 供需预测与请购源头单据",
+                lineage_tier="L1_source",
+                is_source=True,
+                daytime_core=daytime_core,
+            ),
+        )
+    if unit_key in _ANCHOR_DRIVEN_UNITS:
+        return TableSyncMeta(
+            unit_key=unit_key,
+            domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
+            sync_category="anchor_driven",
+            display=DisplayMeta(
+                group_label="L2 锚点执行单",
+                dependency_hint="由上游销售/采购源头驱动，夜间加速同步",
+                lineage_tier="L2_execution",
+                is_source=False,
+                daytime_core=daytime_core,
+            ),
+        )
+    if unit_key.startswith(_LEDGER_PREFIXES):
+        return TableSyncMeta(
+            unit_key=unit_key,
+            domain_group="fin",
+            sync_category="ledger",
+            display=DisplayMeta(
+                group_label="L3 财务结果与总账",
+                dependency_hint="支撑应收/应付/成本与总账勾稽，夜间加速同步",
+                lineage_tier="L3_finance",
+                is_source=False,
+                daytime_core=daytime_core,
+            ),
+        )
     return TableSyncMeta(
         unit_key=unit_key,
         domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
-        sync_category=category,
+        sync_category="master_data",
+        display=DisplayMeta(
+            group_label="L0 基础主数据（档案源头）",
+            dependency_hint="全平台物料/客商/项目/组织映射基准，夜间每日刷新",
+            lineage_tier="L0_master",
+            is_source=True,
+            daytime_core=daytime_core,
+        ),
     )
 
 
@@ -274,7 +513,7 @@ async def ensure_keys_backfilled(db: AsyncSession, unit_key: str) -> int:
         set_parts.append(f"anchor_key = COALESCE(r.anchor_key, {anchor_expr})")
     res = await db.execute(
         text(
-            f"""
+            rf"""
             UPDATE sync_ys_records r
             SET {', '.join(set_parts)}
             FROM (
@@ -282,7 +521,7 @@ async def ensure_keys_backfilled(db: AsyncSession, unit_key: str) -> int:
                 FROM sync_ys_records
                 WHERE unit_key = :unit_key
                   AND raw_payload IS NOT NULL
-                  AND raw_payload ~ '^\\s*\\{{'
+                  AND raw_payload ~ '^\s*\{{'
                   AND ({missing_clause.replace('r.', '')})
             ) p
             WHERE r.id = p.id
