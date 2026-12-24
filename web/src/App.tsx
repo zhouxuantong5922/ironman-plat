@@ -31,6 +31,11 @@ import RequirementsPage from "./pages/requirements";
 import RoadmapEvalPage from "./pages/roadmap";
 import SyncPage from "./pages/sync";
 import SyncTopologyPage from "./pages/sync/topology";
+import EngineeringCadWorkbenchPage from "./pages/engineering/CadWorkbenchPage";
+import EngineeringIntakePage from "./pages/engineering/IntakePage";
+import EngineeringSelectionPocPage from "./pages/engineering/SelectionPocPage";
+import EngineeringSopItpPage from "./pages/engineering/SopItpPage";
+import EngineeringStandardsPage from "./pages/engineering/StandardsPage";
 
 function RedirectPreservingSearch({ to }: { readonly to: string }) {
   const location = useLocation();
@@ -96,7 +101,15 @@ export default function App() {
                   element={<CockpitPage defaultTab="receivables" />}
                 />
 
-                {/* 2. 采购域（MRP 与毛利独立成项 + BOM 数据校验防呆） */}
+                {/* 2. 工程技术域（方案/设计/BOM） */}
+                <Route path="engineering/intake" element={<EngineeringIntakePage />} />
+                <Route path="engineering/selection-poc" element={<EngineeringSelectionPocPage />} />
+                <Route path="engineering/cad" element={<EngineeringCadWorkbenchPage />} />
+                <Route path="engineering/bom-ecn" element={<MrpAuditPage />} />
+                <Route path="engineering/sop-itp" element={<EngineeringSopItpPage />} />
+                <Route path="engineering/standards" element={<EngineeringStandardsPage />} />
+
+                {/* 3. 采购域（MRP 与毛利独立成项 + BOM 数据校验防呆） */}
                 <Route path="purchase/mrp" element={<MrpPage />} />
                 <Route
                   path="purchase/gross-margin"
@@ -104,10 +117,10 @@ export default function App() {
                 />
                 <Route path="purchase/bom-gate" element={<MrpAuditPage />} />
 
-                {/* 5. 财务与合规风控域 */}
+                {/* 6. 财务与合规风控域 */}
                 <Route path="finance/analytics" element={<AnalyticsPage />} />
 
-                {/* 7. 应用平台与数据治理 */}
+                {/* 8. 应用平台与数据治理 */}
                 <Route path="platform/ys-sync" element={<SyncPage />} />
                 <Route
                   path="platform/ys-sync/topology"
@@ -119,7 +132,7 @@ export default function App() {
                 />
                 <Route path="platform/rbac" element={<RbacMatrixPage />} />
 
-                {/* 8. FDE 实验室与孵化沙盒 */}
+                {/* 9. FDE 实验室与孵化沙盒 */}
                 <Route path="lab/fde-tasks" element={<DigitalHumanPage />} />
                 <Route
                   path="lab/fde-tasks/dev-tasks"

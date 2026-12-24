@@ -9,7 +9,7 @@ export default function DataQualityPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <div className="text-xs font-medium text-muted-foreground">
-            7. 应用平台与数据治理 › ERP 数据校验与异常修复协同中心
+            8. 应用平台与数据治理 › ERP 数据校验与异常修复协同中心
           </div>
           <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
             <ShieldCheck className="size-6 text-emerald-600" />

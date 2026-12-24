@@ -243,7 +243,7 @@ export const LIFECYCLE_STAGES: readonly LifecycleStageSpec[] = [
     statusLabel: "库存镜像就绪 · 预采冲抵待建",
     pain: "长周期大件（主泵/控制柜/阀门）不提前锁库就延期，提前预采又容易与后续正式 BOM 重复下单。",
     dataFlow:
-      "用友物料主档/实时库存 → 中台优选件检索与预采申请 → 钉钉审批 → 回推用友专料锁库采购单",
+      "销售域商机 → 工程技术域(技术评审立项 → 确定性计算与五维智能选型 → 锁定快照) → 采购域/项目域/生产制造与质量域",
     hubRoles: {
       orchestrator: "把长周期预采清单挂在 Project_ID 名下，与后续 S3 正式 BOM 形成冲抵关系。",
       hub: "展示用友实时现存量、在途量与参考价，防一物多码。",
@@ -413,7 +413,11 @@ export const ROLE_GUIDES: readonly RoleGuideSpec[] = [
     coreWork: "优选库查存量选型 → 提长周期预采 → 标准图框出图自动抽 BOM → 改图必走 ECN",
     downstream: "向计划/采购输出 100% 编码合规的 BOM；向车间发布带水印的受控最新图纸",
     tools: [
-      { label: "MRP / BOM 防呆门禁", route: "/purchase/bom-gate" },
+      { label: "商机技术评审与立项单", route: "/engineering/intake" },
+      { label: "技术方案与智能选型计算", route: "/engineering/selection-poc" },
+      { label: "工程 BOM 审校与 ECN", route: "/engineering/bom-ecn" },
+      { label: "工艺 SOP 与调试 ITP", route: "/engineering/sop-itp" },
+      { label: "标准规范与图块宏库", route: "/engineering/standards" },
       { label: "中望 CAD / 群晖 NAS" },
       { label: "数字员工花名册", route: "/digital-employees" },
     ],

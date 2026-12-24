@@ -19,7 +19,7 @@ const INITIAL_DEMOS: readonly SandboxDemoItem[] = [
   {
     id: "SB-01",
     name: "备件寿命预测小工具",
-    targetDomain: "2. 采购域 / 仓储库存",
+    targetDomain: "3. 采购域 / 仓储库存",
     owner: "FDE 试点组",
     score: 74,
     stage: "沙盒验证中（未满 80 分暂不入主菜单）",
@@ -37,7 +37,7 @@ const INITIAL_DEMOS: readonly SandboxDemoItem[] = [
 export default function SandboxGalleryPage() {
   const [demos, setDemos] = useState<readonly SandboxDemoItem[]>(INITIAL_DEMOS);
   const [nameInput, setNameInput] = useState("");
-  const [domainInput, setDomainInput] = useState("2. 采购域");
+  const [domainInput, setDomainInput] = useState("3. 采购域");
 
   const handleAdd = () => {
     const trimmed = nameInput.trim();
@@ -91,11 +91,12 @@ export default function SandboxGalleryPage() {
             className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
           >
             <option value="1. 销售域">拟归属：1. 销售域</option>
-            <option value="2. 采购域">拟归属：2. 采购域</option>
-            <option value="3. 项目域">拟归属：3. 项目域</option>
-            <option value="4. 生产制造与质量域">拟归属：4. 生产制造与质量域</option>
-            <option value="5. 财务与合规风控域">拟归属：5. 财务与合规风控域</option>
-            <option value="6. 工程文控与密级知识域">拟归属：6. 工程文控与密级知识域</option>
+            <option value="2. 工程技术域">拟归属：2. 工程技术域</option>
+            <option value="3. 采购域">拟归属：3. 采购域</option>
+            <option value="4. 项目域">拟归属：4. 项目域</option>
+            <option value="5. 生产制造与质量域">拟归属：5. 生产制造与质量域</option>
+            <option value="6. 财务与合规风控域">拟归属：6. 财务与合规风控域</option>
+            <option value="7. 工程文控与密级知识域">拟归属：7. 工程文控与密级知识域</option>
           </select>
           <Button size="sm" onClick={handleAdd}>
             <Plus className="size-3.5" />
