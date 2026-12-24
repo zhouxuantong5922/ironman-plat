@@ -365,18 +365,19 @@ export const PLATFORM_UI_DESIGN_PROMPT = `【企业统一数智平台 · 界面�
 1. 总体分域架构（严格对标用友 YonSuite 业务云 + 真实 135 人 / 13 一级部门职责）：
    - 门户入口（总览与权限蓝图）：重构总图·部门角色赋权（/blueprint）、角色工作台首页（/）
    - 1. 销售域（对标 YS 供应链云·销售服务）：销售订单与回款看板（/sales/orders）、应收催收与跟单草稿（/sales/receivables）、销售业绩与客户统计（/sales/stats）、售后工单与 DMZ 客服（/sales/cs-tickets）
-   - 2. 采购域（对标 YS 采购云·采购供应）：强制遵循「同目标聚合、不同角色拆开」——将「MRP 算需与齐套看板（/purchase/mrp）」与「采购毛利与成本控制（/purchase/gross-margin）」彻底拆分为两个独立菜单并双双归入采购域（对普通采购跟单/仓储/车间屏蔽敏感底价，仅对采购控本/主管/财务/高管开放毛利底价），配合「MRP / BOM 数据校验防呆（/purchase/bom-gate）」、「采购比价与下单草稿」、「仓储库存与在途监控」
-   - 3. 项目域（对标 YS 项目云）：项目过程与里程碑看板、项目预算与结算分析、3D 装配 SOP 过关考
-   - 4. 生产制造与质量域（对标 YS 制造云）：生产排程与工单监控、车间报工与制造防呆、QA/QC 质量检验台账、设备后服务与调试记录
-   - 5. 财务与合规风控域（对标 YS 财务云）：综合经营分析与业财对账（/finance/analytics）、千万级大单 90 天现金流推演、核心指标唯一口径字典
-   - 6. 工程文控与密级知识域（内网非结构化资产）：NAS 七级文控与 30s 动态水印、小而专密级知识库 (WeKnora)
-   - 7. 应用平台与数据治理（对标 YS 应用平台）：用友数据同步中心（/platform/ys-sync）、ERP 数据校验与用户防呆中心、部门×角色权限赋权矩阵（/platform/rbac）、Web 服务 DNAT 与运维审计
-   - 8. FDE 实验室与孵化沙盒：数字员工与 FDE 任务台（/lab/fde-tasks）、个人散兵 AI 纳管与脱敏、新 Demo 孵化沙盒画廊（/lab/sandbox）
+   - 2. 工程技术域（方案/设计/BOM）：商机技术评审与立项单（/engineering/intake）、技术方案与智能选型计算（/engineering/selection-poc）、工程图纸协同与自动出图（/engineering/cad）、工程 BOM 审校与 ECN（/engineering/bom-ecn）、工艺交底(SOP)与调试(ITP)（/engineering/sop-itp）、标准规范与图块宏库（/engineering/standards）
+   - 3. 采购域（对标 YS 采购云·采购供应）：强制遵循「同目标聚合、不同角色拆开」——将「MRP 算需与齐套看板（/purchase/mrp）」与「采购毛利与成本控制（/purchase/gross-margin）」彻底拆分为两个独立菜单并双双归入采购域（对普通采购跟单/仓储/车间屏蔽敏感底价，仅对采购控本/主管/财务/高管开放毛利底价），配合「MRP / BOM 数据校验防呆（/purchase/bom-gate）」、「采购比价与下单草稿」、「仓储库存与在途监控」
+   - 4. 项目域（对标 YS 项目云）：项目过程与里程碑看板、项目预算与结算分析、3D 装配 SOP 过关考
+   - 5. 生产制造与质量域（对标 YS 制造云）：生产排程与工单监控、车间报工与制造防呆、QA/QC 质量检验台账、设备后服务与调试记录
+   - 6. 财务与合规风控域（对标 YS 财务云）：综合经营分析与业财对账（/finance/analytics）、千万级大单 90 天现金流推演、核心指标唯一口径字典
+   - 7. 工程文控与密级知识域（内网非结构化资产）：NAS 七级文控与 30s 动态水印、小而专密级知识库 (WeKnora)
+   - 8. 应用平台与数据治理（对标 YS 应用平台）：用友数据同步中心（/platform/ys-sync）、ERP 数据校验与用户防呆中心、部门×角色权限赋权矩阵（/platform/rbac）、Web 服务 DNAT 与运维审计
+   - 9. FDE 实验室与孵化沙盒：数字员工与 FDE 任务台（/lab/fde-tasks）、个人散兵 AI 纳管与脱敏、新 Demo 孵化沙盒画廊（/lab/sandbox）
 
 2. 界面视觉与交互刚性约定：
    - 状态诚实透明（待建设明确置灰）：已投产（LIVE）与已拆独立（SPLIT）保持清晰高对比度与翠绿/蓝色状态标识；所有待建设（PLANNED）模块在左侧菜单、首页卡片与蓝图中必须明确标记为灰色「待建设」（浅灰文字、灰点、灰色虚线卡片），严禁伪造业务假数据混淆投产边界。
    - 双模式适配全员：支持顶部一键切换「极简员工模式」（一线员工大白话菜单名 + 顶部 3 步傻瓜式操作指引）与「专业管理模式」（完整 YS 业务域术语与治理视图），并支持「Web 门户 (15%) / 钉钉高频卡片 (85%)」及 8 类部门角色视角切换。
-   - 防乱排红线：任何未经双轨验收（≥80 分）的新想法或新原型一律先挂载至「8. FDE 实验室 → 新 Demo 孵化沙盒画廊」，严禁直接插入左侧 8 大正式业务域破坏导航整洁。`;
+   - 防乱排红线：任何未经双轨验收（≥80 分）的新想法或新原型一律先挂载至「9. FDE 实验室 → 新 Demo 孵化沙盒画廊」，严禁直接插入左侧 8 大正式业务域破坏导航整洁。`;
 
 export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
@@ -592,9 +593,124 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
     ],
   },
   {
+    id: "domain_engineering",
+    ysBadge: "方案 / 设计 / BOM",
+    title: "2. 工程技术域（方案/设计/BOM）",
+    items: [
+      {
+        id: "eng_intake",
+        title: "商机技术评审与立项单",
+        simpleTitle: "技术立项与缺项防呆",
+        icon: ClipboardCheck,
+        route: "/engineering/intake",
+        status: "LIVE",
+        erpTag: "CHECK",
+        priority: "P0",
+        roles: ["it_admin", "exec", "rd_eng", "sales", "project"],
+        imVisible: true,
+        desc: "结构化收口五大类工程技术输入（几何环境/合规认证/业主短名单/物料约束/质量交付），缺项自动拦截置为 BLOCKED_MISSING。",
+        steps: [
+          "按钉钉所属分组自动匹配业务赛道（EPC/储能-宁德/储能-非宁德）",
+          "录入五大类必填参数并执行前置缺项校验",
+          "审批通过后一键流转至技术方案与智能选型计算",
+        ],
+      },
+      {
+        id: "eng_selection_poc",
+        title: "技术方案与智能选型计算",
+        simpleTitle: "灭火剂计算与五维选型",
+        icon: Calculator,
+        route: "/engineering/selection-poc",
+        status: "SANDBOX",
+        erpTag: "OPT",
+        priority: "P0",
+        roles: ["it_admin", "exec", "rd_eng", "purchase", "project"],
+        imVisible: true,
+        desc: "纯 Python 确定性工程计算 + 第一层 0/1 合规一票否决 + 第二层 100 分五维打分（只读联动 PG16 用友库存），支持工程师 HITL 锁定快照。",
+        steps: [
+          "选择已通过技术评审的立项单执行确定性计算书与双层选型",
+          "对比 Top1 / Top2 五维打分与实时库存徽标并人工锁定",
+          "一键预览带库存状态 BOM 与积木式 SOP/ITP",
+        ],
+      },
+      {
+        id: "eng_cad",
+        title: "工程图纸协同与自动出图",
+        simpleTitle: "CAD 宏与 NAS 受控文控",
+        icon: Layers,
+        route: "/engineering/cad",
+        status: "PLANNED",
+        erpTag: "UNSTR",
+        priority: "P1",
+        roles: ["it_admin", "rd_eng", "project", "mfg_qa"],
+        imVisible: false,
+        desc: "承接锁定选型快照，对接中望 CAD 属性块图块宏参数化出图与群晖 NAS 七级受控文控。",
+        steps: [
+          "读取锁定选型快照驱动参数化图块宏",
+          "自动归档至群晖 NAS 受控区并叠加动态水印",
+          "出图后自动提取明细进入工程 BOM 审校硬闸口",
+        ],
+      },
+      {
+        id: "eng_bom_ecn",
+        title: "工程 BOM 审校与 ECN",
+        simpleTitle: "BOM 缺项/差异门禁",
+        icon: FileDiff,
+        route: "/engineering/bom-ecn",
+        status: "LIVE",
+        erpTag: "CHECK",
+        priority: "P0",
+        roles: ["it_admin", "exec", "rd_eng", "mfg_qa", "project"],
+        imVisible: true,
+        desc: "复用 MRP/BOM 差异、缺项与编码防呆能力，作为工程下发到采购域的前置硬闸口（不耦合采购比价/下单）。",
+        steps: [
+          "核查工程 BOM 缺码、停用料与结构差异",
+          "验证组在线签审冻结并留存整改轨迹",
+          "放行无异常 BOM 至下游采购域与制造域",
+        ],
+      },
+      {
+        id: "eng_sop_itp",
+        title: "工艺交底(SOP)与调试(ITP)",
+        simpleTitle: "积木式 SOP / ITP 清单",
+        icon: FileCheck2,
+        route: "/engineering/sop-itp",
+        status: "SANDBOX",
+        erpTag: "OPT",
+        priority: "P1",
+        roles: ["it_admin", "rd_eng", "mfg_qa", "project"],
+        imVisible: true,
+        desc: "基于锁定选型快照自动组装成套装配 SOP 与积木式调试 ITP（霍尼韦尔 12 项/西门子 11 项/探测器 2 项/手报 2 项），自动标注 W/H 点。",
+        steps: [
+          "选择锁定选型快照查看配套 SOP 工艺步骤",
+          "核验自动拼装的 ITP 检查项及 W/H 见证停工点",
+          "一键导出 UTF-8 BOM CSV 交付车间与现场调试",
+        ],
+      },
+      {
+        id: "eng_standards",
+        title: "标准规范与图块宏库",
+        simpleTitle: "L2 规范与打分权重中枢",
+        icon: BookMarked,
+        route: "/engineering/standards",
+        status: "LIVE",
+        erpTag: "GOV",
+        priority: "P0",
+        roles: ["it_admin", "exec", "rd_eng"],
+        imVisible: true,
+        desc: "承接钉钉“规范组 0 人”的虚拟规范中枢：统一维护 GB 50370/NFPA 2001 合规门禁、五维打分权重与 ITP/SOP 积木资产。",
+        steps: [
+          "浏览当前生效的 L2 合规门禁与五维打分权重",
+          "规范组/产品组/管理员在线调整规则并自动升版",
+          "即时生效于下游智能选型与 ITP 积木引擎",
+        ],
+      },
+    ],
+  },
+  {
     id: "domain_purchase",
     ysBadge: "YS 采购云 · 采购供应",
-    title: "2. 采购域（MRP 与毛利独立）",
+    title: "3. 采购域（MRP 与毛利独立）",
     items: [
       {
         id: "pur_mrp",
@@ -691,7 +807,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_project",
     ysBadge: "YS 项目云 · 过程/分析",
-    title: "3. 项目域（交付/现场）",
+    title: "4. 项目域（交付/现场）",
     items: [
       {
         id: "prj_process",
@@ -770,7 +886,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_mfg",
     ysBadge: "YS 制造云 · 生产/质量/后服务",
-    title: "4. 生产制造与质量域",
+    title: "5. 生产制造与质量域",
     items: [
       {
         id: "mfg_orders",
@@ -867,7 +983,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_finance",
     ysBadge: "YS 财务云 · 会计/风控",
-    title: "5. 财务与合规风控域",
+    title: "6. 财务与合规风控域",
     items: [
       {
         id: "fin_analytics",
@@ -928,7 +1044,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_assets",
     ysBadge: "非结构化资产 · 内网",
-    title: "6. 工程文控与密级知识域",
+    title: "7. 工程文控与密级知识域",
     items: [
       {
         id: "asset_nas",
@@ -997,7 +1113,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_platform",
     ysBadge: "YS 应用平台 · 治理/校验",
-    title: "7. 应用平台与数据治理",
+    title: "8. 应用平台与数据治理",
     items: [
       {
         id: "plat_sync",
@@ -1076,7 +1192,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_lab",
     ysBadge: "FDE 闭环 · 防乱排机制",
-    title: "8. FDE 实验室与孵化沙盒",
+    title: "9. FDE 实验室与孵化沙盒",
     items: [
       {
         id: "org_digital_employees",
@@ -1190,7 +1306,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_support",
-    title: "9. 需求与帮助",
+    title: "10. 需求与帮助",
     ysBadge: "全员反馈 · 使用手册",
     items: [
       {

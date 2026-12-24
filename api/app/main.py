@@ -13,6 +13,7 @@ from app.routers import (
     analytics,
     auth,
     cockpit,
+    engineering,
     fde,
     gross_margin,
     health,
@@ -84,3 +85,4 @@ app.include_router(requirements.router)
 app.include_router(roadmap.router)
 app.include_router(ai_hub.router)
 app.include_router(mrp_audit_router)
+app.include_router(engineering.router)

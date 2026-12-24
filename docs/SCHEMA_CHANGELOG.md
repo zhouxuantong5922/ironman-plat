@@ -1,6 +1,6 @@
 # 数据库表结构变更台账（SCHEMA_CHANGELOG）
 
-> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-24 05:44 UTC）。
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-24 09:13 UTC）。
 > 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
 
 ## 版本演进总览
@@ -16,6 +16,7 @@
 | 7 | `b8c9d0e1f2a3` | `a7b8c9d0e1f2` | roadmap_eval_and_ai_hub | `sys_platform_roadmap_items`, `sys_ai_provider_configs`, `sys_ai_audit_logs` | - |
 | 8 | `c9d0e1f2a3b4` | `b8c9d0e1f2a3` | Add sys_ai_chat_sessions and sys_ai_chat_messages for per-user AI history. | `sys_ai_chat_sessions`, `sys_ai_chat_messages` | - |
 | 9 | `d0e1f2a3b4c5` | `c9d0e1f2a3b4` | sync v4 night window, daytime/night qps limits, and configurable freeze grace days | - | +`sync_ys_settings.freeze_grace_days` |
+| 10 | `e1f2a3b4c5d6` | `d0e1f2a3b4c5` | engineering domain tables: intakes, selection snapshots, standard rules, and rbac group mappings | `eng_project_intakes`, `eng_selection_snapshots`, `eng_standard_rules`, `eng_rbac_group_mappings` | - |
 
 ## 发版前 DDL 干跑预览命令（不修改数据库）
 
