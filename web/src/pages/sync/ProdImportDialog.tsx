@@ -8,9 +8,11 @@ import {
   Play,
   PlugZap,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
+  clearLocalSyncDataApi,
   fetchProdImportStatusApi,
   type ProdImportStatusResponse,
   type ProdImportTestResponse,
@@ -59,6 +61,10 @@ export function ProdImportDialog({
     null,
   );
   const [starting, setStarting] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearNotice, setClearNotice] = useState<string | null>(null);
+  const [clearAllBefore, setClearAllBefore] = useState(true);
+  const [autoRefreshWide, setAutoRefreshWide] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [wasRunning, setWasRunning] = useState(false);
 
@@ -97,6 +103,7 @@ export function ProdImportDialog({
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
+    setClearNotice(null);
     setTestResult(null);
     void loadStatus(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -142,9 +149,12 @@ export function ProdImportDialog({
     }
     setStarting(true);
     setErrorMsg(null);
+    setClearNotice(null);
     try {
       await startProdImportApi({
         tables: selectedTables,
+        clear_all_before_import: clearAllBefore,
+        auto_refresh_wide_tables: autoRefreshWide,
         ...connPayload(),
       });
       setWasRunning(true);
@@ -153,6 +163,27 @@ export function ProdImportDialog({
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setStarting(false);
+    }
+  };
+
+  const handleClearLocalOnly = async () => {
+    const tgt = statusData?.target_summary ?? "本地开发库";
+    const ok = window.confirm(
+      `确认彻底清空本地目标库 (${tgt}) 的全部 YS 同步表与三大经营分析宽表吗？\n\n（仅作用于本地 127.0.0.1 测试库，绝不触碰生产源库）`,
+    );
+    if (!ok) return;
+    setClearing(true);
+    setErrorMsg(null);
+    setClearNotice(null);
+    try {
+      const res = await clearLocalSyncDataApi(true);
+      setClearNotice(res.message);
+      onImportCompleted?.();
+      await loadStatus(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -401,6 +432,43 @@ export function ProdImportDialog({
             </div>
           </div>
 
+          {/* 导入前清理与导入后重算选项 */}
+          <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 dark:border-border dark:bg-muted/20">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={clearAllBefore}
+                disabled={isRunning}
+                onChange={(e) => setClearAllBefore(e.target.checked)}
+                className="size-3.5 accent-blue-600"
+              />
+              <span className="font-medium text-slate-800 dark:text-foreground">
+                同步前先彻底清空本地 127.0.0.1 全部旧同步表（推荐，确保零残留脏数据）
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={autoRefreshWide}
+                disabled={isRunning}
+                onChange={(e) => setAutoRefreshWide(e.target.checked)}
+                className="size-3.5 accent-blue-600"
+              />
+              <span className="font-medium text-slate-800 dark:text-foreground">
+                同步完成后自动重算本地三大经营宽表（订单毛利 / 应收台账 / MRP 项目毛利）
+              </span>
+            </label>
+          </div>
+
+          {clearNotice && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/20 dark:text-emerald-300">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <CheckCircle2 className="size-4" />
+                {clearNotice}
+              </div>
+            </div>
+          )}
+
           {/* 实时导入进度 / 上次执行结果 */}
           {job && job.status !== "idle" && (
             <div
@@ -457,6 +525,12 @@ export function ProdImportDialog({
                 />
               </div>
 
+              {job.wide_tables_refresh && (
+                <div className="mt-2 text-[11px] font-medium text-emerald-800">
+                  ✓ {job.wide_tables_refresh.message}
+                </div>
+              )}
+
               {job.error_message && (
                 <div className="mt-2 text-[11px] text-red-700">
                   {job.error_message}
@@ -475,20 +549,37 @@ export function ProdImportDialog({
         </div>
 
         <DialogFooter className="flex flex-wrap items-center justify-between gap-2 sm:justify-between">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={testing || isRunning || loadingStatus}
-            onClick={() => void handleTest()}
-          >
-            {testing ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <PlugZap className="size-3.5" />
-            )}
-            {testing ? "测试连接中..." : "测试连接并查源库行数"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={testing || isRunning || clearing || loadingStatus}
+              onClick={() => void handleTest()}
+            >
+              {testing ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <PlugZap className="size-3.5" />
+              )}
+              {testing ? "测试连接中..." : "测试连接"}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={!statusData?.allowed || clearing || isRunning || starting}
+              onClick={() => void handleClearLocalOnly()}
+              title="仅清空本地 127.0.0.1 测试库同步数据与三大宽表"
+            >
+              {clearing ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="size-3.5" />
+              )}
+              {clearing ? "清空中..." : "仅清空本地同步数据"}
+            </Button>
+          </div>
 
           <div className="flex items-center gap-2">
             <Button
@@ -505,6 +596,7 @@ export function ProdImportDialog({
               disabled={
                 !statusData?.allowed ||
                 starting ||
+                clearing ||
                 isRunning ||
                 selectedTables.length === 0
               }
@@ -515,7 +607,11 @@ export function ProdImportDialog({
               ) : (
                 <Play className="size-3.5" />
               )}
-              {isRunning ? "正在导入..." : "开始手动导入 YS 数据"}
+              {isRunning
+                ? "正在同步生产数据..."
+                : clearAllBefore
+                  ? "清空并同步生产数据"
+                  : "开始同步生产数据"}
             </Button>
           </div>
         </DialogFooter>

@@ -22,3 +22,9 @@ __pycache__/
 scripts/migrate.env
 scripts/.migrate_state
 scripts/.dumps/
+
+# Docker 离线镜像包与备份（严禁上传 GitHub）
+*.tar
+*.tar.gz
+*.sha256
+backups/

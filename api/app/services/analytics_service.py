@@ -98,7 +98,7 @@ async def get_analytics_overview(
     )
     labor_rate = 0.08
 
-    # 1. 销售与毛利 KPI
+    # 1. 销售与毛利 KPI（在制品成本配比隔离）
     gm_row = (
         await db.execute(
             text(
@@ -109,7 +109,39 @@ async def get_analytics_overview(
                     COALESCE(SUM(realized_excl_tax_amt::double precision), 0) AS realized_rev,
                     COALESCE(SUM(CASE WHEN cost_basis <> 'missing' THEN order_excl_tax_amt::double precision ELSE 0 END), 0) AS costed_rev,
                     COALESCE(SUM(CASE WHEN cost_basis <> 'missing' THEN est_bom_mat_cost::double precision ELSE 0 END), 0) AS est_mat,
-                    COALESCE(SUM(act_mat_cost::double precision + act_outsource_fee::double precision + act_project_direct_fee::double precision), 0) AS act_cost
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN realized_excl_tax_amt > 0
+                                     AND (act_mat_cost + act_outsource_fee + act_project_direct_fee) > 0
+                                THEN realized_excl_tax_amt::double precision
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS t2_matched_rev,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN realized_excl_tax_amt > 0
+                                     AND (act_mat_cost + act_outsource_fee + act_project_direct_fee) > 0
+                                THEN (act_mat_cost::double precision + act_outsource_fee::double precision + act_project_direct_fee::double precision)
+                                     * LEAST(
+                                         1.0,
+                                         GREATEST(
+                                             0.0,
+                                             CASE
+                                                 WHEN order_excl_tax_amt > 0
+                                                 THEN realized_excl_tax_amt::double precision / order_excl_tax_amt::double precision
+                                                 ELSE 1.0
+                                             END
+                                         )
+                                     )
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS act_cost
                 FROM cockpit_order_gross_margins
                 WHERE {gm_where}
                 """
@@ -121,10 +153,11 @@ async def get_analytics_overview(
     order_rev = float(gm_row["order_rev"] or 0.0)
     realized_rev = float(gm_row["realized_rev"] or 0.0)
     costed_rev = float(gm_row["costed_rev"] or 0.0)
+    t2_matched_rev = float(gm_row["t2_matched_rev"] or 0.0)
     t0_pct = _pct(costed_rev - (float(gm_row["est_mat"] or 0.0) + costed_rev * labor_rate), costed_rev)
     t2_pct = _pct(
-        realized_rev - (float(gm_row["act_cost"] or 0.0) + realized_rev * labor_rate),
-        realized_rev,
+        t2_matched_rev - (float(gm_row["act_cost"] or 0.0) + t2_matched_rev * labor_rate),
+        t2_matched_rev,
     )
 
     # 2. 采购支出 KPI

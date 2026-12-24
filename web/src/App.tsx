@@ -26,6 +26,7 @@ import SandboxGalleryPage from "./pages/portal/SandboxGalleryPage";
 import DigitalEmployeesOrgPage from "./pages/digital-employees";
 import HelpDocsPage from "./pages/help";
 import AiHubPage from "./pages/ai-hub";
+import DataQualityPage from "./pages/data-quality";
 import RequirementsPage from "./pages/requirements";
 import RoadmapEvalPage from "./pages/roadmap";
 import SyncPage from "./pages/sync";
@@ -111,6 +112,10 @@ export default function App() {
                 <Route
                   path="platform/ys-sync/topology"
                   element={<SyncTopologyPage />}
+                />
+                <Route
+                  path="platform/data-quality"
+                  element={<DataQualityPage />}
                 />
                 <Route path="platform/rbac" element={<RbacMatrixPage />} />
 

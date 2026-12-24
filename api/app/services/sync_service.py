@@ -453,6 +453,8 @@ async def list_watermarks(
             last_error=r["last_error"],
             slice_capable=slice_capable,
             slice_range=slice_range,
+            isolated_count=isolated_cnt,
+            sync_category=registry_meta.sync_category,
         )
         items.append(
             SyncWatermarkItem(
@@ -631,7 +633,9 @@ async def ensure_control_plane_columns(db: AsyncSession) -> None:
                     ADD COLUMN IF NOT EXISTS freeze_grace_days INTEGER NOT NULL DEFAULT 7,
                     ADD COLUMN IF NOT EXISTS daytime_qps_limit INTEGER NOT NULL DEFAULT 2,
                     ADD COLUMN IF NOT EXISTS night_qps_limit INTEGER NOT NULL DEFAULT 5,
-                    ADD COLUMN IF NOT EXISTS night_reconcile_enabled BOOLEAN NOT NULL DEFAULT true
+                    ADD COLUMN IF NOT EXISTS night_reconcile_enabled BOOLEAN NOT NULL DEFAULT true,
+                    ADD COLUMN IF NOT EXISTS sync_time_scope_mode VARCHAR(24) NOT NULL DEFAULT 'all',
+                    ADD COLUMN IF NOT EXISTS sync_time_scope_value INTEGER NOT NULL DEFAULT 2026
                 """
             )
         )
@@ -681,6 +685,10 @@ def _map_settings(r: Any) -> SyncSettingsItem:
             True
             if r.get("night_reconcile_enabled") is None
             else bool(r.get("night_reconcile_enabled"))
+        ),
+        sync_time_scope_mode=str(r.get("sync_time_scope_mode") or "all"),
+        sync_time_scope_value=int(
+            2026 if r.get("sync_time_scope_value") is None else r.get("sync_time_scope_value")
         ),
     )
 
@@ -802,6 +810,8 @@ async def update_sync_settings(
             "daytime_qps_limit",
             "night_qps_limit",
             "night_reconcile_enabled",
+            "sync_time_scope_mode",
+            "sync_time_scope_value",
         ):
             val = getattr(payload, field_name)
             if val is not None:
@@ -825,11 +835,37 @@ async def list_sync_logs(
     status_filter: str | None = None,
     mode: str | None = None,
 ) -> tuple[list[SyncLogItem], PageMeta]:
+    # [YS_SYNC_V125_LOG_TITLES] 关联水位中文名称，并支持按中文名称或英文编码模糊筛选
+    from app.sync.table_registry import get_table_meta
+    from app.sync.ys_sync import UNIT_DOMAIN_GROUP_MAP
+
+    wm_title_rows = (
+        await db.execute(text("SELECT domain, domain_title FROM sync_ys_watermarks"))
+    ).mappings().all()
+    title_map: dict[str, str] = {}
+    for uk, (_, cn) in UNIT_DOMAIN_GROUP_MAP.items():
+        meta_title = (get_table_meta(uk).title or "").strip()
+        title_map[uk] = meta_title or cn or uk
+    for wr in wm_title_rows:
+        uk = str(wr["domain"])
+        wt = str(wr["domain_title"] or "").strip()
+        if wt and uk not in title_map:
+            title_map[uk] = wt
+
     clauses = ["1=1"]
     params: dict[str, Any] = {}
     if domain:
-        clauses.append("domain = :domain")
-        params["domain"] = domain
+        kw = domain.strip().lower()
+        matched_domains = [
+            uk for uk, cn in title_map.items() if kw in uk.lower() or kw in cn.lower()
+        ]
+        if matched_domains:
+            clauses.append("(domain = ANY(:matched_domains) OR LOWER(domain) LIKE :domain_like)")
+            params["matched_domains"] = matched_domains
+            params["domain_like"] = f"%{kw}%"
+        else:
+            clauses.append("LOWER(domain) LIKE :domain_like")
+            params["domain_like"] = f"%{kw}%"
     if status_filter:
         clauses.append("status = :status_filter")
         params["status_filter"] = status_filter
@@ -870,6 +906,7 @@ async def list_sync_logs(
             id=str(r["id"]),
             batch_no=str(r["batch_no"]),
             domain=str(r["domain"]),
+            domain_title=title_map.get(str(r["domain"]), str(r["domain"])),
             mode=str(r["mode"]),
             idempotency_key=str(r["idempotency_key"]),
             record_count=int(r["record_count"] or 0),
@@ -920,14 +957,20 @@ async def list_anomalies(
     severity: str | None = None,
     domain_group: str | None = None,
     unit_key: str | None = None,
+    rule_code: str | None = None,
+    owner_role: str | None = None,
+    owner_name: str | None = None,
     project_code: str | None = None,
     search: str | None = None,
 ) -> tuple[list[SyncAnomalyItem], PageMeta]:
     clauses = ["1=1"]
     params: dict[str, Any] = {}
     if status_filter and status_filter != "all":
-        clauses.append("status = :status_filter")
-        params["status_filter"] = status_filter
+        if status_filter == "unresolved":
+            clauses.append("status <> 'resolved'")
+        else:
+            clauses.append("status = :status_filter")
+            params["status_filter"] = status_filter
     if severity and severity != "all":
         clauses.append("severity = :severity")
         params["severity"] = severity
@@ -937,13 +980,30 @@ async def list_anomalies(
     if unit_key and unit_key != "all":
         clauses.append("unit_key = :unit_key")
         params["unit_key"] = unit_key
+    if rule_code and rule_code != "all":
+        clauses.append("rule_code = :rule_code")
+        params["rule_code"] = rule_code
+    if owner_role and owner_role != "all":
+        clauses.append("owner_role = :owner_role")
+        params["owner_role"] = owner_role
+    if owner_name and owner_name.strip():
+        if owner_name.strip() == "未指派责任人":
+            clauses.append(
+                "(COALESCE(TRIM(assignee_user_name), '') = '' AND COALESCE(TRIM(owner_name), '') = '')"
+            )
+        else:
+            clauses.append(
+                "(COALESCE(assignee_user_name, '') ILIKE :owner_kw OR COALESCE(owner_name, '') ILIKE :owner_kw)"
+            )
+            params["owner_kw"] = f"%{owner_name.strip()}%"
     if project_code:
         clauses.append("project_code = :project_code")
         params["project_code"] = project_code
     if search and search.strip():
         clauses.append(
             "(title ILIKE :kw OR detail ILIKE :kw OR COALESCE(doc_code, '') ILIKE :kw "
-            "OR COALESCE(project_code, '') ILIKE :kw)"
+            "OR COALESCE(project_code, '') ILIKE :kw OR COALESCE(owner_name, '') ILIKE :kw "
+            "OR COALESCE(assignee_user_name, '') ILIKE :kw)"
         )
         params["kw"] = f"%{search.strip()}%"
 
@@ -965,7 +1025,11 @@ async def list_anomalies(
                     f"""
                 SELECT * FROM sync_ys_anomalies
                 WHERE {where_sql}
-                ORDER BY detected_at DESC, id DESC
+                ORDER BY
+                    CASE status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END,
+                    CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                    updated_at DESC,
+                    id DESC
                 LIMIT :limit OFFSET :offset
                 """
                 ),

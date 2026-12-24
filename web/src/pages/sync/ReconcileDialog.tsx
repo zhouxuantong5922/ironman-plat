@@ -140,6 +140,17 @@ export function ReconcileDialog({
     });
   };
 
+  const allSamplesSelected =
+    samples.length > 0 && samples.every((s) => selectedIds.has(s.id));
+
+  const toggleSelectAll = () => {
+    if (allSamplesSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(samples.map((s) => s.id)));
+    }
+  };
+
   const handleExecute = async (mode: "soft" | "purge") => {
     if (!preview || executing) return;
     if (mode === "purge" && selectedIds.size === 0) {
@@ -163,7 +174,9 @@ export function ReconcileDialog({
           : {}),
       });
       setResult(res);
+      setSelectedIds(new Set());
       onChanged();
+      void previewUnitReconcileApi(unitKey, { remote_verify: remoteVerify }).then(setPreview).catch(() => undefined);
     } catch (err) {
       setExecuteError(
         err instanceof Error ? err.message : "对账清理执行失败",
@@ -294,7 +307,16 @@ export function ReconcileDialog({
                   <table className="w-full min-w-[760px] text-left text-[11px]">
                     <thead className="sticky top-0 border-b bg-background text-muted-foreground">
                       <tr>
-                        <th className="w-8 px-2 py-1.5 text-center" />
+                        <th className="w-8 px-2 py-1.5 text-center">
+                          <input
+                            type="checkbox"
+                            className="size-3.5 accent-primary"
+                            title="全选/取消全选当前抽样记录"
+                            checked={allSamplesSelected}
+                            disabled={samples.length === 0}
+                            onChange={toggleSelectAll}
+                          />
+                        </th>
                         <th className="px-2 py-1.5">分类</th>
                         <th className="px-2 py-1.5">单据号</th>
                         <th className="px-2 py-1.5">物料/项目</th>
@@ -308,9 +330,23 @@ export function ReconcileDialog({
                         <tr>
                           <td
                             colSpan={7}
-                            className="px-2 py-4 text-center text-muted-foreground"
+                            className="px-3 py-4 text-center text-muted-foreground"
                           >
-                            未发现异常记录
+                            {/* [YS_SYNC_V126_EMPTY_GUIDE] */}
+                            {preview?.remote_check?.status === "skipped" ? (
+                              <div className="space-y-1">
+                                <div className="font-medium text-foreground">
+                                  本地未发现无锚点孤单或历史重复行（当前未勾选远端 API 复核）
+                                </div>
+                                <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                                  若列表显示「待对账 / 本地多 N 行」，通常是「用友远端已删单」。请勾选上方
+                                  <strong>「调用远端 API 复核『远端已删单』」</strong>
+                                  后点击<strong>「重新预演」</strong>即可揪出并软删隔离；也可等待每晚 20:00 自动对账与满 7 天自动物理清理。
+                                </div>
+                              </div>
+                            ) : (
+                              "未发现异常记录"
+                            )}
                           </td>
                         </tr>
                       ) : (
@@ -378,7 +414,7 @@ export function ReconcileDialog({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
           <div className="text-[11px] text-muted-foreground">
             {preview
-              ? `Dry-Run 预演发现异常 ${totalAnomalies.toLocaleString("zh-CN")} 条（软删后立即从看板统计隐藏）`
+              ? `待处理异常 ${totalAnomalies.toLocaleString("zh-CN")} 条 · 已软删隔离池 ${(preview.soft_deleted_total ?? 0).toLocaleString("zh-CN")} 条（满 ${purgeDays} 天可清理 ${(preview.purgeable_now ?? 0).toLocaleString("zh-CN")} 条，每晚 20:00 后自动清理）`
               : "等待预演结果"}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -398,7 +434,7 @@ export function ReconcileDialog({
             <Button
               size="sm"
               variant="outline"
-              disabled={!preview || previewLoading || executing !== null || totalAnomalies === 0}
+              disabled={!preview || previewLoading || executing !== null || (selectedIds.size === 0 && (preview.soft_deleted_total ?? 0) === 0 && totalAnomalies === 0)}
               onClick={() => void handleExecute("purge")}
               title={
                 selectedIds.size > 0

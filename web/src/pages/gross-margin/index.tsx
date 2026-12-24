@@ -1,7 +1,9 @@
 import {
   AlertCircle,
   Building2,
+  Calculator,
   Calendar,
+  CheckCircle2,
   Download,
   Layers,
   RefreshCw,
@@ -16,6 +18,7 @@ import {
   type GmTimeGranularity,
   useGrossMarginOverviewQuery,
   useGrossMarginSelectionQuery,
+  useRefreshGrossMarginMutation,
 } from "../../api/gross-margin";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Button } from "#components/ui/button";
@@ -58,6 +61,11 @@ export default function GrossMarginPage() {
     [],
   );
   const [drillOrderNo, setDrillOrderNo] = useState<string | null>(null);
+  const [refreshFeedback, setRefreshFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+  const refreshWideMutation = useRefreshGrossMarginMutation();
 
   const numericLaborPct = useMemo(() => {
     const parsed = Number(laborPct);
@@ -210,6 +218,22 @@ export default function GrossMarginPage() {
     setPage(1);
   }, []);
 
+  const handleRefreshWideTable = useCallback(async () => {
+    setRefreshFeedback(null);
+    try {
+      const res = await refreshWideMutation.mutateAsync(numericLaborPct);
+      setRefreshFeedback({
+        type: "success",
+        text: `订单毛利宽表已重算完成：扫描销售明细 ${res.scannedSalesLines.toLocaleString("zh-CN")} 行，生成有效宽表 ${res.upsertedRows.toLocaleString("zh-CN")} 行（耗时 ${res.durationMs}ms）。`,
+      });
+    } catch (err) {
+      setRefreshFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "重算毛利宽表失败",
+      });
+    }
+  }, [numericLaborPct, refreshWideMutation]);
+
   return (
     <div className="flex flex-col gap-4">
       {/* 页面标题与操作区 */}
@@ -230,6 +254,19 @@ export default function GrossMarginPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="default"
+            size="sm"
+            disabled={refreshWideMutation.isPending}
+            onClick={() => void handleRefreshWideTable()}
+            title="从最新 YS 镜像表重算订单行级毛利宽表（单版本 BOM + 本位币收入 + WIP 成本配比隔离）"
+          >
+            <Calculator
+              className={`size-3.5 ${refreshWideMutation.isPending ? "animate-spin" : ""}`}
+              aria-hidden
+            />
+            {refreshWideMutation.isPending ? "重算宽表中…" : "重算毛利宽表"}
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -255,6 +292,22 @@ export default function GrossMarginPage() {
           </Button>
         </div>
       </div>
+
+      {refreshFeedback && (
+        <Alert
+          variant={refreshFeedback.type === "error" ? "destructive" : "default"}
+        >
+          {refreshFeedback.type === "error" ? (
+            <AlertCircle />
+          ) : (
+            <CheckCircle2 />
+          )}
+          <AlertTitle>
+            {refreshFeedback.type === "error" ? "毛利宽表重算失败" : "毛利宽表重算完成"}
+          </AlertTitle>
+          <AlertDescription>{refreshFeedback.text}</AlertDescription>
+        </Alert>
+      )}
 
       {/* 宽表就绪状态条 */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/30 px-3.5 py-2 text-xs">

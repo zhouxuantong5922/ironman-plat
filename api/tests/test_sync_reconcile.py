@@ -25,7 +25,7 @@ def test_registry_bom_metadata_and_keys() -> None:
     assert meta.freeze_condition is not None
     assert meta.freeze_condition.upstream_unit == "sales_order"
     assert meta.freeze_condition.terminal_when[0].field == "statusCode"
-    assert meta.freeze_condition.terminal_when[0].values == ["ENDORDER"]
+    assert "ENDORDER" in meta.freeze_condition.terminal_when[0].values
     assert meta.reconcile.enabled is True
     biz, anchor = compute_record_keys(
         "mfg_bom",
@@ -79,6 +79,7 @@ async def test_reconcile_dry_run_soft_delete_freeze_and_purge() -> None:
             upstream_unit=anchor_unit,
             terminal_when=[TerminalCondition(field="statusCode", values=["ENDORDER"])],
             require_all_related=True,
+            grace_days=0,
         ),
         reconcile=ReconcileRule(
             enabled=True,

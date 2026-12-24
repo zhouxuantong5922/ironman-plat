@@ -163,6 +163,14 @@ class SyncSettingsItem(SyncBaseModel):
     night_reconcile_enabled: bool = Field(
         default=True, description="夜间加速时段自动执行活跃单据终态冻结与对账"
     )
+    sync_time_scope_mode: str = Field(
+        default="all",
+        description="单据同步时间范围模式（all=全量历史 | since_year=指定年份及以后 | recent_months=滚动近N个月）",
+    )
+    sync_time_scope_value: int = Field(
+        default=2026,
+        description="时间范围参数（since_year 时为起始年份如 2026；recent_months 时为月数如 6/12）",
+    )
 
 
 class SyncSettingsUpdateRequest(SyncBaseModel):
@@ -183,6 +191,8 @@ class SyncSettingsUpdateRequest(SyncBaseModel):
     daytime_qps_limit: int | None = Field(default=None, ge=1, le=10)
     night_qps_limit: int | None = Field(default=None, ge=1, le=10)
     night_reconcile_enabled: bool | None = None
+    sync_time_scope_mode: Literal["all", "since_year", "recent_months"] | None = None
+    sync_time_scope_value: int | None = Field(default=None, ge=1, le=2100)
 
 
 class SyncSettingsResponse(SyncBaseModel):
@@ -200,6 +210,7 @@ class SyncLogItem(SyncBaseModel):
     id: str
     batch_no: str
     domain: str
+    domain_title: str = ""
     mode: str
     idempotency_key: str
     record_count: int
@@ -247,6 +258,107 @@ class SyncAnomalyPageResponse(SyncBaseModel):
 
 class SyncAnomalyResolveResponse(SyncBaseModel):
     data: SyncAnomalyItem
+
+
+class SyncAnomalyScanResponse(SyncBaseModel):
+    scanned_rules: int
+    active_anomalies: int
+    newly_created: int
+    still_in_progress: int = 0
+    auto_resolved: int
+    duration_ms: int
+    scanned_at: str
+    message: str
+
+
+class SyncAnomalySummaryKpis(SyncBaseModel):
+    total_count: int
+    open_count: int
+    in_progress_count: int
+    resolved_count: int
+    active_count: int
+    high_active_count: int
+    notified_active_count: int
+    resolution_rate_pct: float
+    notify_coverage_pct: float
+    last_updated_at: str | None = None
+
+
+class SyncAnomalyRoleProgress(SyncBaseModel):
+    owner_role: str
+    role_label: str
+    total: int
+    open: int
+    in_progress: int
+    resolved: int
+    notified: int = 0
+    resolution_rate_pct: float
+
+
+class SyncAnomalyRuleProgress(SyncBaseModel):
+    rule_code: str
+    rule_label: str
+    severity: str
+    owner_role: str
+    repair_guide: str
+    raw_export_supported: bool = False
+    total: int
+    open: int
+    in_progress: int
+    resolved: int
+    resolution_rate_pct: float
+
+
+class SyncAnomalyOwnerProgress(SyncBaseModel):
+    owner_name: str
+    owner_role: str
+    role_label: str
+    total: int
+    open: int
+    in_progress: int
+    resolved: int
+    resolution_rate_pct: float
+
+
+class SyncAnomalySummaryData(SyncBaseModel):
+    kpis: SyncAnomalySummaryKpis
+    by_role: list[SyncAnomalyRoleProgress] = Field(default_factory=list)
+    by_rule: list[SyncAnomalyRuleProgress] = Field(default_factory=list)
+    by_owner: list[SyncAnomalyOwnerProgress] = Field(default_factory=list)
+    mrp_gate: dict[str, Any] | None = None
+
+
+class SyncAnomalySummaryResponse(SyncBaseModel):
+    data: SyncAnomalySummaryData
+
+
+class SyncAnomalyUpdateRequest(SyncBaseModel):
+    status: Literal["open", "in_progress", "resolved"] | None = None
+    owner_role: str | None = None
+    assignee_user_name: str | None = None
+    mark_notified: bool | None = None
+
+
+class SyncAnomalyBatchUpdateRequest(SyncBaseModel):
+    ids: list[str] | None = None
+    owner_role: str | None = None
+    rule_code: str | None = None
+    owner_name: str | None = None
+    status: Literal["open", "in_progress", "resolved"] | None = None
+    assignee_user_name: str | None = None
+    mark_notified: bool = False
+
+
+class SyncAnomalyBatchUpdateResponse(SyncBaseModel):
+    updated_count: int
+    updated_at: str
+    message: str
+
+
+class SyncAnomalyDispatchNoticeResponse(SyncBaseModel):
+    matched_count: int
+    matched_ids: list[str] = Field(default_factory=list)
+    notice_text: str
 
 
 class SyncBackfillJobItem(SyncBaseModel):
@@ -692,6 +804,32 @@ class ProdImportConnRequest(SyncBaseModel):
 
 class ProdImportStartRequest(ProdImportConnRequest):
     tables: list[str] | None = None
+    clear_all_before_import: bool = True
+    auto_refresh_wide_tables: bool = True
+
+
+class LocalSyncClearRequest(SyncBaseModel):
+    include_wide_tables: bool = Field(
+        default=True,
+        description="是否同时清空本地三大经营分析宽表（毛利/应收/项目毛利），便于重算前洁净验证",
+    )
+
+
+class LocalSyncClearResponse(SyncBaseModel):
+    cleared: bool
+    target_summary: str
+    cleared_tables: list[str] = Field(default_factory=list)
+    message: str
+
+
+class WideTablesRefreshResponse(SyncBaseModel):
+    ok: bool = True
+    gross_margin_rows: int = 0
+    receivables_rows: int = 0
+    mrp_project_rows: int = 0
+    duration_ms: int = 0
+    refreshed_at: str
+    message: str
 
 
 class ProdImportTableMeta(SyncBaseModel):
@@ -708,6 +846,7 @@ class ProdImportJobInfo(SyncBaseModel):
     total_rows: int = 0
     per_table_counts: dict[str, int] = Field(default_factory=dict)
     skipped_tables: list[str] = Field(default_factory=list)
+    wide_tables_refresh: dict[str, Any] | None = None
     started_at: str | None = None
     finished_at: str | None = None
     elapsed_seconds: float = 0.0

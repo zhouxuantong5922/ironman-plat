@@ -16,6 +16,7 @@ from app.schemas.receivables import (
     ReceivablesLedgerDetailResponse,
     ReceivablesLedgerPageResponse,
     ReceivablesOverviewResponse,
+    ReceivablesRefreshResponse,
     ReceivablesRemindTemplateResponse,
     SortByField,
     SortOrder,
@@ -36,6 +37,19 @@ async def read_receivables_overview(
 ) -> ReceivablesOverviewResponse:
     data = await receivables_service.get_receivables_overview(db)
     return ReceivablesOverviewResponse(data=data)
+
+
+@router.post(
+    "/refresh",
+    response_model=ReceivablesRefreshResponse,
+    summary="手动触发应收账款催收台账重算（应收事项孙表去重+红字冲抵+保留催收跟进标记）",
+)
+async def refresh_receivables_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> ReceivablesRefreshResponse:
+    data = await receivables_service.refresh_receivables_ledgers(db)
+    return ReceivablesRefreshResponse(data=data)
 
 
 @router.get(

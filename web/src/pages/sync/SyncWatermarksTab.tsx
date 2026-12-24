@@ -25,6 +25,7 @@ import {
   type SyncStatusResponse,
   type SyncWatermarkItem,
   useTriggerSyncMutation,
+  useOvernightReportQuery,
   useWatermarksQuery,
 } from "../../api/sync";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
@@ -80,6 +81,7 @@ const fmtDuration = (seconds: number): string => {
   return `${m}:${String(s).padStart(2, "0")}`;
 };
 
+// [YS_SYNC_V126_TOOLTIPS_HANDBOOK] 各类标签鼠标悬浮指引（含义 + 如何校验 + 如何处理）
 const CATEGORY_LABELS: Record<string, string> = {
   anchor: "核心锚点",
   anchor_driven: "锚点驱动",
@@ -87,6 +89,55 @@ const CATEGORY_LABELS: Record<string, string> = {
   ledger: "流水/财务",
   legacy: "历史汇总",
 };
+
+const CATEGORY_TOOLTIPS: Record<string, string> = {
+  anchor:
+    "【核心锚点表】顶层源头单据（如销售订单、采购订单、请购单）。\n校验：本地有效行数应与用友远端总数基本一致。\n处理：缺行时点「触发同步」或「切片补采」；本地多行（待对账）时点「一键对账清理」并勾选「调用远端API复核」。",
+  anchor_driven:
+    "【锚点驱动表】依赖上游核心锚点（如 BOM 依赖销售订单）。\n校验：有效行 + 已隔离行 ≈ 远端全库总数即属健康。\n处理：系统会自动隔离无锚点历史孤单，无需反复全拉；若需清理隔离池，满 7 天每晚 20:00 自动物理清理。",
+  master_data:
+    "【基础主数据】组织/物料/客户/供应商/仓库等字典表。\n校验：看最近同步时间是否在 24h 内。\n处理：超 24h 时点顶部「补同步超24h」或行内「触发同步」刷新全量快照。",
+  ledger:
+    "【流水/财务表】应收/应付/收付款/总账凭证/存货结存。\n校验：核对 24h 新鲜度与同步运行日志中的完整结论。\n处理：存货结存如遇用友 999 无量有额报错，系统已自动二分隔离异常物料，按后端日志交财务在用友调账。",
+  legacy:
+    "【历史汇总表】一期遗留汇总域，默认隐藏且不参与自动同步。",
+};
+
+function buildDiffBadgeTooltip(wm: SyncWatermarkItem, diffState: string): string {
+  const isAnchorDriven = wm.sync_category === "anchor_driven";
+  if (diffState === "extra") {
+    return [
+      "【待对账：本地行数多于用友远端】",
+      "原因：用友端已删除/作废部分单据，或存在历史重复行。",
+      "如何校验：点击右侧「一键对账清理」，若本地无孤单/重复行，请务必勾选弹窗左上角「调用远端 API 复核『远端已删单』」后点「重新预演」。",
+      "如何处理：预演揪出异常后点「确认软删隔离」（或等待每晚 20:00 自动对账，软删满 7 天自动物理清理）。",
+    ].join("\n");
+  }
+  if (diffState === "missing") {
+    return isAnchorDriven
+      ? [
+          "【缺行（锚点驱动表）】",
+          "原因：该表依赖上游有效锚点，本地已主动过滤/隔离无锚点历史单据；或确有近期漏拉。",
+          "如何校验：先看「本地有效行 + 隔离行数」是否接近远端总量；再点「触发同步」核对是否有新增量。",
+          "如何处理：若增量拉取为 0 且差额全为无锚点历史行，无需重复全拉；如确有历史缺口可按月切片补采。",
+        ].join("\n")
+      : [
+          "【缺行（核心锚点/主数据表）】",
+          "原因：历史同步中断留有缺口，或用友端在早于水位游标的日期补录/修改了单据。",
+          "如何校验：点击右侧「触发同步」并在「同步运行日志」查看本次拉取与本地/远端对比结论。",
+          "如何处理：非切片表会自动转断点全量补扫；按月切片表可点「切片补采」补齐缺失月份；确认已扫全仍有接口口径差时点「确认首同步」锁定基线。",
+        ].join("\n");
+  }
+  if (diffState === "backfill_pending" || diffState === "backfill_queued" || diffState === "backfilling") {
+    return [
+      "【历史回填待续拉 / 进行中】",
+      "原因：首次历史回填尚未跑完，断点已自动保存。",
+      "如何校验：查看「进度与自动调度」列的当前页码/月份与预计剩余时间。",
+      "如何处理：夜间 18:00–08:00 窗口会自动加速续拉；白天如需立即补齐可点「触发同步」或「切片补采」。",
+    ].join("\n");
+  }
+  return wm.sync_hint || "点击右侧「触发同步」执行差异同步，并在「同步运行日志」查看完整结论。";
+}
 
 const CATEGORY_ORDER: Record<string, number> = {
   anchor: 0,
@@ -198,6 +249,8 @@ export function SyncWatermarksTab({
   } | null>(null);
 
   const triggerMutation = useTriggerSyncMutation();
+  const overnightQuery = useOvernightReportQuery();
+  const overnightReport = overnightQuery.data;
   const queryClient = useQueryClient();
   const isBatchRunning = batchProgress?.status === "running";
   const isBatchPaused = batchProgress?.status === "paused";
@@ -320,9 +373,12 @@ export function SyncWatermarksTab({
     });
   };
 
-  /** 服务端 diff 模式统一按差异状态选择：水位增量 / 断点续拉 / 全量对账，前端不再猜测模式 */
-  const computeSyncPayload = (): { mode: "diff"; background: true } => ({
-    mode: "diff",
+  // [YS_SYNC_V125_STALE_REFRESH] 快照类域（如 fin_inventory_cost）在补同步时自动走 full，避免被 diff 跳过
+  const computeSyncPayload = (
+    domain?: string,
+    forceFull = false,
+  ): { mode: "diff" | "full"; background: true } => ({
+    mode: forceFull || domain === "fin_inventory_cost" ? "full" : "diff",
     background: true,
   });
 
@@ -330,14 +386,17 @@ export function SyncWatermarksTab({
   const syncUnitUntilDone = async (
     item: SyncWatermarkItem,
     onProgressUpdate?: (progressMsg: string) => void,
+    options?: { forceFull?: boolean },
   ): Promise<string> => {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     let lastMsg = item.last_run_message ?? item.sync_hint ?? "";
+    let finalStatus = "";
+    let finalError = "";
     try {
       const res = await triggerMutation.mutateAsync({
         domain: item.domain,
-        payload: computeSyncPayload(),
+        payload: computeSyncPayload(item.domain, Boolean(options?.forceFull)),
         signal: controller.signal,
       });
       lastMsg = res.message;
@@ -369,6 +428,8 @@ export function SyncWatermarksTab({
             onProgressUpdate(progressMsg);
           }
           if (wm.last_run_message) lastMsg = wm.last_run_message;
+          finalStatus = wm.status;
+          finalError = wm.last_error ?? "";
           if (wm.status !== "running" && wm.status !== "queued") break;
         } catch (pollErr) {
           if (pollErr instanceof DOMException && pollErr.name === "AbortError") {
@@ -377,12 +438,16 @@ export function SyncWatermarksTab({
           // 忽略偶发轮询抖动，继续等待后台任务
         }
       }
+      if (finalStatus === "failed") {
+        throw new Error(finalError || lastMsg || `${item.domain_title} 同步失败`);
+      }
       return lastMsg;
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
       void queryClient.invalidateQueries({ queryKey: ["sync"] });
+      void queryClient.refetchQueries({ queryKey: ["sync", "overnight-report"] });
     }
   };
 
@@ -649,6 +714,12 @@ export function SyncWatermarksTab({
     if (mode === "selected") {
       setSelectedDomains(new Set());
     }
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["sync"] }),
+      queryClient.refetchQueries({ queryKey: ["sync", "overnight-report"] }),
+      queryClient.refetchQueries({ queryKey: ["sync", "watermarks"] }),
+      queryClient.refetchQueries({ queryKey: ["sync", "logs"] }),
+    ]);
   };
 
   const handleSyncSelected = () => {
@@ -713,18 +784,35 @@ export function SyncWatermarksTab({
         <Card size="sm">
           <CardHeader className="pb-1">
             <CardTitle className="text-xs font-medium text-muted-foreground">
-              历史回补任务 / 同步流水
+              24h 数据新鲜度 / 同步流水
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">
-              {summary?.backfill_jobs_count ?? 0}{" "}
-              <span className="text-sm font-normal text-muted-foreground">
-                / {(summary?.logs_count ?? 0).toLocaleString("zh-CN")} 条日志
+            <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+              {overnightReport
+                ? `${overnightReport.freshness.within_24h}/${overnightReport.total_active_units}`
+                : "—"}
+              <span className="ml-1.5 text-sm font-normal text-muted-foreground">
+                ({overnightReport?.freshness.freshness_24h_pct ?? 0}%)
               </span>
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              组织成员映射 {summary?.org_members_count ?? 0} 人
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              ≤8h: {overnightReport?.freshness.within_8h ?? 0} · 8-16h:{" "}
+              {overnightReport?.freshness.h8_to_16h ?? 0} · 16-24h:{" "}
+              {overnightReport?.freshness.h16_to_24h ?? 0} · &gt;24h:{" "}
+              <span
+                className={
+                  (overnightReport?.freshness.over_24h_count ?? 0) > 0
+                    ? "font-semibold text-rose-600"
+                    : ""
+                }
+              >
+                {overnightReport?.freshness.over_24h_count ?? 0}
+              </span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
+              累计日志 {(summary?.logs_count ?? 0).toLocaleString("zh-CN")} 条 · 手工回补{" "}
+              {summary?.backfill_jobs_count ?? 0} 次
             </p>
           </CardContent>
         </Card>
@@ -750,24 +838,163 @@ export function SyncWatermarksTab({
         </Card>
       </div>
 
-      {/* 数据一致性与驾驶舱可用性确认横幅 */}
-      <Alert variant={diffCount === 0 ? "default" : "default"} className={diffCount === 0 ? "border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30" : "border-amber-300 bg-amber-50/60 dark:border-amber-800 dark:bg-amber-950/25"}>
-        {diffCount === 0 ? (
-          <CheckCircle2 className="size-4 text-emerald-600" />
-        ) : (
-          <AlertCircle className="size-4 text-amber-600" />
+      {/* [YS_SYNC_V126_COMPACT_DUAL_BANNER] 紧凑左右并排：左=昨夜晨报核心指标，右=镜像一致性与折叠运维速查 */}
+      <div className="grid gap-2.5 lg:grid-cols-2">
+        {overnightReport && (
+          <div
+            className={`rounded-xl border px-3 py-2 text-xs ${
+              overnightReport.needs_manual_action
+                ? "border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/25"
+                : "border-emerald-300 bg-emerald-50/60 dark:border-emerald-800 dark:bg-emerald-950/25"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                {overnightReport.needs_manual_action ? (
+                  <AlertCircle className="size-3.5 text-amber-600" />
+                ) : (
+                  <CheckCircle2 className="size-3.5 text-emerald-600" />
+                )}
+                <span>昨夜晨报</span>
+                <Badge
+                  variant="outline"
+                  data-size="sm"
+                  className={
+                    overnightReport.needs_manual_action
+                      ? "border-amber-500 text-[10px] text-amber-700"
+                      : "border-emerald-500 text-[10px] text-emerald-700"
+                  }
+                >
+                  {overnightReport.needs_manual_action ? "需关注" : "无需干预"}
+                </Badge>
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  {overnightReport.overnight.synced_units_count}/{overnightReport.total_active_units} 表 · 软删{" "}
+                  <strong className="text-foreground">{overnightReport.reconcile_24h.soft_deleted_rows}</strong> · 清理{" "}
+                  <strong className="text-foreground">{overnightReport.reconcile_24h.purged_rows}</strong>
+                </span>
+              </div>
+              {overnightReport.freshness.stale_over_24h.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={isBatchRunning}
+                  onClick={() => {
+                    const itemByDomain = new Map(allItems.map((it) => [it.domain, it]));
+                    const targets: SyncWatermarkItem[] = overnightReport.freshness.stale_over_24h.map(
+                      (u) =>
+                        itemByDomain.get(u.unit_key) ?? {
+                          id: `wm-${u.unit_key}`,
+                          domain: u.unit_key,
+                          domain_title: u.title,
+                          sync_mode: "live",
+                          cursor: null,
+                          last_synced_at: u.last_synced_at,
+                          status: u.status,
+                          record_count: 0,
+                          remote_total: null,
+                          last_error: null,
+                          created_at: "",
+                          updated_at: "",
+                        },
+                    );
+                    if (targets.length > 0) {
+                      void runBatchSync(targets, "selected");
+                    }
+                  }}
+                >
+                  <Play className="size-3" />
+                  补同步超24h ({overnightReport.freshness.stale_over_24h.length})
+                </Button>
+              )}
+            </div>
+            <details className="mt-1 text-[11px] text-muted-foreground">
+              <summary className="cursor-pointer select-none hover:text-foreground">
+                {overnightReport.manual_action_summary} · 展开明细（超24h:{" "}
+                {overnightReport.freshness.stale_over_24h.length} / 未跑:{" "}
+                {overnightReport.overnight.missed_units.length} / 隔离池:{" "}
+                {overnightReport.reconcile_24h.soft_pool_total.toLocaleString("zh-CN")}）
+              </summary>
+              <div className="mt-1.5 space-y-1 border-t pt-1.5">
+                <div>
+                  窗口：{overnightReport.window_label} · 写入{" "}
+                  {overnightReport.overnight.rows_written.toLocaleString("zh-CN")} 行
+                </div>
+                {overnightReport.freshness.stale_over_24h.length > 0 && (
+                  <div>
+                    <span className="font-medium text-rose-600">超过 24h 未更新：</span>
+                    {overnightReport.freshness.stale_over_24h
+                      .map((u) =>
+                        u.hours_ago != null
+                          ? `${u.title}(${u.hours_ago}h前)`
+                          : `${u.title}(从未同步)`,
+                      )
+                      .join("、")}
+                  </div>
+                )}
+                {overnightReport.overnight.missed_units.length > 0 && (
+                  <div>
+                    <span className="font-medium text-amber-700">昨夜窗口未同步：</span>
+                    {overnightReport.overnight.missed_units.map((u) => u.title).join("、")}
+                  </div>
+                )}
+                {overnightReport.reconcile_24h.manual_review_alerts.length > 0 && (
+                  <div>
+                    <span className="font-medium text-rose-600">对账熔断待复核：</span>
+                    {overnightReport.reconcile_24h.manual_review_alerts.join("；")}
+                  </div>
+                )}
+              </div>
+            </details>
+          </div>
         )}
-        <AlertTitle className="text-xs font-semibold">
-          {diffCount === 0
-            ? "镜像一致性确认：全部已配置业务表均已与用友远端对齐（可用于驾驶舱与看板汇总）"
-            : `镜像一致性确认：当前共 ${allItems.length - diffCount} 张表已对齐，仍有 ${diffCount} 张表存在待同步或口径差异`}
-        </AlertTitle>
-        <AlertDescription className="text-xs text-muted-foreground">
-          {diffCount === 0
-            ? "所有有效单据均已排除模拟数据与已软删单据，各驾驶舱、毛利、应收及比价看板统计口径一致。"
-            : "点击下方「仅同步差异」将统一转入后台任务：未回填表从断点/按月切片续拉，缺行表先水位增量再自动补扫，全程全局限速并展示进度与预计剩余时间。"}
-        </AlertDescription>
-      </Alert>
+
+        <div
+          className={`rounded-xl border px-3 py-2 text-xs ${
+            diffCount === 0
+              ? "border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30"
+              : "border-amber-300 bg-amber-50/60 dark:border-amber-800 dark:bg-amber-950/25"
+          } ${overnightReport ? "" : "lg:col-span-2"}`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
+              {diffCount === 0 ? (
+                <CheckCircle2 className="size-3.5 text-emerald-600" />
+              ) : (
+                <AlertCircle className="size-3.5 text-amber-600" />
+              )}
+              <span>
+                {diffCount === 0
+                  ? `镜像已对齐（全部 ${allItems.length} 张表口径一致）`
+                  : `镜像一致性：已对齐 ${allItems.length - diffCount} 张 · 待处理 ${diffCount} 张`}
+              </span>
+            </div>
+            <span className="text-[11px] text-muted-foreground">悬浮下方标签看处理方式</span>
+          </div>
+          <details className="mt-1 text-[11px] text-muted-foreground">
+            <summary className="cursor-pointer select-none hover:text-foreground">
+              📘 展开数据治理与异常处理速查（缺行 / 待对账 / 存货999 / 时间范围 / 24h校验）
+            </summary>
+            <div className="mt-1.5 space-y-1.5 border-t pt-1.5 leading-relaxed">
+              <div>
+                <strong className="text-foreground">1. 缺行：</strong>
+                锚点驱动表（如 BOM）看「有效行 + 隔离行 ≈ 远端」即正常过滤；核心锚点表点「触发同步」或「切片补采」，扫全仍有口径差可点「确认首同步」。
+              </div>
+              <div>
+                <strong className="text-foreground">2. 待对账（点开无记录）：</strong>
+                顶层表多出行属「用友远端已删单」，勾选弹窗左上角<strong>「调用远端 API 复核」</strong>后点「重新预演」即可软删隔离，或等晚 20:00 自动对账。
+              </div>
+              <div>
+                <strong className="text-foreground">3. 存货结存 [999] 无量有额：</strong>
+                系统已自动二分隔离异常物料保障其余落库，按后端日志交财务在用友存货核算做金额调整单调平。
+              </div>
+              <div>
+                <strong className="text-foreground">4. 时间范围控制：</strong>
+                在「双时段策略、回补与日志 → 全局同步配置」可设仅同步 2026+ 年份或近 6/12 个月单据（主数据自动豁免）。
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
 
       {/* 批量 / 一键全同步实时进度提示卡片 */}
       {batchProgress && (
@@ -1254,7 +1481,8 @@ export function SyncWatermarksTab({
                               <Badge
                                 variant="outline"
                                 data-size="sm"
-                                className="border-amber-400 bg-amber-100/80 text-[10px] text-amber-800 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-300"
+                                title={buildDiffBadgeTooltip(wm, diffState)}
+                                className="cursor-help border-amber-400 bg-amber-100/80 text-[10px] text-amber-800 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-300"
                               >
                                 {pendingBadgeLabel}
                               </Badge>
@@ -1263,8 +1491,12 @@ export function SyncWatermarksTab({
                           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] font-normal text-muted-foreground">
                             {/* // [YS_SYNC_UPGRADE_V2] */}
                             <span
-                              className={`rounded border px-1 py-0.5 ${CATEGORY_BADGE_TONES[wm.sync_category ?? "master_data"] ?? CATEGORY_BADGE_TONES.master_data}`}
-                              title={wm.dependency_hint || "Table Sync Registry 分类"}
+                              className={`cursor-help rounded border px-1 py-0.5 ${CATEGORY_BADGE_TONES[wm.sync_category ?? "master_data"] ?? CATEGORY_BADGE_TONES.master_data}`}
+                              title={
+                                CATEGORY_TOOLTIPS[wm.sync_category ?? "master_data"] ||
+                                wm.dependency_hint ||
+                                "Table Sync Registry 分类"
+                              }
                             >
                               {CATEGORY_LABELS[wm.sync_category ?? "master_data"] ?? wm.sync_category}
                             </span>
@@ -1293,12 +1525,18 @@ export function SyncWatermarksTab({
                               </span>
                             )}
                             {(wm.isolated_count ?? 0) > 0 && (
-                              <span className="text-rose-600 dark:text-rose-400">
+                              <span
+                                className="cursor-help text-rose-600 underline decoration-dotted dark:text-rose-400"
+                                title="【已软删隔离池】无上游锚点孤单/远端已删单/重复行，已从看板统计隐藏；满 7 天后每晚 20:00 自动物理清理，也可点「一键对账清理」提前处理。"
+                              >
                                 隔离 {wm.isolated_count}
                               </span>
                             )}
                             {(wm.frozen_count ?? 0) > 0 && (
-                              <span className="text-sky-600 dark:text-sky-400">
+                              <span
+                                className="cursor-help text-sky-600 underline decoration-dotted dark:text-sky-400"
+                                title="【已终态冻结】上游单据已关闭/结案满缓冲期，已冻结不再重复拉取以节省夜间 QPS 带宽。"
+                              >
                                 冻结 {wm.frozen_count}
                               </span>
                             )}

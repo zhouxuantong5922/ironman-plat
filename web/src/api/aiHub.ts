@@ -82,6 +82,7 @@ export interface AiProviderTestResponse {
 
 export interface AiChatResponse {
   readonly reply: string;
+  readonly reasoning_text?: string | null;
   readonly scene: AiScene;
   readonly data_zone: string;
   readonly provider_key: string;
@@ -209,24 +210,124 @@ export async function parseAiAttachmentApi(payload: {
   return parseJson<ParsedFileResponse>(res);
 }
 
-export async function sendAiChatApi(payload: {
+export interface AiChatPayload {
   question: string;
   scene: AiScene;
   provider_key: AiProviderKey;
   model_override?: string;
   allow_external_summary?: boolean;
   allow_web_search?: boolean;
+  enable_thinking?: boolean;
   selected_tools?: string[];
   selected_kbs?: string[];
   session_id?: string | null;
   attachments?: AiAttachmentPayload[];
-}): Promise<AiChatResponse> {
+}
+
+export interface AiChatStreamInit {
+  readonly scene: AiScene;
+  readonly data_zone: string;
+  readonly provider_key: string;
+  readonly model_name: string;
+  readonly firewall_note: string | null;
+  readonly tools_used: readonly string[];
+  readonly citations: readonly { readonly doc: string; readonly summary: string }[];
+  readonly tables: readonly BizDataTable[];
+}
+
+export async function sendAiChatApi(payload: AiChatPayload): Promise<AiChatResponse> {
   const res = await authFetch("/api/ai-hub/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   return parseJson<AiChatResponse>(res);
+}
+
+export async function sendAiChatStreamApi(
+  payload: AiChatPayload,
+  handlers: {
+    onInit?: (init: AiChatStreamInit) => void;
+    onReasoning?: (text: string) => void;
+    onDelta?: (text: string) => void;
+    onDone?: (res: AiChatResponse) => void;
+  },
+): Promise<AiChatResponse> {
+  const res = await authFetch("/api/ai-hub/chat/stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(
+      (errData as { detail?: string }).detail || `请求失败 (${res.status})`,
+    );
+  }
+
+  if (!res.body) {
+    throw new Error("浏览器未返回可读流，请升级浏览器或稍后重试");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalResponse: AiChatResponse | null = null;
+
+  const flushBlock = (rawBlock: string) => {
+    const lines = rawBlock.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const ln of lines) {
+      if (ln.startsWith("event:")) {
+        eventName = ln.slice(6).trim();
+      } else if (ln.startsWith("data:")) {
+        dataLines.push(ln.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawJson = dataLines.join("\n");
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (eventName === "init") {
+      handlers.onInit?.(parsed as unknown as AiChatStreamInit);
+    } else if (eventName === "reasoning") {
+      const t = typeof parsed.text === "string" ? parsed.text : "";
+      if (t) handlers.onReasoning?.(t);
+    } else if (eventName === "delta") {
+      const t = typeof parsed.text === "string" ? parsed.text : "";
+      if (t) handlers.onDelta?.(t);
+    } else if (eventName === "done") {
+      finalResponse = parsed as unknown as AiChatResponse;
+      handlers.onDone?.(finalResponse);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? "";
+    for (const block of parts) {
+      if (block.trim()) flushBlock(block);
+    }
+  }
+  if (buffer.trim()) {
+    flushBlock(buffer);
+  }
+  if (!finalResponse) {
+    throw new Error("流式连接提前中断，未收到完整结束信号");
+  }
+  return finalResponse;
 }
 
 export async function fetchAiSessionsApi(

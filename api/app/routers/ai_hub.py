@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,6 +50,7 @@ class AiChatRequest(BaseModel):
     model_override: str | None = Field(default=None, max_length=128)
     allow_external_summary: bool = False
     allow_web_search: bool = False
+    enable_thinking: bool = False
     selected_tools: list[str] | None = None
     selected_kbs: list[str] | None = None
     session_id: str | None = Field(default=None, max_length=64)
@@ -79,12 +81,8 @@ async def patch_provider(
     return await ai_hub_service.update_provider_config(
         db,
         provider_key,
-        mode=body.mode,
-        base_url=body.base_url,
-        default_model=body.default_model,
-        api_key=body.api_key,
-        enabled=body.enabled,
-        updated_by=actor,
+        body.model_dump(exclude_none=True),
+        actor,
     )
 
 
@@ -177,11 +175,44 @@ async def ai_chat(
         model_override=body.model_override,
         allow_external_summary=body.allow_external_summary,
         allow_web_search=body.allow_web_search,
+        enable_thinking=body.enable_thinking,
         selected_tools=body.selected_tools,
         selected_kbs=body.selected_kbs,
         session_id=body.session_id,
         attachments=[a.model_dump() for a in body.attachments] if body.attachments else None,
         user=user,
+    )
+
+
+@router.post("/chat/stream", summary="统一 AI 问答 SSE 流式输出（支持显式关闭/开启深度思考）")
+async def ai_chat_stream(
+    body: AiChatRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> StreamingResponse:
+    event_gen = ai_hub_service.stream_ai_chat(
+        db,
+        question=body.question,
+        scene=body.scene,
+        provider_key=body.provider_key,
+        model_override=body.model_override,
+        allow_external_summary=body.allow_external_summary,
+        allow_web_search=body.allow_web_search,
+        enable_thinking=body.enable_thinking,
+        selected_tools=body.selected_tools,
+        selected_kbs=body.selected_kbs,
+        session_id=body.session_id,
+        attachments=[a.model_dump() for a in body.attachments] if body.attachments else None,
+        user=user,
+    )
+    return StreamingResponse(
+        event_gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

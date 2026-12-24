@@ -53,6 +53,8 @@ export function SyncConfigTab() {
   const [daytimeQpsLimit, setDaytimeQpsLimit] = useState("2");
   const [nightQpsLimit, setNightQpsLimit] = useState("5");
   const [nightReconcileEnabled, setNightReconcileEnabled] = useState(true);
+  const [syncTimeScopeMode, setSyncTimeScopeMode] = useState<"all" | "since_year" | "recent_months">("all");
+  const [syncTimeScopeValue, setSyncTimeScopeValue] = useState("2026");
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -83,6 +85,9 @@ export function SyncConfigTab() {
     setDaytimeQpsLimit(String(s.daytime_qps_limit ?? 2));
     setNightQpsLimit(String(s.night_qps_limit ?? 5));
     setNightReconcileEnabled(s.night_reconcile_enabled ?? true);
+    const sm = s.sync_time_scope_mode;
+    setSyncTimeScopeMode(sm === "since_year" || sm === "recent_months" ? sm : "all");
+    setSyncTimeScopeValue(String(s.sync_time_scope_value ?? 2026));
   }, [s]);
 
   const handleSaveSettings = async () => {
@@ -108,6 +113,8 @@ export function SyncConfigTab() {
         daytime_qps_limit: Math.min(10, Math.max(1, Number(daytimeQpsLimit) || 2)),
         night_qps_limit: Math.min(10, Math.max(1, Number(nightQpsLimit) || 5)),
         night_reconcile_enabled: nightReconcileEnabled,
+        sync_time_scope_mode: syncTimeScopeMode,
+        sync_time_scope_value: Math.max(1, Number(syncTimeScopeValue) || (syncTimeScopeMode === "recent_months" ? 12 : 2026)),
       });
       setFeedback({
         type: "success",
@@ -416,6 +423,60 @@ export function SyncConfigTab() {
                   onCheckedChange={setNightReconcileEnabled}
                 />
               </div>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-muted-foreground">
+                  单据同步时间范围（主数据自动豁免）
+                </span>
+                <select
+                  className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+                  value={syncTimeScopeMode}
+                  onChange={(e) => {
+                    const next = e.target.value as "all" | "since_year" | "recent_months";
+                    setSyncTimeScopeMode(next);
+                    if (next === "since_year" && Number(syncTimeScopeValue) < 2000) {
+                      setSyncTimeScopeValue("2026");
+                    } else if (next === "recent_months" && Number(syncTimeScopeValue) > 120) {
+                      setSyncTimeScopeValue("12");
+                    }
+                  }}
+                >
+                  <option value="all">全量历史（不限年份/月份）</option>
+                  <option value="since_year">按起始年份（如仅同步 2026 年及以后）</option>
+                  <option value="recent_months">按滚动近 N 个月（如近 6 / 12 个月）</option>
+                </select>
+              </label>
+
+              {syncTimeScopeMode !== "all" && (
+                <label className="flex flex-col gap-1">
+                  <span className="text-muted-foreground">
+                    {syncTimeScopeMode === "since_year"
+                      ? "同步起始年份（更早年份不再拉取更新）"
+                      : "同步近 N 个月（常用：6 或 12）"}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="number"
+                      min={syncTimeScopeMode === "since_year" ? 2020 : 1}
+                      max={syncTimeScopeMode === "since_year" ? 2035 : 60}
+                      className="h-8 text-xs"
+                      value={syncTimeScopeValue}
+                      onChange={(e) => setSyncTimeScopeValue(e.target.value)}
+                    />
+                    {syncTimeScopeMode === "since_year" ? (
+                      <>
+                        <Button type="button" size="xs" variant="outline" onClick={() => setSyncTimeScopeValue("2026")}>2026+</Button>
+                        <Button type="button" size="xs" variant="outline" onClick={() => setSyncTimeScopeValue("2025")}>2025+</Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button type="button" size="xs" variant="outline" onClick={() => setSyncTimeScopeValue("6")}>近6月</Button>
+                        <Button type="button" size="xs" variant="outline" onClick={() => setSyncTimeScopeValue("12")}>近12月</Button>
+                      </>
+                    )}
+                  </div>
+                </label>
+              )}
             </div>
           )}
         </CardContent>

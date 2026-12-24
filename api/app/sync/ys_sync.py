@@ -152,6 +152,8 @@ def compute_watermark_diff(
     last_error: str | None = None,
     slice_capable: bool = False,
     slice_range: tuple[str, str] | None = None,
+    isolated_count: int = 0,
+    sync_category: str = "",
 ) -> dict[str, Any]:
     """生成服务端统一差异口径，供前端展示并决定同步动作，避免仅按本地/远端行数误判。"""
     supported = is_live_supported(domain)
@@ -274,6 +276,23 @@ def compute_watermark_diff(
             "diff_state": "aligned",
             "diff_rows": 0,
             "sync_hint": "本地有效行数已与远端总量对齐",
+        }
+    # [YS_SYNC_V126_ANCHOR_DIFF] 锚点驱动表（如 BOM）主动软删隔离了无锚点孤单，
+    # 若 有效行 + 已隔离行 >= 远端总量，说明业务口径已对齐，不再误报「缺行」
+    if (
+        record_count < remote_total
+        and sync_category == "anchor_driven"
+        and isolated_count > 0
+        and (record_count + isolated_count) >= remote_total
+    ):
+        return {
+            **base,
+            "diff_state": "aligned",
+            "diff_rows": 0,
+            "sync_hint": (
+                f"锚点驱动表已对齐：本地有效 {record_count} 行 + 已隔离孤单 {isolated_count} 行"
+                f"（远端全库 {remote_total} 行，差额为已隔离无锚点历史行，无需重复全拉）"
+            ),
         }
     if record_count < remote_total:
         missing = remote_total - record_count
@@ -759,6 +778,230 @@ def to_cst_str(dt_utc: datetime) -> str:
     return (dt_utc + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _pick_first_float(obj: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for k in keys:
+        v = _opt_float(obj.get(k))
+        if v is not None:
+            return v
+    return None
+
+
+def _normalize_doc_date_val(raw_val: Any) -> str | None:
+    if raw_val is None or isinstance(raw_val, (bool, dict, list)):
+        return None
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    if s.isdigit() and len(s) == 13:
+        try:
+            ms = int(s)
+            dt_cst = datetime.fromtimestamp(ms / 1000.0, tz=UTC).replace(tzinfo=None) + timedelta(
+                hours=8
+            )
+            return dt_cst.strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            pass
+    return s[:32]
+
+
+def _extract_normalized_fields(
+    domain: str, style: str, item: dict[str, Any]
+) -> tuple[str | None, str | None, float, float]:
+    """按各业务单元真实 JSON 路径提取本位币金额 (CNY)、明细数量、单据日期与项目号。"""
+    # 1. 单据日期
+    if style == "voucher_pager" or domain == "fin_gl_voucher":
+        head = item.get("head") if isinstance(item.get("head"), dict) else {}
+        raw_dt = (
+            head.get("businessDate")
+            or head.get("maketime")
+            or head.get("auditTime")
+            or head.get("periodUnion")
+            or item.get("vouchdate")
+        )
+    elif domain in ("fin_collection", "fin_payment"):
+        raw_dt = (
+            item.get("billDate")
+            or item.get("vouchdate")
+            or item.get("auditTime")
+            or item.get("createTime")
+        )
+    elif domain in ("fin_ar_event", "fin_ap_event"):
+        raw_dt = (
+            item.get("accDate")
+            or item.get("srcBillDate")
+            or item.get("vouchdate")
+            or item.get("createTime")
+        )
+    else:
+        raw_dt = (
+            item.get("vouchdate")
+            or item.get("docDate")
+            or item.get("billDate")
+            or item.get("accDate")
+            or item.get("auditTime")
+            or item.get("createTime")
+        )
+    doc_date_val = _normalize_doc_date_val(raw_dt)
+
+    # 2. 项目号（含销售/发票表体自定义项 TR20 与采购发票明细项目号）
+    odc = item.get("orderDefineCharacter") if isinstance(item.get("orderDefineCharacter"), dict) else {}
+    inv_det = item.get("saleInvoiceDetails") if isinstance(item.get("saleInvoiceDetails"), dict) else {}
+    sidc = (
+        item.get("saleInvoiceDefineCharacter")
+        if isinstance(item.get("saleInvoiceDefineCharacter"), dict)
+        else {}
+    )
+    prj_candidates = (
+        item.get("project_code"),
+        item.get("projectCode"),
+        item.get("projectId_code"),
+        item.get("purchaseOrders_project_code"),
+        item.get("purInvoices_project_code"),
+        item.get("saleInvoiceDetails_projectCode"),
+        inv_det.get("projectCode"),
+        item.get("bodyItem_project_code"),
+        item.get("OrderProduct_projectCode"),
+        item.get("orderDefineCharacter__TR20"),
+        odc.get("TR20"),
+        item.get("saleInvoiceDefineCharacter__TR20"),
+        sidc.get("TR20"),
+        item.get("wbsCode"),
+        item.get("OrderProduct_wbsCode"),
+    )
+    project_val: str | None = None
+    for cand in prj_candidates:
+        if cand is not None and not isinstance(cand, (dict, list)):
+            cs = str(cand).strip()
+            if cs:
+                project_val = cs[:128]
+                break
+
+    # 3. 数量 (qty)
+    if domain == "scm_purchase_order":
+        qty_opt = _pick_first_float(
+            item, ("purchaseOrders_qty", "purchaseOrders_subQty", "qty", "subQty")
+        )
+    elif domain == "sales_invoice":
+        qty_opt = _opt_float(inv_det.get("qty"))
+        if qty_opt is None:
+            qty_opt = _pick_first_float(item, ("saleInvoiceDetails_qty", "qty", "subQty"))
+    elif domain == "scm_pur_invoice":
+        qty_opt = _pick_first_float(item, ("purInvoices_qty", "purInvoices_subQty", "qty", "subQty"))
+    elif domain == "mfg_subcontract_order":
+        qty_opt = _pick_first_float(
+            item,
+            (
+                "OrderProduct_subcontractQuantityPU",
+                "OrderProduct_subcontractQuantityMU",
+                "OrderProduct_quantity",
+                "qty",
+            ),
+        )
+    else:
+        qty_opt = _pick_first_float(
+            item, ("qty", "subQty", "BomComponent_quantity", "OrderProduct_quantity")
+        )
+    qty_val = qty_opt if qty_opt is not None else 0.0
+
+    # 4. 本位币金额 (CNY amount) —— 严禁在明细行金额为 0 时穿透回退整单表头 payMoney
+    amt_opt: float | None = None
+    if style == "voucher_pager" or domain == "fin_gl_voucher":
+        line = item.get("line") if isinstance(item.get("line"), dict) else {}
+        debit = abs(_pick_first_float(line, ("debit_org", "debitOrg", "debit_vr")) or 0.0)
+        credit = abs(_pick_first_float(line, ("credit_org", "creditOrg", "credit_vr")) or 0.0)
+        amt_opt = max(debit, credit)
+    elif domain == "scm_purchase_order":
+        amt_opt = _pick_first_float(
+            item, ("purchaseOrders_natSum", "purchaseOrders_natMoney", "natSum", "natMoney")
+        )
+        if amt_opt is None:
+            ori = _opt_float(item.get("oriSum"))
+            rate = _opt_float(item.get("exchRate")) or 1.0
+            if ori is not None:
+                amt_opt = ori * (rate if rate > 0 else 1.0)
+    elif domain == "sales_order":
+        odp = item.get("orderDetailPrices") if isinstance(item.get("orderDetailPrices"), dict) else {}
+        op = item.get("orderPrices") if isinstance(item.get("orderPrices"), dict) else {}
+        amt_opt = _pick_first_float(odp, ("natSum", "natMoney"))
+        if amt_opt is None:
+            amt_opt = _pick_first_float(item, ("natSum", "natMoney"))
+        if amt_opt is None:
+            ori = _pick_first_float(item, ("oriSum", "oriMoney"))
+            rate = (
+                _opt_float(item.get("orderDefineCharacter__TR65"))
+                or _opt_float(odc.get("TR65"))
+                or _opt_float(op.get("exchRate"))
+                or 1.0
+            )
+            if ori is not None:
+                amt_opt = ori * (rate if rate > 0 else 1.0)
+    elif domain == "sales_invoice":
+        amt_opt = _pick_first_float(inv_det, ("natSum", "natMoney"))
+        if amt_opt is None:
+            amt_opt = _pick_first_float(
+                item,
+                ("saleInvoiceDetails_natSum", "natSum", "natMoney", "natAccReceiveMoney", "oriSum"),
+            )
+    elif domain == "scm_pur_invoice":
+        amt_opt = _pick_first_float(
+            item, ("purInvoices_natSum", "purInvoices_natMoney", "natSum", "natMoney", "oriSum")
+        )
+    elif domain == "mfg_subcontract_order":
+        amt_opt = _pick_first_float(
+            item,
+            (
+                "orderSubcontractProduct_natSum",
+                "orderSubcontractProduct_natTaxIncludedAmount",
+                "orderSubcontractProduct_natMoney",
+                "netMoneyFC",
+                "natSum",
+                "natMoney",
+            ),
+        )
+    elif domain in ("fin_collection", "fin_payment"):
+        amt_opt = _pick_first_float(
+            item,
+            (
+                "bodyItemLocalTaxIncludedAmount",
+                "bodyItem_localTaxIncludedAmount",
+                "localTotalAmount",
+                "natSum",
+                "oriSum",
+            ),
+        )
+    elif domain in ("fin_ar_event", "fin_ap_event"):
+        amt_opt = _pick_first_float(
+            item,
+            (
+                "bodyItem_grandsonItem_accAmount",
+                "bodyItem_accAmount",
+                "accAmount",
+                "natSum",
+                "oriSum",
+            ),
+        )
+    else:
+        amt_opt = _pick_first_float(
+            item, ("natSum", "natMoney", "oriSum", "listOriSum", "amount")
+        )
+
+    return doc_date_val, project_val, qty_val, (amt_opt if amt_opt is not None else 0.0)
+
+
 def _build_unit_row_identity(
     domain: str, item: dict[str, Any], fallback_id: str
 ) -> tuple[str, str, str]:
@@ -1204,9 +1447,14 @@ class YsMirrorSyncRunner:
             if cursor or start_time or end_time:
                 now_cst = utc_now_naive() + timedelta(hours=8)
                 cur_period = now_cst.strftime("%Y-%m")
-                prev_period = _prev_month_ym(cur_period)
-                payload["periodStart"] = (start_time[:7] if start_time and len(start_time) >= 7 else prev_period)
-                payload["periodEnd"] = (end_time[:7] if end_time and len(end_time) >= 7 else cur_period)
+                # 增量默认回看前 2 个会计期间（覆盖跨月结账补录凭证）；显式区间则严格遵循起止月份
+                two_months_ago = _prev_month_ym(_prev_month_ym(cur_period))
+                payload["periodStart"] = (
+                    start_time[:7] if start_time and len(start_time) >= 7 else two_months_ago
+                )
+                payload["periodEnd"] = (
+                    end_time[:7] if end_time and len(end_time) >= 7 else cur_period
+                )
         elif style == "efi_paged":
             now_cst = utc_now_naive() + timedelta(hours=8)
             if pubts_start and pubts_end_lt:
@@ -1373,12 +1621,92 @@ class YsMirrorSyncRunner:
         )
         body = resp.json()
         resp_code = str(body.get("code") or "")
-        if resp_code and resp_code not in ("200", "00000"):
-            raise RuntimeError(
-                f"用友接口返回业务错误 [{resp_code}]: {redact_sensitive(body.get('message') or '') or 'unknown error'}"
-            )
-
         data_obj = body.get("data")
+        if resp_code and resp_code not in ("200", "00000"):
+            err_text = redact_sensitive(body.get("message") or "") or "unknown error"
+            # [YS_SYNC_V126_INV_COST_ISOLATION] 存货期间结存遇到个别物料「数量为0，金额不为0」等 999 业务错时，
+            # 自动二分拆批隔离问题物料并记录告警，其余正常物料继续落库，避免整表永久卡死。
+            if (
+                style == "inventory_cost_upstream"
+                and isinstance(payload.get("params"), list)
+                and len(payload["params"]) > 0
+                and (resp_code == "999" or "数量为0" in err_text or "金额不为0" in err_text)
+            ):
+                isolated_outer: list[Any] = []
+                bad_entries: list[str] = []
+
+                async def _fetch_inv_cost_chunk(items: list[dict[str, Any]]) -> list[Any]:
+                    chunk_payload = {**payload, "params": items}
+                    chunk_resp = await request_with_retry(
+                        client,
+                        "POST",
+                        url,
+                        limiter=self.limiter,
+                        max_retries=4,
+                        base_backoff=1.0,
+                        retry_codes={"310504"},
+                        sleep_fn=self._sleep,
+                        params={"access_token": token},
+                        json=chunk_payload,
+                    )
+                    chunk_body = chunk_resp.json()
+                    chunk_code = str(chunk_body.get("code") or "")
+                    if not chunk_code or chunk_code in ("200", "00000"):
+                        c_data = chunk_body.get("data")
+                        if isinstance(c_data, dict):
+                            return list(c_data.get("dataList") or [])
+                        return []
+                    chunk_msg = redact_sensitive(chunk_body.get("message") or "") or "unknown error"
+                    if len(items) > 1:
+                        mid = len(items) // 2
+                        left = await _fetch_inv_cost_chunk(items[:mid])
+                        right = await _fetch_inv_cost_chunk(items[mid:])
+                        return left + right
+                    bad_item = items[0]
+                    bad_desc = (
+                        f"materialId={bad_item.get('materialId')}, "
+                        f"warehouse={bad_item.get('warehouse', '-')}, "
+                        f"batchNo={bad_item.get('batchNo', '-')}"
+                    )
+                    bad_entries.append(f"{bad_desc} [{chunk_code}: {chunk_msg}]")
+                    logger.warning(
+                        "fin_inventory_cost 已隔离用友异常存货结存记录（请财务在用友存货核算核查调账）: %s -> [%s] %s",
+                        bad_desc,
+                        chunk_code,
+                        chunk_msg,
+                    )
+                    return []
+
+                all_items = payload["params"]
+                if len(all_items) == 1:
+                    only = all_items[0]
+                    only_desc = (
+                        f"materialId={only.get('materialId')}, "
+                        f"warehouse={only.get('warehouse', '-')}, "
+                        f"batchNo={only.get('batchNo', '-')}"
+                    )
+                    bad_entries.append(f"{only_desc} [{resp_code}: {err_text}]")
+                    logger.warning(
+                        "fin_inventory_cost 已隔离用友异常存货结存记录（请财务在用友存货核算核查调账）: %s -> [%s] %s",
+                        only_desc,
+                        resp_code,
+                        err_text,
+                    )
+                else:
+                    mid = len(all_items) // 2
+                    isolated_outer.extend(await _fetch_inv_cost_chunk(all_items[:mid]))
+                    isolated_outer.extend(await _fetch_inv_cost_chunk(all_items[mid:]))
+
+                logger.warning(
+                    "fin_inventory_cost 第 %s 页二分隔离完成：正常返回 %s 组，隔离异常物料 %s 条 (%s)",
+                    page,
+                    len(isolated_outer),
+                    len(bad_entries),
+                    "; ".join(bad_entries[:5]),
+                )
+                data_obj = {"dataList": isolated_outer}
+            else:
+                raise RuntimeError(f"用友接口返回业务错误 [{resp_code}]: {err_text}")
         remote_total: int | None = None
         remote_page_size = 0
         page_count: int | None = None
@@ -1552,6 +1880,11 @@ class YsMirrorSyncRunner:
                 )
             )
             rec_biz_key, rec_anchor_key = compute_record_keys(domain, item)
+            doc_date_val, project_val, qty_val, amt_val = _extract_normalized_fields(
+                domain, style, item
+            )
+            head_obj = item.get("head") if (style == "voucher_pager" and isinstance(item.get("head"), dict)) else {}
+            pubts_raw = item.get("pubts") or head_obj.get("ts") or head_obj.get("maketime") or now_str
             normalized.append(
                 {
                     "row_uid": row_uid,
@@ -1560,43 +1893,48 @@ class YsMirrorSyncRunner:
                     "doc_code": doc_code_val,
                     "biz_key": rec_biz_key,
                     "anchor_key": rec_anchor_key,
-                    "doc_date": str(
-                        item.get("vouchdate")
-                        or item.get("docDate")
-                        or item.get("auditTime")
-                        or item.get("createTime")
+                    "doc_date": doc_date_val,
+                    "pubts": str(pubts_raw)[:32],
+                    "status": str(
+                        item.get("status")
+                        or item.get("verifystate")
+                        or head_obj.get("voucherStatus")
                         or ""
-                    )[:32]
+                    )[:64]
                     or None,
-                    "pubts": str(item.get("pubts") or now_str)[:32],
-                    "status": str(item.get("status") or item.get("verifystate") or "")[:64] or None,
-                    "org_name": str(item.get("org_name") or item.get("orgName") or "")[:200]
+                    "org_name": str(
+                        item.get("org_name")
+                        or item.get("orgName")
+                        or (head_obj.get("accbook") or {}).get("name", "")
+                        if isinstance(head_obj.get("accbook"), dict)
+                        else (item.get("org_name") or item.get("orgName") or "")
+                    )[:200]
                     or None,
                     "partner_name": str(
                         item.get("agentId_name")
+                        or item.get("customerName")
                         or item.get("vendor_name")
                         or item.get("invoiceVendor_name")
+                        or item.get("subcontractVendorName")
                         or item.get("partnerName")
                         or ""
                     )[:200]
                     or None,
-                    "project_code": str(
-                        item.get("project_code")
-                        or item.get("projectCode")
-                        or item.get("projectId_code")
-                        or item.get("purchaseOrders_project_code")
-                        or item.get("OrderProduct_projectCode")
-                        or item.get("wbsCode")
-                        or item.get("OrderProduct_wbsCode")
-                        or ""
-                    )[:128]
-                    or None,
+                    "project_code": project_val,
                     "owner_name": str(
                         item.get("corpContact_name")
                         or item.get("corpContactUserName")
                         or item.get("ownerName")
                         or item.get("creator")
-                        or ""
+                        or (head_obj.get("maker") or {}).get("name", "")
+                        if isinstance(head_obj.get("maker"), dict)
+                        else (
+                            item.get("corpContact_name")
+                            or item.get("corpContactUserName")
+                            or item.get("ownerName")
+                            or item.get("creator")
+                            or ""
+                        )
                     )[:100]
                     or None,
                     "material_code": str(
@@ -1605,26 +1943,14 @@ class YsMirrorSyncRunner:
                         or item.get("skuCode")
                         or item.get("bomComponent_productCode")
                         or item.get("OrderProduct_productCode")
+                        or item.get("OrderProduct_materialCode")
                         or item.get("materialCode")
                         or ""
                     )[:128]
                     or None,
                     "material_name": str(material_name_raw)[:255] or None,
-                    "qty": float(
-                        item.get("qty")
-                        or item.get("subQty")
-                        or item.get("BomComponent_quantity")
-                        or item.get("OrderProduct_quantity")
-                        or 0.0
-                    ),
-                    "amount": float(
-                        item.get("natMoney")
-                        or item.get("oriSum")
-                        or item.get("payMoney")
-                        or item.get("listOriSum")
-                        or item.get("amount")
-                        or 0.0
-                    ),
+                    "qty": qty_val,
+                    "amount": amt_val,
                     "raw_payload": json.dumps(item, ensure_ascii=False),
                 }
             )
@@ -1838,11 +2164,12 @@ class YsMirrorSyncRunner:
             }
 
         # 读取数据库全局同步设置；有效 QPS 取环境变量与库表配置的较小值，强制全局限速优先
+        # [YS_SYNC_V126_TIME_SCOPE] 同步读取全局时间维度窗口（主数据/快照自动豁免，单据与财务流水生效）
         db_cfg = (
             (
                 await db.execute(
                     text(
-                        "SELECT qps_limit, max_pages_per_run, page_size FROM sync_ys_settings "
+                        "SELECT * FROM sync_ys_settings "
                         "ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
                     )
                 )
@@ -1850,6 +2177,28 @@ class YsMirrorSyncRunner:
             .mappings()
             .first()
         )
+        scope_floor_str: str | None = None
+        scope_floor_ym: str | None = None
+        if db_cfg and not (
+            domain.startswith(("org_", "master_")) or domain in ("scm_current_stock", "fin_inventory_cost")
+        ):
+            scope_mode = str(db_cfg.get("sync_time_scope_mode") or "all").strip().lower()
+            scope_val = int(db_cfg.get("sync_time_scope_value") or 0)
+            now_cst_scope = now + timedelta(hours=8)
+            if scope_mode == "since_year" and 2000 <= scope_val <= 2100:
+                scope_floor_str = f"{scope_val:04d}-01-01 00:00:00"
+                scope_floor_ym = f"{scope_val:04d}-01"
+            elif scope_mode == "recent_months" and 1 <= scope_val <= 120:
+                total_m = now_cst_scope.year * 12 + (now_cst_scope.month - 1) - scope_val
+                fy, fm = divmod(total_m, 12)
+                fm += 1
+                scope_floor_str = f"{fy:04d}-{fm:02d}-01 00:00:00"
+                scope_floor_ym = f"{fy:04d}-{fm:02d}"
+        # 仅当调用方显式传入 start_time 且早于时间范围下界时才裁剪，绝不伪造 start_time 劫持增量模式为 range 重扫！
+        if scope_floor_str and start_time and start_time < scope_floor_str:
+            start_time = scope_floor_str
+        if scope_floor_ym and slice_start_month and slice_start_month < scope_floor_ym:
+            slice_start_month = scope_floor_ym
         env_qps = max(1, int(settings.YS_SYNC_QPS_LIMIT or 1))
         if db_cfg:
             db_qps = max(1, min(10, int(db_cfg["qps_limit"] or env_qps)))
@@ -2120,6 +2469,8 @@ class YsMirrorSyncRunner:
                     except ValueError:
                         incremental_cursor = None
                 start_page = 1
+            if scope_floor_str and (not incremental_cursor or incremental_cursor < scope_floor_str):
+                incremental_cursor = scope_floor_str
 
         if not is_live:
             if explicit_range:
@@ -2206,9 +2557,12 @@ class YsMirrorSyncRunner:
                 else:
                     _init_non_slice_backfill(reset=False)
             elif domain == "fin_inventory_cost":
-                skip_reason = (
-                    "上游现存量联动快照域已完成回填，常规增量跳过；如需刷新请手动触发 full"
-                )
+                if "night_accel" in str(operator_id or ""):
+                    _init_non_slice_backfill(reset=(backfill_next_page <= 1))
+                else:
+                    skip_reason = (
+                        "上游现存量联动快照域白天跳过，留待夜间加速通道自动刷新或手动触发 full"
+                    )
             else:
                 _setup_incremental(escalate=False)
         else:  # diff 或未知模式按差异驱动策略处理
@@ -2252,6 +2606,51 @@ class YsMirrorSyncRunner:
                 _setup_incremental()
 
         if skip_reason:
+            # [YS_SYNC_V125_SKIP_LOG] 跳过时恢复水位状态（避免后台触发卡在 queued）并写入明确流水日志
+            skip_now = utc_now_naive()
+            skip_msg = f"[{mode}] {domain_title}（{domain}）跳过执行：{skip_reason}"
+            await db.execute(
+                text(
+                    """
+                    UPDATE sync_ys_watermarks
+                    SET status = CASE WHEN status IN ('queued', 'running') THEN 'succeeded' ELSE status END,
+                        sync_started_at = NULL,
+                        sync_phase = NULL,
+                        progress_pages = NULL,
+                        progress_total_pages = NULL,
+                        progress_rows = NULL,
+                        eta_seconds = NULL,
+                        updated_at = :now
+                    WHERE domain = :domain
+                    """
+                ),
+                {"now": skip_now, "domain": domain},
+            )
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_logs (
+                        id, batch_no, domain, mode, idempotency_key,
+                        record_count, duration_ms, status, message, operator_id, created_at
+                    ) VALUES (
+                        :id, :batch_no, :domain, :mode, :idempotency_key,
+                        0, :duration_ms, 'succeeded', :message, :operator_id, :created_at
+                    )
+                    """
+                ),
+                {
+                    "id": f"log-{uuid.uuid4().hex[:24]}",
+                    "batch_no": batch_no,
+                    "domain": domain,
+                    "mode": mode,
+                    "idempotency_key": f"{domain}:{sync_strategy}:{batch_no}",
+                    "duration_ms": max(1, int((time.monotonic() - started) * 1000)),
+                    "message": skip_msg,
+                    "operator_id": operator_id,
+                    "created_at": skip_now,
+                },
+            )
+            await db.commit()
             return {
                 "domain": domain,
                 "mode": mode,
@@ -2264,7 +2663,7 @@ class YsMirrorSyncRunner:
                 "remote_total": known_remote_total,
                 "batch_no": batch_no,
                 "status": "succeeded",
-                "message": f"[{mode}] {domain} {skip_reason}",
+                "message": skip_msg,
             }
 
         synced_pages = 0
@@ -2415,8 +2814,19 @@ class YsMirrorSyncRunner:
                 amount = EXCLUDED.amount,
                 is_mock = EXCLUDED.is_mock,
                 raw_payload = EXCLUDED.raw_payload,
-                synced_at = EXCLUDED.synced_at
+                synced_at = EXCLUDED.synced_at,
+                is_frozen = CASE
+                    WHEN sync_ys_records.is_frozen
+                         AND ABS(COALESCE(sync_ys_records.amount, 0)) < 0.000001
+                         AND ABS(COALESCE(EXCLUDED.amount, 0)) >= 0.000001
+                    THEN false
+                    ELSE sync_ys_records.is_frozen
+                END
             WHERE NOT sync_ys_records.is_frozen
+               OR (
+                   ABS(COALESCE(sync_ys_records.amount, 0)) < 0.000001
+                   AND ABS(COALESCE(EXCLUDED.amount, 0)) >= 0.000001
+               )
             """
         )
 
@@ -2500,7 +2910,8 @@ class YsMirrorSyncRunner:
             existing_rows = (
                 await db.execute(
                     text(
-                        "SELECT row_uid, is_frozen, COALESCE(status, '') AS status, "
+                        "SELECT row_uid, is_frozen, COALESCE(amount, 0) AS amount, "
+                        "COALESCE(status, '') AS status, "
                         "COALESCE(sync_status, 'active') AS sync_status "
                         "FROM sync_ys_records "
                         "WHERE unit_key = :domain AND row_uid = ANY(:uids)"
@@ -2508,7 +2919,17 @@ class YsMirrorSyncRunner:
                     {"domain": domain, "uids": uids},
                 )
             ).mappings().all()
-            frozen_uids = {str(r["row_uid"]) for r in existing_rows if r["is_frozen"]}
+            frozen_uids: set[str] = set()
+            for r in existing_rows:
+                if not r["is_frozen"]:
+                    continue
+                uid_str = str(r["row_uid"])
+                inc_amt = float((deduped_batch.get(uid_str) or {}).get("amount") or 0.0)
+                cur_amt = float(r["amount"] or 0.0)
+                # 零金额未记账冻结单据一旦远端完成存货核算并回传非零成本，允许自动破冰更新
+                if abs(cur_amt) < 1e-6 and abs(inc_amt) >= 1e-6:
+                    continue
+                frozen_uids.add(uid_str)
             existing_live = {
                 str(r["row_uid"])
                 for r in existing_rows
@@ -2906,20 +3327,23 @@ class YsMirrorSyncRunner:
                         latest_cursor = to_cst_str(full_start)
                     elif not latest_cursor:
                         latest_cursor = run_start_cst
-                    if reconcile_soft_delete and full_start is not None:
+                    if reconcile_soft_delete and full_start is not None and upserted_rows > 0:
                         cutoff = full_start - timedelta(seconds=2)
                         del_res = await db.execute(
                             text(
                                 """
                                 UPDATE sync_ys_records
-                                SET status = 'DELETED'
+                                SET status = 'DELETED',
+                                    sync_status = 'deleted_remote',
+                                    last_reconciled_at = :now
                                 WHERE unit_key = :domain
                                   AND is_mock = false
+                                  AND is_frozen = false
                                   AND synced_at < :cutoff
                                   AND COALESCE(status, '') <> 'DELETED'
                                 """
                             ),
-                            {"domain": domain, "cutoff": cutoff},
+                            {"domain": domain, "cutoff": cutoff, "now": utc_now_naive()},
                         )
                         soft_deleted_rows = int(del_res.rowcount or 0)
                 if uc_exists:
@@ -2979,6 +3403,26 @@ class YsMirrorSyncRunner:
             elif is_live and phase in ("incremental", "fast_incremental") and completed_all_pages:
                 advance_target = max_fetched_pubts or run_start_cst
                 latest_cursor = _later_cursor(current_cursor, advance_target)
+                # 单页全快照接口（无增量删除推送的组织/主档/树接口）完整拉取后自动软删本轮未命中的幽灵行
+                if api_style in ("empty", "external_data", "tree_post") and upserted_rows > 0:
+                    snap_cutoff = now - timedelta(seconds=2)
+                    del_snap = await db.execute(
+                        text(
+                            """
+                            UPDATE sync_ys_records
+                            SET status = 'DELETED',
+                                sync_status = 'deleted_remote',
+                                last_reconciled_at = :now
+                            WHERE unit_key = :domain
+                              AND is_mock = false
+                              AND is_frozen = false
+                              AND synced_at < :cutoff
+                              AND COALESCE(status, '') <> 'DELETED'
+                            """
+                        ),
+                        {"domain": domain, "cutoff": snap_cutoff, "now": utc_now_naive()},
+                    )
+                    soft_deleted_rows += int(del_snap.rowcount or 0)
 
             total_unit_rows = int(
                 (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0

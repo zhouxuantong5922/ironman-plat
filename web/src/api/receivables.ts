@@ -369,6 +369,37 @@ export async function updateReceivablesFlagsApi(
   return body.data;
 }
 
+export interface ReceivablesRefreshData {
+  readonly source: string;
+  readonly scanned_ar_lines: number;
+  readonly deduped_ar_items: number;
+  readonly upserted_rows: number;
+  readonly removed_rows: number;
+  readonly total_unpaid_amt: number;
+  readonly abnormal_due_count: number;
+  readonly duration_ms: number;
+  readonly refreshed_at: string;
+}
+
+export async function refreshReceivablesLedgersApi(): Promise<ReceivablesRefreshData> {
+  const res = await authFetch("/api/cockpit/receivables/refresh", {
+    method: "POST",
+  });
+  const body = await parseJsonOrThrow<{ data: ReceivablesRefreshData }>(res);
+  return body.data;
+}
+
+export function useRefreshReceivablesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => refreshReceivablesLedgersApi(),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["cockpit", "receivables"] });
+      void qc.invalidateQueries({ queryKey: ["cockpit", "summary"] });
+    },
+  });
+}
+
 // --- TanStack Query Hooks ---
 
 export function useReceivablesOverviewQuery() {

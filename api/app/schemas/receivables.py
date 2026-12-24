@@ -195,3 +195,19 @@ class ReceivablesFlagsUpdateData(ReceivablesBaseModel):
 
 class ReceivablesFlagsUpdateResponse(ReceivablesBaseModel):
     data: ReceivablesFlagsUpdateData
+
+
+class ReceivablesRefreshData(ReceivablesBaseModel):
+    source: str = "ys_mirror"
+    scanned_ar_lines: int = 0
+    deduped_ar_items: int = 0
+    upserted_rows: int = 0
+    removed_rows: int = 0
+    total_unpaid_amt: float = 0.0
+    abnormal_due_count: int = 0
+    duration_ms: int = 0
+    refreshed_at: str
+
+
+class ReceivablesRefreshResponse(ReceivablesBaseModel):
+    data: ReceivablesRefreshData

@@ -511,27 +511,54 @@ async def ensure_keys_backfilled(db: AsyncSession, unit_key: str) -> int:
         set_parts.append(f"biz_key = COALESCE(r.biz_key, {biz_expr})")
     if anchor_expr is not None:
         set_parts.append(f"anchor_key = COALESCE(r.anchor_key, {anchor_expr})")
-    res = await db.execute(
-        text(
-            rf"""
-            UPDATE sync_ys_records r
-            SET {', '.join(set_parts)}
-            FROM (
-                SELECT id, raw_payload::jsonb AS j
-                FROM sync_ys_records
+    # [YS_SYNC_V126_BATCHED_BACKFILL] 先极速检测是否有待回填行，再按 5000 行分批更新，
+    # 避免采购订单等 4 万+ 行大表单条 UPDATE 锁表超时导致前端 Failed to fetch
+    plain_missing = missing_clause.replace("r.", "")
+    has_missing = (
+        await db.execute(
+            text(
+                f"""
+                SELECT 1 FROM sync_ys_records
                 WHERE unit_key = :unit_key
                   AND raw_payload IS NOT NULL
-                  AND raw_payload ~ '^\s*\{{'
-                  AND ({missing_clause.replace('r.', '')})
-            ) p
-            WHERE r.id = p.id
-              AND r.unit_key = :unit_key
-              AND ({missing_clause})
-            """
-        ),
-        {"unit_key": unit_key},
+                  AND raw_payload ~ '^\\s*\\{{'
+                  AND ({plain_missing})
+                LIMIT 1
+                """
+            ),
+            {"unit_key": unit_key},
+        )
+    ).scalar()
+    if not has_missing:
+        return 0
+
+    total_updated = 0
+    batch_sql = text(
+        f"""
+        UPDATE sync_ys_records r
+        SET {', '.join(set_parts)}
+        FROM (
+            SELECT id, raw_payload::jsonb AS j
+            FROM sync_ys_records
+            WHERE unit_key = :unit_key
+              AND raw_payload IS NOT NULL
+              AND raw_payload ~ '^\\s*\\{{'
+              AND ({plain_missing})
+            LIMIT 5000
+        ) p
+        WHERE r.id = p.id
+          AND r.unit_key = :unit_key
+          AND ({missing_clause})
+        """
     )
-    return int(res.rowcount or 0)
+    for _ in range(40):
+        res = await db.execute(batch_sql, {"unit_key": unit_key})
+        cnt = int(res.rowcount or 0)
+        total_updated += cnt
+        await db.commit()
+        if cnt < 5000:
+            break
+    return total_updated
 
 
 def registry_snapshot() -> list[dict[str, Any]]:

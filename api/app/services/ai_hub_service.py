@@ -6,6 +6,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -185,6 +186,59 @@ def _default_providers() -> list[dict[str, Any]]:
 
 
 async def ensure_provider_configs(db: AsyncSession) -> None:
+    # [AI_HUB_DDL_GUARD] 幂等兜底建表与补字段，避免生产库缺表/缺 extra_json 导致 500
+    await db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS sys_ai_provider_configs (
+                provider_key VARCHAR(32) PRIMARY KEY,
+                display_name VARCHAR(80) NOT NULL,
+                mode VARCHAR(16) NOT NULL DEFAULT 'mock',
+                base_url VARCHAR(255) NOT NULL DEFAULT '',
+                default_model VARCHAR(120) NOT NULL DEFAULT '',
+                data_zone VARCHAR(24) NOT NULL DEFAULT 'green_public',
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                extra_json TEXT NOT NULL DEFAULT '{}',
+                updated_by VARCHAR(80) NOT NULL DEFAULT 'system',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+    )
+    await db.execute(
+        text(
+            """
+            ALTER TABLE sys_ai_provider_configs
+                ADD COLUMN IF NOT EXISTS extra_json TEXT NOT NULL DEFAULT '{}',
+                ADD COLUMN IF NOT EXISTS updated_by VARCHAR(80) NOT NULL DEFAULT 'system',
+                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            """
+        )
+    )
+    await db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS sys_ai_audit_logs (
+                id VARCHAR(64) PRIMARY KEY,
+                user_id VARCHAR(80) NOT NULL DEFAULT 'anonymous',
+                user_name VARCHAR(80) NOT NULL DEFAULT '未命名用户',
+                department_name VARCHAR(80) NOT NULL DEFAULT '',
+                scene VARCHAR(32) NOT NULL DEFAULT 'general_chat',
+                data_zone VARCHAR(24) NOT NULL DEFAULT 'green_public',
+                provider_key VARCHAR(32) NOT NULL DEFAULT 'mock',
+                model_name VARCHAR(120) NOT NULL DEFAULT '',
+                execution_mode VARCHAR(16) NOT NULL DEFAULT 'mock',
+                tools_used_json TEXT NOT NULL DEFAULT '[]',
+                prompt_preview TEXT NOT NULL DEFAULT '',
+                response_preview TEXT NOT NULL DEFAULT '',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                status VARCHAR(24) NOT NULL DEFAULT 'ok',
+                error_message TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+    )
     for p in _default_providers():
         await db.execute(
             text(
@@ -394,6 +448,7 @@ async def test_provider_connection(
                         "max_tokens": 16,
                         "temperature": 0,
                         "messages": [{"role": "user", "content": "请仅回复OK"}],
+                        **({"enable_thinking": False} if provider_key == "qwen" else {}),
                     },
                 )
             latency_ms = int((time.monotonic() - t0) * 1000)
@@ -1046,6 +1101,10 @@ async def _search_kb(
     return "builtin_fire_kb", matched
 
 
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 async def _call_llm(
     provider_row: Any,
     model_override: str | None,
@@ -1053,6 +1112,7 @@ async def _call_llm(
     user_prompt: str,
     history_messages: list[dict[str, str]] | None = None,
     allow_web_search: bool = False,
+    enable_thinking: bool = False,
 ) -> tuple[str, str, str]:
     pkey = provider_row.provider_key
     mode = provider_row.mode
@@ -1063,21 +1123,29 @@ async def _call_llm(
     if mode != "live":
         return "", model, "mock"
 
+    messages = [
+        {"role": "system", "content": system_prompt},
+        *(history_messages or []),
+        {"role": "user", "content": user_prompt},
+    ]
+
     if pkey == "ollama":
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=90.0) as client:
-                resp = await client.post(
-                    f"{base_url}/api/chat",
-                    json={
-                        "model": model,
-                        "stream": False,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            *(history_messages or []),
-                            {"role": "user", "content": user_prompt},
-                        ],
-                    },
-                )
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "stream": False,
+                    "think": (
+                        "low"
+                        if (not enable_thinking and "gpt-oss" in model.lower())
+                        else bool(enable_thinking)
+                    ),
+                    "messages": messages,
+                }
+                resp = await client.post(f"{base_url}/api/chat", json=payload)
+                if resp.status_code == 400:
+                    payload.pop("think", None)
+                    resp = await client.post(f"{base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
                 content = str((data.get("message") or {}).get("content") or "").strip()
@@ -1093,16 +1161,14 @@ async def _call_llm(
         req_payload: dict[str, Any] = {
             "model": model,
             "temperature": 0.25,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                *(history_messages or []),
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
         }
-        if pkey == "qwen" and allow_web_search:
-            req_payload["enable_search"] = True
+        if pkey == "qwen":
+            req_payload["enable_thinking"] = bool(enable_thinking)
+            if allow_web_search:
+                req_payload["enable_search"] = True
         try:
-            async with httpx.AsyncClient(trust_env=False, timeout=60.0) as client:
+            async with httpx.AsyncClient(trust_env=False, timeout=120.0) as client:
                 resp = await client.post(
                     f"{base_url}/chat/completions",
                     headers={
@@ -1122,6 +1188,137 @@ async def _call_llm(
             return f"（{pkey} 调用异常：{exc}，已自动展示真实查表汇总）", model, "mock"
 
     return "", model, "mock"
+
+
+async def _stream_llm(
+    provider_row: Any,
+    model_override: str | None,
+    system_prompt: str,
+    user_prompt: str,
+    history_messages: list[dict[str, str]] | None = None,
+    allow_web_search: bool = False,
+    enable_thinking: bool = False,
+) -> AsyncIterator[tuple[str, str]]:
+    """流式调用 Ollama / DeepSeek / 百炼 Qwen，按块产出 (kind, text)。
+    kind 取值: 'reasoning' | 'delta' | 'error'
+    """
+    pkey = provider_row.provider_key
+    mode = provider_row.mode
+    base_url = str(provider_row.base_url).rstrip("/")
+    model = (model_override or "").strip() or str(provider_row.default_model)
+    extra = _parse_extra(provider_row.extra_json)
+
+    if mode != "live":
+        return
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        *(history_messages or []),
+        {"role": "user", "content": user_prompt},
+    ]
+    stream_timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+
+    if pkey == "ollama":
+        for include_think in (True, False):
+            payload: dict[str, Any] = {
+                "model": model,
+                "stream": True,
+                "messages": messages,
+            }
+            if include_think:
+                payload["think"] = (
+                    "low"
+                    if (not enable_thinking and "gpt-oss" in model.lower())
+                    else bool(enable_thinking)
+                )
+            try:
+                async with (
+                    httpx.AsyncClient(trust_env=False, timeout=stream_timeout) as client,
+                    client.stream(
+                        "POST",
+                        f"{base_url}/api/chat",
+                        json=payload,
+                    ) as resp,
+                ):
+                    if resp.status_code == 400 and include_think:
+                        continue
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except ValueError:
+                            continue
+                        msg = chunk.get("message") or {}
+                        thinking_part = str(msg.get("thinking") or "")
+                        content_part = str(msg.get("content") or "")
+                        if thinking_part:
+                            yield ("reasoning", thinking_part)
+                        if content_part:
+                            yield ("delta", content_part)
+                        if chunk.get("done"):
+                            break
+                return
+            except Exception as exc:  # noqa: BLE001
+                yield ("error", f"（本地 Ollama 流式调用异常：{exc}，已自动展示真实查表汇总）")
+                return
+
+    if pkey in ("deepseek", "qwen"):
+        api_key = _effective_api_key(pkey, extra)
+        if not api_key:
+            return
+        req_payload: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.25,
+            "stream": True,
+            "messages": messages,
+        }
+        if pkey == "qwen":
+            req_payload["enable_thinking"] = bool(enable_thinking)
+            if allow_web_search:
+                req_payload["enable_search"] = True
+        try:
+            async with (
+                httpx.AsyncClient(trust_env=False, timeout=stream_timeout) as client,
+                client.stream(
+                    "POST",
+                    f"{base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=req_payload,
+                ) as resp,
+            ):
+                if resp.status_code != 200:
+                    err_body = (await resp.aread()).decode("utf-8", errors="ignore")[:240]
+                    yield ("error", f"（{pkey} 流式调用 HTTP {resp.status_code}：{err_body}）")
+                    return
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    reasoning_part = str(delta.get("reasoning_content") or "")
+                    content_part = str(delta.get("content") or "")
+                    if reasoning_part:
+                        yield ("reasoning", reasoning_part)
+                    if content_part:
+                        yield ("delta", content_part)
+        except Exception as exc:  # noqa: BLE001
+            yield ("error", f"（{pkey} 流式调用异常：{exc}，已自动展示真实查表汇总）")
 
 
 def _build_llm_context_from_tables(
@@ -1163,6 +1360,7 @@ async def run_ai_chat(
     attachments: list[dict[str, str]] | None = None,
     selected_kbs: list[str] | None = None,
     allow_web_search: bool = False,
+    enable_thinking: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     rows = await _load_provider_rows(db)
@@ -1315,6 +1513,7 @@ async def run_ai_chat(
         user_prompt,
         history_messages=history_messages,
         allow_web_search=effective_web_search,
+        enable_thinking=enable_thinking,
     )
     llm_ms = int((time.monotonic() - t_llm) * 1000)
     llm_status = "ok" if exec_mode == "live" else "warn"
@@ -1435,6 +1634,352 @@ async def run_ai_chat(
     response_payload["session_id"] = saved_session_id
     response_payload["session_title"] = saved_title
     return response_payload
+
+
+async def stream_ai_chat(
+    db: AsyncSession,
+    *,
+    question: str,
+    scene: str,
+    provider_key: str,
+    model_override: str | None,
+    allow_external_summary: bool,
+    selected_tools: list[str] | None,
+    user: dict[str, Any],
+    session_id: str | None = None,
+    attachments: list[dict[str, str]] | None = None,
+    selected_kbs: list[str] | None = None,
+    allow_web_search: bool = False,
+    enable_thinking: bool = False,
+) -> AsyncIterator[str]:
+    """SSE 流式 AI 问答：先下发业务表/防火墙上下文，再逐块流式输出思考与正文，最后落库审计与历史。"""
+    t0 = time.monotonic()
+    rows = await _load_provider_rows(db)
+    row_map = {r.provider_key: r for r in rows}
+
+    data_zone = "green_public"
+    firewall_note: str | None = None
+    effective_provider = provider_key if provider_key in row_map else "ollama"
+
+    if scene in ("biz_data", "codex_analysis"):
+        data_zone = "yellow_summary" if allow_external_summary else "red_internal"
+        if data_zone == "red_internal" and effective_provider in ("deepseek", "qwen"):
+            effective_provider = "ollama"
+            firewall_note = (
+                "已触发红区数据防火墙：内部业务明细禁止外发公网，已自动路由至本地 Ollama（如需用 DeepSeek/百炼分析汇总指标，可勾选左侧「脱敏摘要」）。"
+            )
+
+    provider_row = row_map[effective_provider]
+    actual_model = (model_override or "").strip() or str(provider_row.default_model)
+
+    tools_used: list[str] = []
+    citations: list[dict[str, Any]] = []
+    tables: list[dict[str, Any]] = []
+    context_blocks: list[str] = []
+    trace: list[dict[str, Any]] = [
+        {
+            "stage": "firewall",
+            "label": "路由与密级校验",
+            "status": "warn" if firewall_note else "ok",
+            "duration_ms": 0,
+            "detail": (
+                firewall_note
+                if firewall_note
+                else f"密级={data_zone}，目标通道={effective_provider}"
+            ),
+        }
+    ]
+
+    t_db = time.monotonic()
+    if scene == "kb_qa" or (selected_kbs and len(selected_kbs) > 0):
+        t_kb = time.monotonic()
+        kb_source, hits = await _search_kb(
+            row_map["weknora"],
+            question,
+            selected_kbs=selected_kbs,
+        )
+        tools_used.append(kb_source)
+        citations = hits
+        kb_label_map = {k["key"]: k["label"] for k in KB_SOURCE_CATALOG}
+        kb_names = "、".join(
+            kb_label_map.get(k, k) for k in (selected_kbs or ["weknora_main"])
+        )
+        trace.append(
+            {
+                "stage": "data_source",
+                "label": f"知识库检索 · {kb_names}",
+                "status": "ok",
+                "duration_ms": int((time.monotonic() - t_kb) * 1000),
+                "detail": f"实际通道 {kb_source}，命中 {len(hits)} 条知识片段",
+            }
+        )
+        context_blocks.append(
+            f"检索到的知识库（{kb_names}）片段：\n"
+            + "\n".join(f"- 【{h['doc']}】{h['summary']}" for h in hits)
+        )
+    if scene in ("biz_data", "codex_analysis"):
+        tools_used_biz, tables, db_traces = await _collect_biz_tables(
+            db,
+            question,
+            selected_tools,
+        )
+        tools_used.extend(tools_used_biz)
+        trace.extend(db_traces)
+        anonymize = data_zone == "yellow_summary" and effective_provider in ("deepseek", "qwen")
+        if tables:
+            context_blocks.append(
+                _build_llm_context_from_tables(tables, anonymize_for_external=anonymize)
+            )
+    db_ms = int((time.monotonic() - t_db) * 1000)
+
+    if attachments:
+        for att in attachments[:3]:
+            aname = str(att.get("name") or "附件")
+            acontent = str(att.get("content") or "")[:12000]
+            if acontent:
+                context_blocks.append(f"【用户上传附件：{aname}】\n{acontent}")
+                trace.append(
+                    {
+                        "stage": "data_source",
+                        "label": f"上传附件 · {aname}",
+                        "status": "ok",
+                        "duration_ms": 0,
+                        "detail": f"已注入 {len(acontent)} 字符上下文",
+                    }
+                )
+
+    system_prompt = (
+        "你是上海铁人消防成套设备有限公司的「铁人 AI 原生数据分析 Agent」。"
+        "请基于下方真实数据库查询结果、用户上传文件或知识片段，直接输出简洁、务实的管理结论、异常点与下一步行动建议，"
+        "严禁编造数字。明细表格已在前端页面直接渲染，无需重复抄写整张表。"
+    )
+    user_prompt = question
+    if context_blocks:
+        user_prompt = "\n\n".join(context_blocks) + f"\n\n用户问题：{question}"
+
+    uid = _resolve_user_id(user)
+    history_messages: list[dict[str, str]] = []
+    if session_id:
+        history_messages = await _load_recent_history(db, session_id=session_id, user_id=uid)
+
+    effective_web_search = bool(allow_web_search and data_zone != "red_internal")
+    if allow_web_search and data_zone == "red_internal":
+        trace.append(
+            {
+                "stage": "firewall",
+                "label": "联网控制",
+                "status": "warn",
+                "duration_ms": 0,
+                "detail": "当前处于红区内部明细模式，防火墙已强制关闭联网搜索",
+            }
+        )
+    elif effective_web_search:
+        web_msg = (
+            "已启用阿里云百炼原生联网搜索（enable_search=true）"
+            if effective_provider == "qwen"
+            else f"已开启联网开关（{effective_provider} 接口无内置搜索引擎，如需实时搜公网建议切百炼千问）"
+        )
+        trace.append(
+            {
+                "stage": "firewall",
+                "label": "联网控制",
+                "status": "ok" if effective_provider == "qwen" else "warn",
+                "duration_ms": 0,
+                "detail": web_msg,
+            }
+        )
+    else:
+        trace.append(
+            {
+                "stage": "firewall",
+                "label": "联网控制",
+                "status": "ok",
+                "duration_ms": 0,
+                "detail": "联网搜索：已关闭（仅使用本地数据库 / 内网知识库 / 模型已有知识）",
+            }
+        )
+
+    trace.append(
+        {
+            "stage": "model",
+            "label": "深度思考控制",
+            "status": "ok",
+            "duration_ms": 0,
+            "detail": (
+                "已开启深度思考（流式展示思考过程）"
+                if enable_thinking
+                else "已显式关闭深度思考（快速流式直出）"
+            ),
+        }
+    )
+
+    # 先仅推送路由、防火墙提示与已触发工具列表；业务明细表待模型分析完成后随 event: done 统一展示
+    yield _sse_event(
+        "init",
+        {
+            "scene": scene,
+            "data_zone": data_zone,
+            "provider_key": effective_provider,
+            "model_name": actual_model,
+            "firewall_note": firewall_note,
+            "tools_used": tools_used,
+            "citations": [],
+            "tables": [],
+        },
+    )
+
+    t_llm = time.monotonic()
+    reply_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
+    stream_error: str | None = None
+
+    if provider_row.mode == "live":
+        async for kind, text_part in _stream_llm(
+            provider_row,
+            model_override,
+            system_prompt,
+            user_prompt,
+            history_messages=history_messages,
+            allow_web_search=effective_web_search,
+            enable_thinking=enable_thinking,
+        ):
+            if kind == "reasoning" and enable_thinking:
+                reasoning_chunks.append(text_part)
+                yield _sse_event("reasoning", {"text": text_part})
+            elif kind == "delta":
+                reply_chunks.append(text_part)
+                yield _sse_event("delta", {"text": text_part})
+            elif kind == "error":
+                stream_error = text_part
+
+    llm_ms = int((time.monotonic() - t_llm) * 1000)
+    reply_text = "".join(reply_chunks).strip()
+    reasoning_text = "".join(reasoning_chunks).strip()
+    exec_mode = "live" if reply_text and not stream_error else "mock"
+
+    llm_status = "ok" if exec_mode == "live" else "warn"
+    llm_detail = (
+        f"模型 {actual_model} 流式推理成功（思考={'开' if enable_thinking else '关'}）"
+        if exec_mode == "live"
+        else (stream_error[:140] if stream_error else f"通道 {effective_provider} 为 Mock 或未就绪，已走规则汇总")
+    )
+    trace.append(
+        {
+            "stage": "model",
+            "label": f"大模型流式推理 · {effective_provider}/{actual_model}",
+            "status": llm_status,
+            "duration_ms": llm_ms,
+            "detail": llm_detail,
+        }
+    )
+
+    if exec_mode == "mock":
+        prefix = f"{stream_error}\n\n" if stream_error else f"【{effective_provider} · 本地规则汇总】"
+        if scene == "kb_qa":
+            lines = [f"- **{h['doc']}**：{h['summary']}" for h in citations]
+            fallback = f"{prefix}已为你检索到以下消防国标/企业规范依据：\n" + "\n".join(lines)
+        elif tables:
+            bullets = [
+                f"- **{t['title']}**："
+                + "，".join(f"{k['label']} `{k['value']}`" for k in t["summary_kpis"])
+                for t in tables
+            ]
+            fallback = (
+                f"{prefix}已通过只读业务工具查出以下 {len(tables)} 张真实业务台账（完整明细见下方表格）：\n"
+                + "\n".join(bullets)
+            )
+        else:
+            fallback = (
+                f"{prefix}已收到你的问题：「{question}」。"
+                "可在右上角「模型配置、验证与审计」将通道切为 Live 体验实时大模型分析。"
+            )
+        if not reply_text:
+            reply_text = fallback
+            yield _sse_event("delta", {"text": fallback})
+        else:
+            reply_text = f"{reply_text}\n\n{fallback}"
+            yield _sse_event("delta", {"text": f"\n\n{fallback}"})
+
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    try:
+        async with db.begin_nested():
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sys_ai_audit_logs (
+                        id, user_id, user_name, department_name, scene, data_zone,
+                        provider_key, model_name, execution_mode, tools_used_json,
+                        prompt_preview, response_preview, latency_ms, status
+                    ) VALUES (
+                        :id, :user_id, :user_name, :department_name, :scene, :data_zone,
+                        :provider_key, :model_name, :execution_mode, :tools_used_json,
+                        :prompt_preview, :response_preview, :latency_ms, 'ok'
+                    )
+                    """
+                ),
+                {
+                    "id": uuid.uuid4().hex,
+                    "user_id": str(user.get("sub") or "anonymous"),
+                    "user_name": str(user.get("display_name") or user.get("username") or "员工"),
+                    "department_name": str(user.get("department_name") or ""),
+                    "scene": scene,
+                    "data_zone": data_zone,
+                    "provider_key": effective_provider,
+                    "model_name": actual_model,
+                    "execution_mode": exec_mode,
+                    "tools_used_json": json.dumps(tools_used, ensure_ascii=False),
+                    "prompt_preview": question[:200],
+                    "response_preview": reply_text[:300],
+                    "latency_ms": latency_ms,
+                },
+            )
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AI 审计日志落库跳过: %s", exc)
+        trace.append(
+            {
+                "stage": "audit",
+                "label": "审计日志落库",
+                "status": "warn",
+                "duration_ms": 0,
+                "detail": f"审计记录跳过：{str(exc).splitlines()[0][:120]}",
+            }
+        )
+
+    response_payload: dict[str, Any] = {
+        "reply": reply_text,
+        "reasoning_text": reasoning_text or None,
+        "scene": scene,
+        "data_zone": data_zone,
+        "provider_key": effective_provider,
+        "model_name": actual_model,
+        "execution_mode": exec_mode,
+        "firewall_note": firewall_note,
+        "tools_used": tools_used,
+        "citations": citations,
+        "tables": tables,
+        "latency_ms": latency_ms,
+        "timing_ms": {
+            "db_ms": db_ms,
+            "llm_ms": llm_ms,
+            "total_ms": latency_ms,
+        },
+        "trace": trace,
+    }
+
+    saved_session_id, saved_title = await _persist_chat_turn(
+        db,
+        session_id=session_id,
+        user=user,
+        scene=scene,
+        provider_key=effective_provider,
+        question=question,
+        assistant_reply=reply_text,
+        assistant_meta=response_payload,
+    )
+    response_payload["session_id"] = saved_session_id
+    response_payload["session_title"] = saved_title
+    yield _sse_event("done", response_payload)
 
 
 async def list_audit_logs(db: AsyncSession, limit: int = 30) -> list[dict[str, Any]]:

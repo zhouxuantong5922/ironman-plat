@@ -5,15 +5,26 @@ from sqlalchemy import text
 from app.db.database import MainSessionLocal, main_engine, ys_mirror_engine
 from app.main import app
 
+_MRP_TABLES = (
+    "mrp_bom_snapshots",
+    "mrp_material_policies",
+    "mrp_project_margins",
+    "mrp_simulation_runs",
+    "mrp_soft_reservations",
+)
 
-async def _assert_mrp_table_counts_clean() -> None:
-    expected = {
-        "mrp_bom_snapshots": 1,
-        "mrp_material_policies": 100,
-        "mrp_project_margins": 2717,
-        "mrp_simulation_runs": 11,
-        "mrp_soft_reservations": 0,
-    }
+
+async def _snapshot_mrp_table_counts() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    async with MainSessionLocal() as db:
+        for table in _MRP_TABLES:
+            counts[table] = int(
+                (await db.execute(text(f"SELECT COUNT(*) FROM {table}"))).scalar() or 0
+            )
+    return counts
+
+
+async def _assert_mrp_table_counts_clean(expected: dict[str, int]) -> None:
     async with MainSessionLocal() as db:
         for table, exp_cnt in expected.items():
             actual = int((await db.execute(text(f"SELECT COUNT(*) FROM {table}"))).scalar() or 0)
@@ -22,6 +33,7 @@ async def _assert_mrp_table_counts_clean() -> None:
 
 @pytest.mark.asyncio
 async def test_mrp_overview_drilldown_bom_runs_and_exports() -> None:
+    baseline = await _snapshot_mrp_table_counts()
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -128,13 +140,14 @@ async def test_mrp_overview_drilldown_bom_runs_and_exports() -> None:
             assert src_csv.status_code == 200
             assert src_csv.content.decode("utf-8").startswith("\ufeff模拟编号,物料编码,")
     finally:
-        await _assert_mrp_table_counts_clean()
+        await _assert_mrp_table_counts_clean(baseline)
         await main_engine.dispose()
         await ys_mirror_engine.dispose()
 
 
 @pytest.mark.asyncio
 async def test_mrp_write_lifecycles_with_zero_pollution() -> None:
+    baseline = await _snapshot_mrp_table_counts()
     transport = httpx.ASGITransport(app=app)
     created_policy_id: str | None = None
     created_res_id: str | None = None
@@ -300,6 +313,6 @@ async def test_mrp_write_lifecycles_with_zero_pollution() -> None:
                     orig_archive_row,
                 )
             await db.commit()
-        await _assert_mrp_table_counts_clean()
+        await _assert_mrp_table_counts_clean(baseline)
         await main_engine.dispose()
         await ys_mirror_engine.dispose()

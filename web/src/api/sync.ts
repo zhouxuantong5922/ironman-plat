@@ -139,6 +139,8 @@ export interface SyncSettingsItem {
   readonly daytime_qps_limit?: number;
   readonly night_qps_limit?: number;
   readonly night_reconcile_enabled?: boolean;
+  readonly sync_time_scope_mode?: "all" | "since_year" | "recent_months" | string;
+  readonly sync_time_scope_value?: number;
 }
 
 export interface SyncSettingsUpdateRequest {
@@ -158,6 +160,8 @@ export interface SyncSettingsUpdateRequest {
   readonly daytime_qps_limit?: number;
   readonly night_qps_limit?: number;
   readonly night_reconcile_enabled?: boolean;
+  readonly sync_time_scope_mode?: "all" | "since_year" | "recent_months";
+  readonly sync_time_scope_value?: number;
 }
 
 export interface PageMeta {
@@ -171,6 +175,7 @@ export interface SyncLogItem {
   readonly id: string;
   readonly batch_no: string;
   readonly domain: string;
+  readonly domain_title?: string;
   readonly mode: string;
   readonly idempotency_key: string;
   readonly record_count: number;
@@ -599,8 +604,120 @@ export interface SyncAnomaliesQueryParams {
   readonly severity?: string;
   readonly domain_group?: string;
   readonly unit_key?: string;
+  readonly rule_code?: string;
+  readonly owner_role?: string;
+  readonly owner_name?: string;
   readonly project_code?: string;
   readonly search?: string;
+}
+
+export interface SyncAnomalySummaryKpis {
+  readonly total_count: number;
+  readonly open_count: number;
+  readonly in_progress_count: number;
+  readonly resolved_count: number;
+  readonly active_count: number;
+  readonly high_active_count: number;
+  readonly notified_active_count: number;
+  readonly resolution_rate_pct: number;
+  readonly notify_coverage_pct: number;
+  readonly last_updated_at: string | null;
+}
+
+export interface SyncAnomalyRoleProgress {
+  readonly owner_role: string;
+  readonly role_label: string;
+  readonly total: number;
+  readonly open: number;
+  readonly in_progress: number;
+  readonly resolved: number;
+  readonly notified: number;
+  readonly resolution_rate_pct: number;
+}
+
+export interface SyncAnomalyRuleProgress {
+  readonly rule_code: string;
+  readonly rule_label: string;
+  readonly severity: string;
+  readonly owner_role: string;
+  readonly repair_guide: string;
+  readonly raw_export_supported: boolean;
+  readonly total: number;
+  readonly open: number;
+  readonly in_progress: number;
+  readonly resolved: number;
+  readonly resolution_rate_pct: number;
+}
+
+export interface SyncAnomalyOwnerProgress {
+  readonly owner_name: string;
+  readonly owner_role: string;
+  readonly role_label: string;
+  readonly total: number;
+  readonly open: number;
+  readonly in_progress: number;
+  readonly resolved: number;
+  readonly resolution_rate_pct: number;
+}
+
+export interface SyncAnomalyMrpGateSnapshot {
+  readonly run_id: string;
+  readonly run_no: string;
+  readonly finished_at: string | null;
+  readonly total_issues: number;
+  readonly critical_count: number;
+  readonly missing_bom_count: number;
+  readonly code_mismatch_count: number;
+  readonly by_department: Readonly<Record<string, number>>;
+  readonly by_owner: Readonly<Record<string, number>>;
+}
+
+export interface SyncAnomalySummaryData {
+  readonly kpis: SyncAnomalySummaryKpis;
+  readonly by_role: readonly SyncAnomalyRoleProgress[];
+  readonly by_rule: readonly SyncAnomalyRuleProgress[];
+  readonly by_owner: readonly SyncAnomalyOwnerProgress[];
+  readonly mrp_gate: SyncAnomalyMrpGateSnapshot | null;
+}
+
+export interface SyncAnomalyScanResponse {
+  readonly scanned_rules: number;
+  readonly active_anomalies: number;
+  readonly newly_created: number;
+  readonly still_in_progress: number;
+  readonly auto_resolved: number;
+  readonly duration_ms: number;
+  readonly scanned_at: string;
+  readonly message: string;
+}
+
+export interface SyncAnomalyUpdatePayload {
+  readonly status?: "open" | "in_progress" | "resolved";
+  readonly owner_role?: string;
+  readonly assignee_user_name?: string;
+  readonly mark_notified?: boolean;
+}
+
+export interface SyncAnomalyBatchUpdatePayload {
+  readonly ids?: readonly string[];
+  readonly owner_role?: string;
+  readonly rule_code?: string;
+  readonly owner_name?: string;
+  readonly status?: "open" | "in_progress" | "resolved";
+  readonly assignee_user_name?: string;
+  readonly mark_notified?: boolean;
+}
+
+export interface SyncAnomalyBatchUpdateResponse {
+  readonly updated_count: number;
+  readonly updated_at: string;
+  readonly message: string;
+}
+
+export interface SyncAnomalyDispatchNoticeResponse {
+  readonly matched_count: number;
+  readonly matched_ids: readonly string[];
+  readonly notice_text: string;
 }
 
 export async function fetchSyncAnomalies(
@@ -621,12 +738,133 @@ export async function fetchSyncAnomalies(
   if (params.unit_key && params.unit_key !== "all") {
     sp.set("unit_key", params.unit_key);
   }
+  if (params.rule_code && params.rule_code !== "all") {
+    sp.set("rule_code", params.rule_code);
+  }
+  if (params.owner_role && params.owner_role !== "all") {
+    sp.set("owner_role", params.owner_role);
+  }
+  if (params.owner_name?.trim()) {
+    sp.set("owner_name", params.owner_name.trim());
+  }
   if (params.project_code?.trim()) {
     sp.set("project_code", params.project_code.trim());
   }
   if (params.search?.trim()) sp.set("search", params.search.trim());
   const res = await authFetch(`/api/sync/anomalies?${sp.toString()}`, { signal });
   return parseJsonOrThrow<SyncAnomalyPageResponse>(res);
+}
+
+export async function fetchAnomaliesSummaryApi(
+  signal?: AbortSignal,
+): Promise<SyncAnomalySummaryData> {
+  const res = await authFetch("/api/sync/anomalies/summary", { signal });
+  const body = await parseJsonOrThrow<{ data: SyncAnomalySummaryData }>(res);
+  return body.data;
+}
+
+export async function scanAnomaliesApi(): Promise<SyncAnomalyScanResponse> {
+  const res = await authFetch("/api/sync/anomalies/scan", { method: "POST" });
+  return parseJsonOrThrow<SyncAnomalyScanResponse>(res);
+}
+
+export async function updateAnomalyApi(
+  anomalyId: string,
+  payload: SyncAnomalyUpdatePayload,
+): Promise<SyncAnomalyItem> {
+  const res = await authFetch(
+    `/api/sync/anomalies/${encodeURIComponent(anomalyId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  const body = await parseJsonOrThrow<{ data: SyncAnomalyItem }>(res);
+  return body.data;
+}
+
+export async function batchUpdateAnomaliesApi(
+  payload: SyncAnomalyBatchUpdatePayload,
+): Promise<SyncAnomalyBatchUpdateResponse> {
+  const res = await authFetch("/api/sync/anomalies/batch-update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<SyncAnomalyBatchUpdateResponse>(res);
+}
+
+export async function fetchAnomalyDispatchNoticeApi(params?: {
+  owner_role?: string;
+  owner_name?: string;
+  rule_code?: string;
+}): Promise<SyncAnomalyDispatchNoticeResponse> {
+  const sp = new URLSearchParams();
+  if (params?.owner_role && params.owner_role !== "all") {
+    sp.set("owner_role", params.owner_role);
+  }
+  if (params?.owner_name?.trim()) {
+    sp.set("owner_name", params.owner_name.trim());
+  }
+  if (params?.rule_code && params.rule_code !== "all") {
+    sp.set("rule_code", params.rule_code);
+  }
+  const qs = sp.toString();
+  const res = await authFetch(
+    `/api/sync/anomalies/dispatch-notice${qs ? `?${qs}` : ""}`,
+  );
+  return parseJsonOrThrow<SyncAnomalyDispatchNoticeResponse>(res);
+}
+
+export function buildAnomaliesExportUrl(params: {
+  status?: string;
+  severity?: string;
+  owner_role?: string;
+  rule_code?: string;
+  owner_name?: string;
+  unit_key?: string;
+  search?: string;
+}): string {
+  const sp = new URLSearchParams();
+  if (params.status && params.status !== "all") sp.set("status", params.status);
+  if (params.severity && params.severity !== "all") {
+    sp.set("severity", params.severity);
+  }
+  if (params.owner_role && params.owner_role !== "all") {
+    sp.set("owner_role", params.owner_role);
+  }
+  if (params.rule_code && params.rule_code !== "all") {
+    sp.set("rule_code", params.rule_code);
+  }
+  if (params.owner_name?.trim()) {
+    sp.set("owner_name", params.owner_name.trim());
+  }
+  if (params.unit_key?.trim() && params.unit_key !== "all") {
+    sp.set("unit_key", params.unit_key.trim());
+  }
+  if (params.search?.trim()) sp.set("search", params.search.trim());
+  const qs = sp.toString();
+  return `/api/sync/anomalies/export${qs ? `?${qs}` : ""}`;
+}
+
+export function buildAnomalyRawDocsExportUrl(params?: {
+  rule_code?: string;
+  owner_name?: string;
+  unit_key?: string;
+}): string {
+  const sp = new URLSearchParams();
+  sp.set(
+    "rule_code",
+    params?.rule_code && params.rule_code !== "all" ? params.rule_code : "all",
+  );
+  if (params?.owner_name?.trim()) {
+    sp.set("owner_name", params.owner_name.trim());
+  }
+  if (params?.unit_key?.trim() && params.unit_key !== "all") {
+    sp.set("unit_key", params.unit_key.trim());
+  }
+  return `/api/sync/anomalies/export-raw-docs?${sp.toString()}`;
 }
 
 export async function resolveAnomalyApi(
@@ -910,6 +1148,55 @@ export function useSyncAnomaliesQuery(params: SyncAnomaliesQueryParams) {
   });
 }
 
+export function useAnomalySummaryQuery() {
+  return useQuery({
+    queryKey: ["sync", "anomalies", "summary"],
+    queryFn: ({ signal }) => fetchAnomaliesSummaryApi(signal),
+    retry: 1,
+  });
+}
+
+export function useScanAnomaliesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => scanAnomaliesApi(),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync", "anomalies"] });
+      void qc.invalidateQueries({ queryKey: ["sync", "status"] });
+      void qc.invalidateQueries({ queryKey: ["sync", "topology"] });
+    },
+  });
+}
+
+export function useUpdateAnomalyMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      payload,
+    }: {
+      id: string;
+      payload: SyncAnomalyUpdatePayload;
+    }) => updateAnomalyApi(id, payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync", "anomalies"] });
+      void qc.invalidateQueries({ queryKey: ["sync", "status"] });
+    },
+  });
+}
+
+export function useBatchUpdateAnomaliesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: SyncAnomalyBatchUpdatePayload) =>
+      batchUpdateAnomaliesApi(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync", "anomalies"] });
+      void qc.invalidateQueries({ queryKey: ["sync", "status"] });
+    },
+  });
+}
+
 export function useBackfillJobsQuery(params?: {
   status?: string;
   limit?: number;
@@ -1153,6 +1440,8 @@ export interface SyncReconcilePreviewData {
   readonly generated_at: string;
   readonly total_active_rows: number;
   readonly would_freeze_count: number;
+  readonly soft_deleted_total?: number;
+  readonly purgeable_now?: number;
   readonly would_freeze_samples: readonly Record<string, unknown>[];
   readonly categories: Record<string, SyncReconcileCategoryData>;
   readonly upstream_anchor_keys: number;
@@ -1322,6 +1611,25 @@ export interface ProdImportConnPayload {
 
 export interface ProdImportStartPayload extends ProdImportConnPayload {
   readonly tables?: readonly string[];
+  readonly clear_all_before_import?: boolean;
+  readonly auto_refresh_wide_tables?: boolean;
+}
+
+export interface LocalSyncClearResponse {
+  readonly cleared: boolean;
+  readonly target_summary: string;
+  readonly cleared_tables: readonly string[];
+  readonly message: string;
+}
+
+export interface WideTablesRefreshResponse {
+  readonly ok: boolean;
+  readonly gross_margin_rows: number;
+  readonly receivables_rows: number;
+  readonly mrp_project_rows: number;
+  readonly duration_ms: number;
+  readonly refreshed_at: string;
+  readonly message: string;
 }
 
 export interface ProdImportTableMeta {
@@ -1338,6 +1646,7 @@ export interface ProdImportJobInfo {
   readonly total_rows: number;
   readonly per_table_counts: Readonly<Record<string, number>>;
   readonly skipped_tables: readonly string[];
+  readonly wide_tables_refresh?: WideTablesRefreshResponse | null;
   readonly started_at: string | null;
   readonly finished_at: string | null;
   readonly elapsed_seconds: number;
@@ -1407,4 +1716,80 @@ export async function startProdImportApi(
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow<ProdImportStartResponse>(res);
+}
+
+export async function clearLocalSyncDataApi(
+  includeWideTables = true,
+): Promise<LocalSyncClearResponse> {
+  const res = await authFetch("/api/sync/prod-import/clear-local", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ include_wide_tables: includeWideTables }),
+  });
+  return parseJsonOrThrow<LocalSyncClearResponse>(res);
+}
+
+export async function refreshAllWideTablesApi(): Promise<WideTablesRefreshResponse> {
+  const res = await authFetch("/api/sync/wide-tables/refresh", {
+    method: "POST",
+  });
+  return parseJsonOrThrow<WideTablesRefreshResponse>(res);
+}
+
+
+export interface SyncOvernightReportResponse {
+  readonly generated_at: string;
+  readonly window_label: string;
+  readonly total_active_units: number;
+  readonly overnight: {
+    readonly synced_units_count: number;
+    readonly failed_units_count: number;
+    readonly missed_units_count: number;
+    readonly rows_written: number;
+    readonly total_runs: number;
+    readonly missed_units: readonly { readonly unit_key: string; readonly title: string }[];
+  };
+  readonly freshness: {
+    readonly within_8h: number;
+    readonly h8_to_16h: number;
+    readonly h16_to_24h: number;
+    readonly within_24h: number;
+    readonly over_24h_count: number;
+    readonly freshness_24h_pct: number;
+    readonly stale_over_24h: readonly {
+      readonly unit_key: string;
+      readonly title: string;
+      readonly hours_ago: number | null;
+      readonly status: string;
+      readonly last_synced_at: string | null;
+    }[];
+    readonly failed_units: readonly {
+      readonly unit_key: string;
+      readonly title: string;
+      readonly error: string;
+    }[];
+  };
+  readonly reconcile_24h: {
+    readonly nightly_reconcile_ran: boolean;
+    readonly soft_deleted_rows: number;
+    readonly purged_rows: number;
+    readonly soft_pool_total: number;
+    readonly purgeable_7d: number;
+    readonly manual_review_alerts: readonly string[];
+  };
+  readonly needs_manual_action: boolean;
+  readonly manual_action_summary: string;
+}
+
+export async function fetchOvernightReportApi(): Promise<SyncOvernightReportResponse> {
+  const res = await authFetch("/api/sync/overnight-report");
+  return parseJsonOrThrow<SyncOvernightReportResponse>(res);
+}
+
+export function useOvernightReportQuery() {
+  return useQuery({
+    queryKey: ["sync", "overnight-report"],
+    queryFn: fetchOvernightReportApi,
+    refetchInterval: 30_000,
+  });
 }

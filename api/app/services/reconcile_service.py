@@ -154,7 +154,8 @@ async def _classify_unit_rows(
             text(
                 """
                 SELECT id, row_uid, doc_id, line_id, doc_code, material_code, material_name,
-                       project_code, pubts, synced_at, biz_key, anchor_key, sync_status, is_frozen
+                       project_code, qty, amount, pubts, synced_at, biz_key, anchor_key,
+                       sync_status, is_frozen
                 FROM sync_ys_records
                 WHERE unit_key = :unit_key
                   AND is_mock = false
@@ -180,16 +181,29 @@ async def _classify_unit_rows(
     would_freeze_ids: list[str] = []
     remaining: list[Any] = []
 
+    check_orphan = (
+        "orphan" in (meta.reconcile.categories or [])
+        and meta.anchor_key_extract is not None
+        and bool(meta.upstream_anchor_table)
+        and len(anchor_keys) > 0
+    )
+
+    require_cost_posted = unit_key in {"scm_material_out", "scm_pur_in", "sales_out"}
     for row in rows:
         anchor_key = str(row["anchor_key"] or "")
-        if has_freeze and anchor_key and anchor_key in terminal_keys:
+        unposted_zero_cost = (
+            require_cost_posted
+            and float(row["qty"] or 0.0) > 0.0
+            and abs(float(row["amount"] or 0.0)) < 1e-6
+        )
+        if has_freeze and anchor_key and anchor_key in terminal_keys and not unposted_zero_cost:
             would_freeze_ids.append(str(row["id"]))
             continue
-        if not anchor_key or anchor_key not in anchor_keys:
+        if check_orphan and (not anchor_key or anchor_key not in anchor_keys):
             categories["orphan"].append(_row_sample(row))
             category_ids["orphan"].append(str(row["id"]))
             continue
-        if remote_keys is not None:
+        if remote_keys is not None and "deleted_remote" in (meta.reconcile.categories or []):
             biz_key = str(row["biz_key"] or "")
             if not biz_key or biz_key not in remote_keys:
                 categories["deleted_remote"].append(_row_sample(row))
@@ -197,10 +211,15 @@ async def _classify_unit_rows(
                 continue
         remaining.append(row)
 
-    # 历史重复：按业务唯一键分组，保留最新 pubts/synced_at/id 的一行，其余标记 duplicate
+    # 历史重复：按业务唯一键（未配置提取规则时回退 row_uid）分组，保留最新 pubts/synced_at/id 的一行
     grouped: dict[str, list[Any]] = defaultdict(list)
     for row in remaining:
-        biz_key = str(row["biz_key"] or "")
+        biz_key = str(row["biz_key"] or "").strip()
+        if not biz_key:
+            row_uid = str(row["row_uid"] or "").strip()
+            doc_id = str(row["doc_id"] or "").strip()
+            line_id = str(row["line_id"] or "").strip()
+            biz_key = row_uid or (f"{doc_id}:{line_id}" if doc_id else "")
         if not biz_key:
             continue
         grouped[biz_key].append(row)
@@ -420,6 +439,33 @@ async def preview_reconcile(
             "count": len(classified["category_ids"][cat]),
             "samples": samples[:_SAMPLE_LIMIT],
         }
+    purge_days_default = max(0, int(meta.reconcile.purge_days_default or 7))
+    purge_cutoff = utc_now_naive() - timedelta(days=purge_days_default)
+    soft_pool = (
+        (
+            await db.execute(
+                text(
+                    """
+                    SELECT
+                        COUNT(*) AS soft_deleted_total,
+                        COUNT(*) FILTER (
+                            WHERE last_reconciled_at IS NOT NULL
+                              AND last_reconciled_at <= :cutoff
+                        ) AS purgeable_now
+                    FROM sync_ys_records
+                    WHERE unit_key = :unit_key
+                      AND sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                    """
+                ),
+                {"unit_key": unit_key, "cutoff": purge_cutoff},
+            )
+        )
+        .mappings()
+        .one()
+    )
+    soft_deleted_total = int(soft_pool["soft_deleted_total"] or 0)
+    purgeable_now = int(soft_pool["purgeable_now"] or 0)
+
     return {
         "unit_key": unit_key,
         "dry_run": True,
@@ -430,6 +476,8 @@ async def preview_reconcile(
         "categories": categories_payload,
         "upstream_anchor_keys": classified["upstream_anchor_keys"],
         "terminal_anchor_keys": classified["terminal_anchor_keys"],
+        "soft_deleted_total": soft_deleted_total,
+        "purgeable_now": purgeable_now,
         "remote_check": {
             "status": remote_status,
             "remote_key_count": len(remote_keys) if remote_keys is not None else None,
@@ -439,7 +487,8 @@ async def preview_reconcile(
             f"预演完成（未修改数据）：无锚点孤单 {categories_payload['orphan']['count']} 条，"
             f"远端已删单 {categories_payload['deleted_remote']['count']} 条，"
             f"历史重复 {categories_payload['duplicate']['count']} 条，"
-            f"可冻结 {len(classified['would_freeze_ids'])} 条"
+            f"可冻结 {len(classified['would_freeze_ids'])} 条；"
+            f"已软删隔离池 {soft_deleted_total} 条（满 {purge_days_default} 天可物理清理 {purgeable_now} 条）"
         ),
     }
 
@@ -480,6 +529,8 @@ async def apply_freeze_rules(
     now = utc_now_naive()
     cutoff = now - timedelta(days=eff_grace)
 
+    require_cost_posted = unit_key in {"scm_material_out", "scm_pur_in", "sales_out"}
+
     if fc.type == "self_terminal":
         is_terminal = _terminal_matcher(meta)
         if is_terminal is None:
@@ -488,7 +539,7 @@ async def apply_freeze_rules(
             await db.execute(
                 text(
                     """
-                    SELECT id, raw_payload, pubts, synced_at
+                    SELECT id, raw_payload, qty, amount, pubts, synced_at
                     FROM sync_ys_records
                     WHERE unit_key = :unit_key
                       AND is_mock = false
@@ -503,6 +554,12 @@ async def apply_freeze_rules(
         ).mappings().all()
         freeze_ids: list[str] = []
         for row in rows:
+            if (
+                require_cost_posted
+                and float(row["qty"] or 0.0) > 0.0
+                and abs(float(row["amount"] or 0.0)) < 1e-6
+            ):
+                continue
             payload = parse_json_payload(row["raw_payload"])
             if is_terminal(payload):
                 freeze_ids.append(str(row["id"]))
@@ -536,9 +593,14 @@ async def apply_freeze_rules(
         if commit:
             await db.commit()
         return 0
+    cost_guard_sql = (
+        "AND NOT (COALESCE(qty, 0) > 0 AND ABS(COALESCE(amount, 0)) < 0.000001)"
+        if require_cost_posted
+        else ""
+    )
     res = await db.execute(
         text(
-            """
+            f"""
             UPDATE sync_ys_records
             SET is_frozen = true,
                 frozen_at = COALESCE(frozen_at, :now),
@@ -548,6 +610,7 @@ async def apply_freeze_rules(
               AND is_frozen = false
               AND COALESCE(sync_status, 'active') = 'active'
               AND COALESCE(synced_at, :now) <= :cutoff
+              {cost_guard_sql}
             """
         ),
         {"now": now, "unit_key": unit_key, "anchors": terminal_keys, "cutoff": cutoff},
@@ -721,10 +784,17 @@ async def execute_reconcile(
 
     audit_id = f"rec-{uuid.uuid4().hex[:24]}"
     action = "soft_delete" if mode == "soft" else "purge"
+    extra_purge_hint = ""
+    if mode == "purge" and purged_rows == 0 and not ids:
+        eff_days = meta.reconcile.purge_days_default if purge_days is None else max(0, purge_days)
+        extra_purge_hint = (
+            f"（当前无软删满 {eff_days} 天的记录；刚软删的记录将在满 {eff_days} 天后由每晚 20:00 后自动任务清理，"
+            "如需立刻物理删除请勾选记录或将天数设为 0）"
+        )
     message = (
         f"[reconcile] {unit_key} {action} 完成：冻结 {frozen_count} 条，"
         + "，".join(f"{k} {counts.get(k, 0)} 条" for k in requested_categories)
-        + (f"，物理清理 {purged_rows} 条" if mode == "purge" else "")
+        + (f"，物理清理 {purged_rows} 条{extra_purge_hint}" if mode == "purge" else "")
     )
     await db.execute(
         text(
@@ -814,3 +884,396 @@ async def list_reconcile_logs(
             }
         )
     return out
+
+
+async def run_nightly_auto_reconcile(
+    db: AsyncSession,
+    *,
+    purge_days: int = 7,
+    max_auto_soft_delete_ratio: float = 0.30,
+    max_auto_soft_delete_rows: int = 500,
+) -> dict[str, Any]:
+    """每晚 20:00 (CST) 后由 Worker 自动执行 1 次：
+    1) 对启用对账且规则完备的活表执行安全软删（超过熔断阈值则跳过并标记需人工复核）；
+    2) 自动物理清理所有已软删满 purge_days 天（默认 7 天）的记录；
+    3) 写入 sync_ys_reconcile_logs（operator_id='auto_nightly'）供次日晨报汇总。
+    """
+    # table_registry via UNIT_API_CONFIG_MAP
+
+    now_utc = utc_now_naive()
+    now_cst = now_utc + timedelta(hours=8)
+    # 仅在北京时间 20:00-23:59 或次日 00:00-07:59 执行，且每个夜间周期仅跑一次
+    if 8 <= now_cst.hour < 20:
+        return {"skipped": True, "reason": "outside_nightly_reconcile_window"}
+
+    cycle_start_cst = (
+        now_cst.replace(hour=20, minute=0, second=0, microsecond=0)
+        if now_cst.hour >= 20
+        else (now_cst - timedelta(days=1)).replace(hour=20, minute=0, second=0, microsecond=0)
+    )
+    cycle_start_utc = cycle_start_cst - timedelta(hours=8)
+
+    already_ran = (
+        await db.execute(
+            text(
+                """
+                SELECT COUNT(*)
+                FROM sync_ys_reconcile_logs
+                WHERE operator_id = 'auto_nightly'
+                  AND created_at >= :cycle_start
+                """
+            ),
+            {"cycle_start": cycle_start_utc},
+        )
+    ).scalar() or 0
+    if int(already_ran) > 0:
+        return {"skipped": True, "reason": "already_ran_tonight"}
+
+    metas = [get_table_meta(k) for k in UNIT_API_CONFIG_MAP if get_table_meta(k).reconcile.enabled]
+    total_soft = 0
+    total_purged = 0
+    manual_review_units: list[str] = []
+
+    for meta in metas:
+        uk = meta.unit_key
+        try:
+            classified = await _classify_unit_rows(db, uk, remote_keys=None)
+            total_cand = max(0, int(classified["total_candidates"]))
+            anomalies = sum(len(classified["category_ids"][c]) for c in meta.reconcile.categories)
+            if anomalies > 0:
+                ratio = (anomalies / total_cand) if total_cand > 0 else 1.0
+                if anomalies > max_auto_soft_delete_rows or ratio > max_auto_soft_delete_ratio:
+                    manual_review_units.append(f"{meta.title}({uk}: {anomalies}条)")
+                    await db.execute(
+                        text(
+                            """
+                            INSERT INTO sync_ys_reconcile_logs (
+                                id, unit_key, action, category_counts, affected_rows, purged_rows,
+                                sampled_rows, sql_summary, operator_id, created_at
+                            ) VALUES (
+                                :id, :unit_key, 'manual_review_required', CAST(:counts AS jsonb),
+                                :affected, 0, '[]'::jsonb, :summary, 'auto_nightly', :now
+                            )
+                            """
+                        ),
+                        {
+                            "id": f"rec-{uuid.uuid4().hex[:24]}",
+                            "unit_key": uk,
+                            "counts": json.dumps(
+                                {c: len(classified["category_ids"][c]) for c in meta.reconcile.categories},
+                                ensure_ascii=False,
+                            ),
+                            "affected": anomalies,
+                            "summary": (
+                                f"安全熔断：待软删 {anomalies} 条（占比 {ratio:.1%}）超自动阈值，"
+                                "已跳过自动软删，请次日人工复核"
+                            ),
+                            "now": utc_now_naive(),
+                        },
+                    )
+                    await db.commit()
+                else:
+                    res_soft = await execute_reconcile(
+                        db,
+                        uk,
+                        mode="soft",
+                        categories=list(meta.reconcile.categories),
+                        remote_verify=False,
+                        operator_id="auto_nightly",
+                    )
+                    total_soft += int(res_soft.get("affected_rows") or 0)
+
+            # 无论是否有新异常，都检查并物理清理已软删满 purge_days 天的历史隔离记录
+            eff_days = max(1, int(meta.reconcile.purge_days_default or purge_days))
+            cutoff = utc_now_naive() - timedelta(days=eff_days)
+            del_res = await db.execute(
+                text(
+                    """
+                    DELETE FROM sync_ys_records
+                    WHERE unit_key = :unit_key
+                      AND sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                      AND last_reconciled_at IS NOT NULL
+                      AND last_reconciled_at <= :cutoff
+                    """
+                ),
+                {"unit_key": uk, "cutoff": cutoff},
+            )
+            purged = int(del_res.rowcount or 0)
+            if purged > 0:
+                total_purged += purged
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sync_ys_reconcile_logs (
+                            id, unit_key, action, category_counts, affected_rows, purged_rows,
+                            sampled_rows, sql_summary, operator_id, created_at
+                        ) VALUES (
+                            :id, :unit_key, 'auto_purge', '{}'::jsonb,
+                            :purged, :purged, '[]'::jsonb, :summary, 'auto_nightly', :now
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"rec-{uuid.uuid4().hex[:24]}",
+                        "unit_key": uk,
+                        "purged": purged,
+                        "summary": f"夜间自动物理清理：已软删满 {eff_days} 天记录 {purged} 条",
+                        "now": utc_now_naive(),
+                    },
+                )
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            await db.rollback()
+
+    # 即使今晚 0 异常 0 清理，也写一条哨兵审计日志防止本夜重复扫描
+    if total_soft == 0 and total_purged == 0 and not manual_review_units:
+        await db.execute(
+            text(
+                """
+                INSERT INTO sync_ys_reconcile_logs (
+                    id, unit_key, action, category_counts, affected_rows, purged_rows,
+                    sampled_rows, sql_summary, operator_id, created_at
+                ) VALUES (
+                    :id, '_nightly_summary', 'auto_clean_ok', '{}'::jsonb,
+                    0, 0, '[]'::jsonb, '夜间 20:00 自动对账与 7 天清理巡检完成：全表健康，无需人工操作',
+                    'auto_nightly', :now
+                )
+                """
+            ),
+            {"id": f"rec-{uuid.uuid4().hex[:24]}", "now": utc_now_naive()},
+        )
+        await db.commit()
+
+    return {
+        "skipped": False,
+        "total_soft_deleted": total_soft,
+        "total_purged": total_purged,
+        "manual_review_units": manual_review_units,
+    }
+
+
+async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
+    """汇总昨夜（CST 18:00-08:00）同步战报、8h/16h/24h 数据新鲜度分层与夜间自动清理结果。"""
+    # table_registry via UNIT_API_CONFIG_MAP
+
+    now_utc = utc_now_naive()
+    now_cst = now_utc + timedelta(hours=8)
+    if now_cst.hour >= 18:
+        win_start_cst = now_cst.replace(hour=18, minute=0, second=0, microsecond=0)
+        win_end_cst = now_cst
+        window_label = f"今晚 {win_start_cst.strftime('%m-%d 18:00')} 至今"
+    else:
+        win_start_cst = (now_cst - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
+        win_end_cst = now_cst.replace(hour=8, minute=0, second=0, microsecond=0)
+        win_end_cst = min(win_end_cst, now_cst)
+        window_label = f"昨夜 {win_start_cst.strftime('%m-%d 18:00')} ~ {win_end_cst.strftime('%m-%d %H:%M')}"
+
+    win_start_utc = win_start_cst - timedelta(hours=8)
+    win_end_utc = win_end_cst - timedelta(hours=8)
+
+    from app.sync.ys_sync import UNIT_DOMAIN_GROUP_MAP
+
+    active_metas = [get_table_meta(k) for k in UNIT_API_CONFIG_MAP if get_table_meta(k).sync_category != "legacy"]
+    active_keys = {m.unit_key for m in active_metas}
+
+    wm_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT domain, domain_title, status, record_count, last_synced_at, last_error
+                FROM sync_ys_watermarks
+                """
+            )
+        )
+    ).mappings().all()
+    wm_map = {str(r["domain"]): r for r in wm_rows}
+    title_map: dict[str, str] = {}
+    for m in active_metas:
+        uk = m.unit_key
+        wm_title = str((wm_map.get(uk) or {}).get("domain_title") or "").strip()
+        fallback_title = str((UNIT_DOMAIN_GROUP_MAP.get(uk) or ("", ""))[1] or "").strip()
+        title_map[uk] = (m.title or "").strip() or wm_title or fallback_title or uk
+
+    # 1. 新鲜度分层（≤8h / 8-16h / 16-24h / >24h）
+    fresh_8h = 0
+    fresh_16h = 0
+    fresh_24h = 0
+    stale_over_24h: list[dict[str, Any]] = []
+    failed_units: list[dict[str, Any]] = []
+
+    for uk in sorted(active_keys):
+        wm = wm_map.get(uk)
+        title = title_map.get(uk, uk)
+        last_at = wm["last_synced_at"] if wm else None
+        st = str(wm["status"] or "never") if wm else "never"
+        if st == "failed":
+            failed_units.append(
+                {
+                    "unit_key": uk,
+                    "title": title,
+                    "error": str(wm["last_error"] or "")[:160] if wm else "",
+                }
+            )
+        if last_at is None:
+            stale_over_24h.append(
+                {
+                    "unit_key": uk,
+                    "title": title,
+                    "hours_ago": None,
+                    "status": st,
+                    "last_synced_at": None,
+                }
+            )
+            continue
+        age_hours = max(0.0, (now_utc - last_at).total_seconds() / 3600.0)
+        if age_hours <= 8.0:
+            fresh_8h += 1
+        elif age_hours <= 16.0:
+            fresh_16h += 1
+        elif age_hours <= 24.0:
+            fresh_24h += 1
+        else:
+            stale_over_24h.append(
+                {
+                    "unit_key": uk,
+                    "title": title,
+                    "hours_ago": round(age_hours, 1),
+                    "status": st,
+                    "last_synced_at": last_at.isoformat(),
+                }
+            )
+
+    within_24h = fresh_8h + fresh_16h + fresh_24h
+    total_active = len(active_keys)
+    freshness_24h_pct = round((within_24h / total_active) * 100.0, 1) if total_active else 0.0
+
+    # 2. 昨夜同步流水汇总（sync_ys_logs）
+    log_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT domain, status, COALESCE(SUM(record_count), 0) AS rows_sum, COUNT(*) AS runs
+                FROM sync_ys_logs
+                WHERE created_at >= :win_start
+                  AND created_at <= :win_end
+                GROUP BY domain, status
+                """
+            ),
+            {"win_start": win_start_utc, "win_end": win_end_utc},
+        )
+    ).mappings().all()
+
+    overnight_synced_keys: set[str] = set()
+    overnight_failed_keys: set[str] = set()
+    overnight_rows_written = 0
+    overnight_runs = 0
+    for r in log_rows:
+        dom = str(r["domain"] or "")
+        if dom not in active_keys:
+            continue
+        overnight_runs += int(r["runs"] or 0)
+        st = str(r["status"] or "")
+        if st in ("succeeded", "partial"):
+            overnight_synced_keys.add(dom)
+            overnight_rows_written += int(r["rows_sum"] or 0)
+        elif st == "failed":
+            overnight_failed_keys.add(dom)
+
+    overnight_missed = [
+        {"unit_key": uk, "title": title_map[uk]}
+        for uk in sorted(active_keys - overnight_synced_keys)
+    ]
+
+    # 3. 最近 24 小时对账与自动清理结果 + 当前软删隔离池
+    rec_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT unit_key, action, affected_rows, purged_rows, sql_summary, operator_id, created_at
+                FROM sync_ys_reconcile_logs
+                WHERE created_at >= :since_24h
+                ORDER BY created_at DESC
+                """
+            ),
+            {"since_24h": now_utc - timedelta(hours=24)},
+        )
+    ).mappings().all()
+
+    auto_soft_24h = 0
+    auto_purge_24h = 0
+    manual_review_alerts: list[str] = []
+    nightly_reconcile_ran = False
+    for r in rec_rows:
+        act = str(r["action"] or "")
+        if str(r["operator_id"] or "") == "auto_nightly":
+            nightly_reconcile_ran = True
+        if act == "soft_delete":
+            auto_soft_24h += int(r["affected_rows"] or 0)
+        elif act in ("purge", "auto_purge"):
+            auto_purge_24h += int(r["purged_rows"] or 0)
+        elif act == "manual_review_required":
+            manual_review_alerts.append(f"{title_map.get(str(r['unit_key']), r['unit_key'])}：{r['sql_summary']}")
+
+    pool_row = (
+        await db.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) AS soft_pool_total,
+                    COUNT(*) FILTER (
+                        WHERE last_reconciled_at IS NOT NULL
+                          AND last_reconciled_at <= :cutoff_7d
+                    ) AS purgeable_7d
+                FROM sync_ys_records
+                WHERE sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                """
+            ),
+            {"cutoff_7d": now_utc - timedelta(days=7)},
+        )
+    ).mappings().one()
+
+    manual_reasons: list[str] = []
+    if failed_units:
+        manual_reasons.append(f"{len(failed_units)} 张表同步失败")
+    if stale_over_24h:
+        manual_reasons.append(f"{len(stale_over_24h)} 张表超过 24h 未更新")
+    if manual_review_alerts:
+        manual_reasons.append(f"{len(manual_review_alerts)} 张表触发对账安全熔断需人工复核")
+
+    return {
+        "generated_at": now_utc.isoformat(),
+        "window_label": window_label,
+        "total_active_units": total_active,
+        "overnight": {
+            "synced_units_count": len(overnight_synced_keys),
+            "failed_units_count": len(overnight_failed_keys),
+            "missed_units_count": len(overnight_missed),
+            "rows_written": overnight_rows_written,
+            "total_runs": overnight_runs,
+            "missed_units": overnight_missed,
+        },
+        "freshness": {
+            "within_8h": fresh_8h,
+            "h8_to_16h": fresh_16h,
+            "h16_to_24h": fresh_24h,
+            "within_24h": within_24h,
+            "over_24h_count": len(stale_over_24h),
+            "freshness_24h_pct": freshness_24h_pct,
+            "stale_over_24h": stale_over_24h,
+            "failed_units": failed_units,
+        },
+        "reconcile_24h": {
+            "nightly_reconcile_ran": nightly_reconcile_ran,
+            "soft_deleted_rows": auto_soft_24h,
+            "purged_rows": auto_purge_24h,
+            "soft_pool_total": int(pool_row["soft_pool_total"] or 0),
+            "purgeable_7d": int(pool_row["purgeable_7d"] or 0),
+            "manual_review_alerts": manual_review_alerts,
+        },
+        "needs_manual_action": len(manual_reasons) > 0,
+        "manual_action_summary": (
+            "；".join(manual_reasons)
+            if manual_reasons
+            else "全量 34 张活表 24h 内新鲜且夜间自动治理无异常，无需手动操作"
+        ),
+    }

@@ -15,13 +15,22 @@ from app.schemas.sync import (
     JoinExportPresetsResponse,
     JoinExportPreviewRequest,
     JoinExportPreviewResponse,
+    LocalSyncClearRequest,
+    LocalSyncClearResponse,
     ProdImportConnRequest,
     ProdImportStartRequest,
     ProdImportStartResponse,
     ProdImportStatusResponse,
     ProdImportTestResponse,
+    SyncAnomalyBatchUpdateRequest,
+    SyncAnomalyBatchUpdateResponse,
+    SyncAnomalyDispatchNoticeResponse,
     SyncAnomalyPageResponse,
     SyncAnomalyResolveResponse,
+    SyncAnomalyScanResponse,
+    SyncAnomalySummaryData,
+    SyncAnomalySummaryResponse,
+    SyncAnomalyUpdateRequest,
     SyncBackfillJobListResponse,
     SyncBackfillJobResponse,
     SyncBackfillStartRequest,
@@ -53,8 +62,10 @@ from app.schemas.sync import (
     SyncWatermarkListResponse,
     SyncWorkerPauseResponse,
     SyncZombieCleanupResponse,
+    WideTablesRefreshResponse,
 )
 from app.services import (
+    anomaly_governance_service,
     join_export_service,
     prod_import_service,
     reconcile_service,
@@ -201,6 +212,9 @@ async def list_anomalies(
     severity: str | None = Query(default=None),
     domain_group: str | None = Query(default=None),
     unit_key: str | None = Query(default=None),
+    rule_code: str | None = Query(default=None),
+    owner_role: str | None = Query(default=None),
+    owner_name: str | None = Query(default=None),
     project_code: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=120),
     db: AsyncSession = Depends(get_main_db),
@@ -214,10 +228,166 @@ async def list_anomalies(
         severity=severity,
         domain_group=domain_group,
         unit_key=unit_key,
+        rule_code=rule_code,
+        owner_role=owner_role,
+        owner_name=owner_name,
         project_code=project_code,
         search=search,
     )
     return SyncAnomalyPageResponse(data=items, meta=meta)
+
+
+@router.get(
+    "/anomalies/summary",
+    response_model=SyncAnomalySummaryResponse,
+    summary="查询业财异常修复进展总览（总体闭环率 + 部门排行 + 规则分布 + 责任人待办 + MRP门禁联动）",
+)
+async def get_anomalies_summary(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalySummaryResponse:
+    data = await anomaly_governance_service.get_anomaly_dashboard_summary(db)
+    return SyncAnomalySummaryResponse(data=SyncAnomalySummaryData(**data))
+
+
+@router.post(
+    "/anomalies/scan",
+    response_model=SyncAnomalyScanResponse,
+    summary="一键扫描全库 8 类业财数据异常并自动核销源头已修复项",
+)
+async def scan_anomalies_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalyScanResponse:
+    res = await anomaly_governance_service.scan_and_sync_anomalies(db)
+    return SyncAnomalyScanResponse(**res)
+
+
+@router.get(
+    "/anomalies/dispatch-notice",
+    response_model=SyncAnomalyDispatchNoticeResponse,
+    summary="生成可直接复制发送钉钉/企微/邮件的分部门与分责任人整改通知单",
+)
+async def get_anomalies_dispatch_notice(
+    owner_role: str | None = Query(default=None),
+    owner_name: str | None = Query(default=None),
+    rule_code: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalyDispatchNoticeResponse:
+    data = await anomaly_governance_service.generate_dispatch_notice(
+        db,
+        owner_role=owner_role,
+        owner_name=owner_name,
+        rule_code=rule_code,
+    )
+    return SyncAnomalyDispatchNoticeResponse(**data)
+
+
+@router.get(
+    "/anomalies/export",
+    summary="按筛选条件流式导出业财异常整改管理台账 UTF-8 BOM CSV",
+    responses={200: {"content": {"text/csv": {}}}},
+)
+async def export_anomalies_ledger_csv(
+    status_filter: str | None = Query(default=None, alias="status"),
+    severity: str | None = Query(default=None),
+    owner_role: str | None = Query(default=None),
+    rule_code: str | None = Query(default=None),
+    owner_name: str | None = Query(default=None),
+    unit_key: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=120),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> StreamingResponse:
+    filename = f"erp_anomaly_governance_{date.today().isoformat()}.csv"
+    gen = anomaly_governance_service.stream_anomalies_ledger_csv(
+        db,
+        status_filter=status_filter,
+        severity=severity,
+        owner_role=owner_role,
+        rule_code=rule_code,
+        owner_name=owner_name,
+        unit_key=unit_key,
+        search=search,
+    )
+    return StreamingResponse(
+        gen,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get(
+    "/anomalies/export-raw-docs",
+    summary="穿透导出底层全量待修复 ERP 原始单据明细 UTF-8 BOM CSV（直发经办人在用友逐单修改）",
+    responses={200: {"content": {"text/csv": {}}}},
+)
+async def export_raw_problem_docs_csv(
+    rule_code: str = Query(default="all", description="规则编码或 all"),
+    owner_name: str | None = Query(default=None, description="按经办人筛选"),
+    unit_key: str | None = Query(default=None, description="按用友单据模块筛选"),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> StreamingResponse:
+    suffix = rule_code if rule_code != "all" else "all_rules"
+    filename = f"erp_repair_raw_docs_{suffix}_{date.today().isoformat()}.csv"
+    gen = anomaly_governance_service.stream_raw_problem_docs_csv(
+        db,
+        rule_code=rule_code,
+        owner_name=owner_name,
+        unit_key=unit_key,
+    )
+    return StreamingResponse(
+        gen,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post(
+    "/anomalies/batch-update",
+    response_model=SyncAnomalyBatchUpdateResponse,
+    summary="批量更新异常整改状态、指派责任人或标记已派单通知",
+)
+async def batch_update_anomalies_endpoint(
+    payload: SyncAnomalyBatchUpdateRequest,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalyBatchUpdateResponse:
+    res = await anomaly_governance_service.batch_update_anomalies(
+        db,
+        ids=payload.ids,
+        owner_role=payload.owner_role,
+        rule_code=payload.rule_code,
+        owner_name=payload.owner_name,
+        next_status=payload.status,
+        assignee_user_name=payload.assignee_user_name,
+        mark_notified=payload.mark_notified,
+    )
+    return SyncAnomalyBatchUpdateResponse(**res)
+
+
+@router.patch(
+    "/anomalies/{anomaly_id}",
+    response_model=SyncAnomalyResolveResponse,
+    summary="更新单条异常整改状态（待修复/整改中/已闭环）、指派责任人或标记已派单",
+)
+async def update_anomaly_endpoint(
+    anomaly_id: str,
+    payload: SyncAnomalyUpdateRequest,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncAnomalyResolveResponse:
+    item = await anomaly_governance_service.update_single_anomaly(
+        db,
+        anomaly_id,
+        next_status=payload.status,
+        owner_role=payload.owner_role,
+        assignee_user_name=payload.assignee_user_name,
+        mark_notified=payload.mark_notified,
+    )
+    return SyncAnomalyResolveResponse(data=item)
 
 
 @router.patch(
@@ -933,6 +1103,54 @@ async def start_prod_import_endpoint(
         database=payload.database,
         username=payload.username,
         password=payload.password,
+        clear_all_before_import=payload.clear_all_before_import,
+        auto_refresh_wide_tables=payload.auto_refresh_wide_tables,
         operator=operator,
     )
     return ProdImportStartResponse(**data)
+
+
+@router.post(
+    "/prod-import/clear-local",
+    response_model=LocalSyncClearResponse,
+    summary="手动清空本地 127.0.0.1 开发/测试库全部 YS 同步表与经营分析宽表（生产硬锁拒绝）",
+)
+async def clear_local_sync_data_endpoint(
+    payload: LocalSyncClearRequest | None = None,
+    user: dict = Depends(require_roles("admin")),
+) -> LocalSyncClearResponse:
+    operator = str(user.get("sub") or "admin")
+    inc_wide = payload.include_wide_tables if payload is not None else True
+    data = await prod_import_service.clear_local_sync_data(
+        include_wide_tables=inc_wide,
+        operator=operator,
+    )
+    return LocalSyncClearResponse(**data)
+
+
+@router.post(
+    "/wide-tables/refresh",
+    response_model=WideTablesRefreshResponse,
+    summary="手动一键重算三大经营分析宽表（订单毛利 + 应收催收台账 + MRP 项目毛利）",
+)
+async def refresh_all_wide_tables_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(require_roles("admin")),
+) -> WideTablesRefreshResponse:
+    from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+    data = await refresh_all_wide_tables(db)
+    return WideTablesRefreshResponse(**data)
+
+
+@router.get(
+    "/overnight-report",
+    summary="昨夜同步战报、8/16/24h 数据新鲜度体检与夜间自动清理晨报",
+)
+async def get_overnight_report_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> dict:
+    from app.services.reconcile_service import get_overnight_sync_report
+
+    return await get_overnight_sync_report(db)

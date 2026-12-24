@@ -722,47 +722,243 @@ async def refresh_margins_cache(
     *,
     dry_run: bool = False,
 ) -> MrpCacheRefreshData:
-    """从 sync_ys_records 聚合销售/BOM/实际领料委外重算 mrp_project_margins（支持 dry_run 预览）。"""
+    """从 sync_ys_records 聚合销售/单版本BOM/实际领料委外重算 mrp_project_margins（严格剔除 mock 与草稿单）。"""
     started = time.monotonic()
     now = utc_now_naive()
 
-    # 按项目聚合销售订单
-    so_agg = (
+    def _jobj(raw_val: Any) -> dict[str, Any]:
+        if isinstance(raw_val, dict):
+            return raw_val
+        if not raw_val:
+            return {}
+        try:
+            obj = json.loads(str(raw_val))
+            return obj if isinstance(obj, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _fnum(val: Any, default: float = 0.0) -> float:
+        if val is None or isinstance(val, (bool, dict, list)):
+            return default
+        try:
+            v = float(val)
+            return v if math.isfinite(v) else default
+        except (TypeError, ValueError):
+            return default
+
+    # 1. 项目主档字典
+    mp_rows = (
         await db.execute(
             text(
                 """
-                SELECT
-                    COALESCE(NULLIF(project_code, ''), doc_code) AS target_key,
-                    MAX(NULLIF(project_code, '')) AS project_code,
-                    MAX(partner_name) AS customer_name,
-                    ARRAY_AGG(DISTINCT doc_code) AS so_codes,
-                    MIN(SUBSTRING(COALESCE(doc_date, ''), 1, 10)) AS earliest_date,
-                    MAX(SUBSTRING(COALESCE(doc_date, ''), 1, 10)) AS latest_date,
-                    COUNT(*) AS line_cnt,
-                    COALESCE(SUM(amount::double precision), 0) AS rev_with_tax
+                SELECT doc_code, project_code, material_name, raw_payload
                 FROM sync_ys_records
-                WHERE unit_key = 'sales_order'
+                WHERE unit_key = 'master_project'
+                  AND is_mock = false
                   AND COALESCE(status, '') <> 'DELETED'
                   AND COALESCE(sync_status, 'active') = 'active'
-                GROUP BY target_key
                 """
             )
         )
     ).mappings().all()
+    master_prj_name: dict[str, str] = {}
+    for mp in mp_rows:
+        raw = _jobj(mp["raw_payload"])
+        code = str(mp["project_code"] or raw.get("code") or mp["doc_code"] or "").strip()
+        if not code:
+            continue
+        nm = raw.get("name")
+        if isinstance(nm, dict):
+            nm = nm.get("zh_CN") or nm.get("zh") or ""
+        name_str = str(nm or mp["material_name"] or code).strip()
+        master_prj_name[code] = name_str or code
 
-    bom_counts = {
-        str(r["prj"]): int(r["cnt"] or 0)
-        for r in (
-            await db.execute(
-                text(
-                    "SELECT project_code AS prj, COUNT(*) AS cnt FROM sync_ys_records "
-                    "WHERE unit_key = 'mfg_bom' AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' AND project_code IS NOT NULL AND project_code <> '' "
-                    "GROUP BY project_code"
-                )
+    # 2. 物料单价与现存量（用于 Stage1 单版本 BOM 成本 & Stage2 账面/呆滞风险成本）
+    policy_rows = (
+        await db.execute(
+            text(
+                "SELECT material_code, default_unit_price, is_dedicated, moq, mpq, obsolescence_rate "
+                "FROM mrp_material_policies"
             )
-        ).mappings().all()
+        )
+    ).mappings().all()
+    policy_by_mat = {
+        str(r["material_code"]).strip(): dict(r) for r in policy_rows if r["material_code"]
     }
 
+    avail_by_mat: dict[str, float] = defaultdict(float)
+    for st in (
+        await db.execute(
+            text(
+                """
+                SELECT material_code, qty, raw_payload
+                FROM sync_ys_records
+                WHERE unit_key = 'scm_current_stock' AND is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
+                """
+            )
+        )
+    ).mappings().all():
+        raw = _jobj(st["raw_payload"])
+        mc = str(st["material_code"] or raw.get("product_code") or "").strip()
+        if mc:
+            aq = _fnum(raw.get("availableqty") or raw.get("currentqty"), float(st["qty"] or 0.0))
+            if aq > 0:
+                avail_by_mat[mc] += aq
+
+    inv_price_by_mat: dict[str, float] = {}
+    inv_agg: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
+    for ic in (
+        await db.execute(
+            text(
+                """
+                SELECT material_code, qty, amount, raw_payload
+                FROM sync_ys_records
+                WHERE unit_key = 'fin_inventory_cost' AND is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
+                """
+            )
+        )
+    ).mappings().all():
+        raw = _jobj(ic["raw_payload"])
+        mc = str(ic["material_code"] or raw.get("productCode") or "").strip()
+        if not mc:
+            continue
+        q = _fnum(raw.get("num"), float(ic["qty"] or 0.0))
+        m = _fnum(raw.get("money"), float(ic["amount"] or 0.0))
+        p = _fnum(raw.get("price"), (m / q) if (q > 0 and m > 0) else 0.0)
+        acc = inv_agg[mc]
+        if m > 0 and q > 0:
+            acc[0] += m
+            acc[1] += q
+        if p > 0:
+            acc[2] = p
+    for mc, (m_sum, q_sum, last_p) in inv_agg.items():
+        avg_p = (m_sum / q_sum) if (q_sum > 0 and m_sum > 0) else last_p
+        if avg_p > 0:
+            inv_price_by_mat[mc] = avg_p
+
+    po_price_by_mat: dict[str, tuple[float, str]] = {}
+    for po in (
+        await db.execute(
+            text(
+                """
+                SELECT material_code, doc_date, qty, amount, raw_payload
+                FROM sync_ys_records
+                WHERE unit_key = 'scm_purchase_order' AND is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
+                """
+            )
+        )
+    ).mappings().all():
+        mc = str(po["material_code"] or "").strip()
+        if not mc:
+            continue
+        raw = _jobj(po["raw_payload"])
+        tax_r = _fnum(raw.get("purchaseOrders_taxRate") or raw.get("taxRate"), 13.0)
+        p = _fnum(raw.get("purchaseOrders_natUnitPrice") or raw.get("natUnitPrice"), 0.0)
+        if p <= 0:
+            nat_tp = _fnum(
+                raw.get("purchaseOrders_natTaxUnitPrice") or raw.get("natTaxUnitPrice"), 0.0
+            )
+            if nat_tp > 0:
+                p = nat_tp / (1.0 + tax_r / 100.0)
+        if p <= 0:
+            q_po = _fnum(raw.get("purchaseOrders_qty") or raw.get("qty"), float(po["qty"] or 0.0))
+            nat_m = _fnum(raw.get("purchaseOrders_natMoney") or raw.get("natMoney"), 0.0)
+            if nat_m <= 0 and float(po["amount"] or 0.0) > 0:
+                nat_m = float(po["amount"]) / (1.0 + tax_r / 100.0)
+            if q_po > 0 and nat_m > 0:
+                p = nat_m / q_po
+        if p > 0:
+            dk = str(po["doc_date"] or "")[:10]
+            prev = po_price_by_mat.get(mc)
+            if prev is None or dk >= prev[1]:
+                po_price_by_mat[mc] = (p, dk)
+
+    def _unit_prices(mc: str) -> tuple[float, float]:
+        sp = inv_price_by_mat.get(mc, 0.0)
+        pp = po_price_by_mat.get(mc, (0.0, ""))[0]
+        pol = policy_by_mat.get(mc)
+        dp = float(pol["default_unit_price"] or 0.0) if pol else 0.0
+        stock_p = sp if sp > 0 else (pp if pp > 0 else dp)
+        buy_p = pp if pp > 0 else (dp if dp > 0 else sp)
+        return stock_p, buy_p
+
+    # 3. 最新单版本 BOM 索引（母件 + WBS）
+    parent_vers: dict[str, dict[str, tuple[str, list[tuple[str, float, float, float]]]]] = {}
+    wbs_vers: dict[str, dict[str, tuple[str, list[tuple[str, float, float, float]]]]] = {}
+    bom_counts: dict[str, int] = defaultdict(int)
+    for b in (
+        await db.execute(
+            text(
+                """
+                SELECT doc_code, project_code, material_code, qty, raw_payload
+                FROM sync_ys_records
+                WHERE unit_key = 'mfg_bom' AND is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
+                """
+            )
+        )
+    ).mappings().all():
+        raw = _jobj(b["raw_payload"])
+        p_code = str(raw.get("productCode") or b["doc_code"] or "").strip()
+        w_code = str(raw.get("wbsCode") or b["project_code"] or "").strip()
+        c_code = str(raw.get("bomComponent_productCode") or b["material_code"] or "").strip()
+        if w_code:
+            bom_counts[w_code] += 1
+        if not c_code or c_code == p_code:
+            continue
+        bom_id = str(
+            raw.get("bomId") or raw.get("BomComponent_bomId") or raw.get("versionCode") or "default"
+        ).strip()
+        sk = f"{raw.get('pubts') or raw.get('modifyTime') or ''}|{raw.get('versionCode') or ''}|{bom_id}"
+        nq = _fnum(
+            raw.get("BomComponent_numeratorQuantity")
+            or raw.get("numeratorQuantity")
+            or raw.get("BomComponent_quantity"),
+            float(b["qty"] or 1.0),
+        )
+        dq = max(
+            0.0001,
+            _fnum(
+                raw.get("BomComponent_denominatorQuantity") or raw.get("denominatorQuantity"),
+                1.0,
+            ),
+        )
+        sr_raw = _fnum(raw.get("BomComponent_scrap") or raw.get("scrap"), 0.0)
+        sr = (sr_raw / 100.0) if sr_raw > 1.0 else max(0.0, sr_raw)
+        fl = max(0.0, _fnum(raw.get("bomComponent_mustLossQuantity"), 0.0))
+        edge = (c_code, (nq / dq) if (nq / dq) > 0 else 1.0, sr, fl)
+        if p_code:
+            bv = parent_vers.setdefault(p_code, {})
+            if bom_id not in bv:
+                bv[bom_id] = (sk, [edge])
+            else:
+                psk, el = bv[bom_id]
+                el.append(edge)
+                if sk > psk:
+                    bv[bom_id] = (sk, el)
+        if w_code:
+            wv = wbs_vers.setdefault(w_code, {})
+            if bom_id not in wv:
+                wv[bom_id] = (sk, [edge])
+            else:
+                psk, el = wv[bom_id]
+                el.append(edge)
+                if sk > psk:
+                    wv[bom_id] = (sk, el)
+
+    bom_by_parent = {
+        k: max(v.values(), key=lambda x: x[0])[1] for k, v in parent_vers.items() if v
+    }
+    bom_by_wbs = {k: max(v.values(), key=lambda x: x[0])[1] for k, v in wbs_vers.items() if v}
+
+    # 4. 实际领料与委外成本
     cost_map: dict[str, dict[str, float]] = defaultdict(lambda: {"mat": 0.0, "sub": 0.0})
     for r in (
         await db.execute(
@@ -771,6 +967,7 @@ async def refresh_margins_cache(
                 SELECT project_code AS prj, unit_key, COALESCE(SUM(amount::double precision), 0) AS amt
                 FROM sync_ys_records
                 WHERE unit_key IN ('scm_material_out', 'mfg_subcontract_order')
+                  AND is_mock = false
                   AND COALESCE(status, '') <> 'DELETED'
                   AND COALESCE(sync_status, 'active') = 'active'
                   AND project_code IS NOT NULL AND project_code <> ''
@@ -779,23 +976,174 @@ async def refresh_margins_cache(
             )
         )
     ).mappings().all():
-        prj = str(r["prj"])
+        prj_k = str(r["prj"]).strip()
         if str(r["unit_key"]) == "scm_material_out":
-            cost_map[prj]["mat"] = float(r["amt"] or 0.0)
+            cost_map[prj_k]["mat"] = float(r["amt"] or 0.0)
         else:
-            cost_map[prj]["sub"] = float(r["amt"] or 0.0)
+            cost_map[prj_k]["sub"] = float(r["amt"] or 0.0)
+
+    # 5. 按项目聚合有效销售订单（剔除 mock 与开立草稿单，按真实人民币含税/不含税聚合）
+    so_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT doc_code, doc_date, status, partner_name, project_code,
+                       material_code, qty, amount, raw_payload
+                FROM sync_ys_records
+                WHERE unit_key = 'sales_order'
+                  AND is_mock = false
+                  AND COALESCE(status, '') <> 'DELETED'
+                  AND COALESCE(sync_status, 'active') = 'active'
+                """
+            )
+        )
+    ).mappings().all()
+
+    prj_groups: dict[str, dict[str, Any]] = {}
+    for so in so_rows:
+        raw = _jobj(so["raw_payload"])
+        st_raw = str(
+            raw.get("nextStatusName")
+            or raw.get("nextStatus")
+            or raw.get("statusCode")
+            or so["status"]
+            or ""
+        ).strip()
+        if st_raw in ("开立", "DRAFT", "OPPOSE", "SUBMIT"):
+            continue
+        doc_code = str(raw.get("code") or so["doc_code"] or "").strip()
+        if not doc_code:
+            continue
+        odp = _jobj(raw.get("orderDetailPrices"))
+        op = _jobj(raw.get("orderPrices"))
+        odc = _jobj(raw.get("orderDefineCharacter"))
+        prj = str(
+            so["project_code"]
+            or raw.get("projectId_code")
+            or raw.get("orderDefineCharacter__TR20")
+            or odc.get("TR20")
+            or ""
+        ).strip()
+        tk = prj if (prj and prj != "FXM") else doc_code
+        tax_r = _fnum(raw.get("taxRate"), 13.0)
+        exch_r = (
+            _fnum(raw.get("orderDefineCharacter__TR65"), 0.0)
+            or _fnum(odc.get("TR65"), 0.0)
+            or _fnum(op.get("exchRate"), 1.0)
+            or 1.0
+        )
+        nat_sum = _fnum(odp.get("natSum") or raw.get("natSum"), 0.0)
+        nat_money = _fnum(odp.get("natMoney") or raw.get("natMoney"), 0.0)
+        if nat_sum <= 0:
+            ori_sum = _fnum(raw.get("oriSum"), float(so["amount"] or 0.0))
+            nat_sum = ori_sum * exch_r if ori_sum > 0 else 0.0
+        if nat_money <= 0 and nat_sum > 0:
+            nat_money = nat_sum / (1.0 + tax_r / 100.0)
+
+        ord_q = max(0.0, _fnum(raw.get("qty"), float(so["qty"] or 0.0)))
+        del_q = max(
+            0.0,
+            _fnum(raw.get("totalOutStockQuantity"), 0.0),
+            _fnum(raw.get("sendQty"), 0.0),
+        )
+        mat_code = str(raw.get("productCode") or raw.get("skuCode") or so["material_code"] or "").strip()
+        d_str = str(raw.get("vouchdate") or so["doc_date"] or "")[:10]
+        prj_name_hint = str(
+            raw.get("orderDefineCharacter__TR21")
+            or odc.get("TR21")
+            or raw.get("projectId_name")
+            or ""
+        ).strip()
+
+        g = prj_groups.get(tk)
+        if g is None:
+            g = {
+                "target_key": tk,
+                "project_code": prj if prj else None,
+                "project_name": master_prj_name.get(prj) or prj_name_hint or prj or doc_code,
+                "customer_name": str(raw.get("agentId_name") or so["partner_name"] or "").strip() or None,
+                "so_codes": set(),
+                "earliest": d_str or None,
+                "latest": d_str or None,
+                "line_cnt": 0,
+                "rev_tax": 0.0,
+                "rev_ex": 0.0,
+                "ord_qty_sum": 0.0,
+                "del_qty_sum": 0.0,
+                "mat_demands": defaultdict(float),
+                "has_bom_match": False,
+                "fallback_cost": 0.0,
+            }
+            prj_groups[tk] = g
+        g["so_codes"].add(doc_code)
+        g["line_cnt"] += 1
+        g["rev_tax"] += nat_sum
+        g["rev_ex"] += nat_money
+        g["ord_qty_sum"] += ord_q
+        g["del_qty_sum"] += min(ord_q, del_q) if ord_q > 0 else del_q
+        if d_str:
+            if not g["earliest"] or d_str < g["earliest"]:
+                g["earliest"] = d_str
+            if not g["latest"] or d_str > g["latest"]:
+                g["latest"] = d_str
+
+        edges = bom_by_parent.get(mat_code) or (bom_by_wbs.get(prj) if (prj and prj != "FXM") else None)
+        if edges:
+            g["has_bom_match"] = True
+            for c_code, uq, sr, fl in edges:
+                g["mat_demands"][c_code] += ord_q * uq * (1.0 + sr) + fl
+        else:
+            sp, _ = _unit_prices(mat_code)
+            if sp > 0 and ord_q > 0:
+                g["fallback_cost"] += ord_q * sp
 
     upserted = 0
     if not dry_run:
-        for row in so_agg:
-            tk = str(row["target_key"])
-            prj = row["project_code"]
-            rev_tax = float(row["rev_with_tax"] or 0.0)
-            rev_ex = rev_tax / 1.13
-            bom_cnt = bom_counts.get(prj or tk, 0)
-            act_mat = cost_map.get(prj or tk, {}).get("mat", 0.0)
-            act_sub = cost_map.get(prj or tk, {}).get("sub", 0.0)
-            so_codes = [str(c) for c in (row["so_codes"] or []) if c][:50]
+        # 跨进程/跨容器（多 Uvicorn Worker + Sync Worker）事务级互斥锁
+        await db.execute(text("SELECT pg_advisory_xact_lock(91827303)"))
+        active_keys: list[str] = []
+        for tk, g in prj_groups.items():
+            prj = g["project_code"]
+            is_real_prj = bool(prj and prj != "FXM")
+            in_mp = bool(is_real_prj and prj in master_prj_name)
+            bom_cnt = bom_counts.get(prj, 0) if is_real_prj else 0
+
+            s1_cost = float(g["fallback_cost"])
+            s2_book = float(g["fallback_cost"])
+            s2_obs = 0.0
+            for c_code, gross_q in g["mat_demands"].items():
+                sp, bp = _unit_prices(c_code)
+                s1_cost += gross_q * sp
+                lock_q = min(gross_q, avail_by_mat.get(c_code, 0.0))
+                buy_q = max(0.0, gross_q - lock_q)
+                s2_book += lock_q * sp + buy_q * bp
+                pol = policy_by_mat.get(c_code)
+                if pol and bool(pol.get("is_dedicated")) and buy_q > 0:
+                    moq_v = max(1.0, float(pol.get("moq") or 1.0))
+                    mpq_v = max(1.0, float(pol.get("mpq") or 1.0))
+                    sug_q = max(moq_v, math.ceil(buy_q / mpq_v) * mpq_v)
+                    s2_obs += max(0.0, sug_q - buy_q) * bp * float(pol.get("obsolescence_rate") or 1.0)
+
+            s1_source = (
+                "bom"
+                if g["has_bom_match"]
+                else ("stock_fallback" if s1_cost > 0 else "missing")
+            )
+            deliv_pct = (
+                round(min(100.0, (g["del_qty_sum"] / g["ord_qty_sum"]) * 100.0), 1)
+                if g["ord_qty_sum"] > 0
+                else 0.0
+            )
+            # 严禁将公共 FXM 非项目领料池重复累加到每张独立 FXM 销售单上导致实际成本虚增百倍
+            if is_real_prj:
+                act_mat = round(cost_map.get(prj, {}).get("mat", 0.0), 2)
+                act_sub = round(cost_map.get(prj, {}).get("sub", 0.0), 2)
+            else:
+                act_mat = round(s1_cost * (deliv_pct / 100.0), 2) if deliv_pct > 0 else 0.0
+                act_sub = 0.0
+            so_codes = sorted(g["so_codes"])[:50]
+            tk_clean = tk[:160]
+            active_keys.append(tk_clean)
 
             await db.execute(
                 text(
@@ -811,57 +1159,82 @@ async def refresh_margins_cache(
                         stage3_actual_mat_cost, stage3_subcontract_cost, computed_at
                     ) VALUES (
                         :id, :target_key, :project_code, :project_name,
-                        false, true, :has_bom, :has_mat_out,
+                        :in_mp, true, :has_bom, :has_mat_out,
                         false, false, :project_status, :customer_name,
                         :so_codes_json, :earliest, :latest,
-                        0, :line_cnt, :bom_cnt,
+                        :deliv_pct, :line_cnt, :bom_cnt,
                         :rev_tax, :rev_ex,
-                        :s1_mat, :s1_source, :s2_mat, 0,
+                        :s1_mat, :s1_source, :s2_mat, :s2_obs,
                         :act_mat, :act_sub, :now
                     )
                     ON CONFLICT (target_key) DO UPDATE SET
+                        project_code = EXCLUDED.project_code,
+                        project_name = EXCLUDED.project_name,
+                        in_master_project = EXCLUDED.in_master_project,
                         has_sales_order = true,
                         has_bom = EXCLUDED.has_bom,
                         has_material_out = EXCLUDED.has_material_out,
+                        project_status = EXCLUDED.project_status,
+                        customer_name = EXCLUDED.customer_name,
+                        sales_order_codes_json = EXCLUDED.sales_order_codes_json,
+                        earliest_order_date = EXCLUDED.earliest_order_date,
+                        latest_order_date = EXCLUDED.latest_order_date,
+                        delivery_progress_pct = EXCLUDED.delivery_progress_pct,
                         order_line_count = EXCLUDED.order_line_count,
                         bom_line_count = EXCLUDED.bom_line_count,
                         revenue_with_tax = EXCLUDED.revenue_with_tax,
                         revenue_ex_tax = EXCLUDED.revenue_ex_tax,
+                        stage1_mat_cost = EXCLUDED.stage1_mat_cost,
+                        stage1_source = EXCLUDED.stage1_source,
+                        stage2_book_mat_cost = EXCLUDED.stage2_book_mat_cost,
+                        stage2_obs_cost = EXCLUDED.stage2_obs_cost,
                         stage3_actual_mat_cost = EXCLUDED.stage3_actual_mat_cost,
                         stage3_subcontract_cost = EXCLUDED.stage3_subcontract_cost,
                         computed_at = EXCLUDED.computed_at
                     """
                 ),
                 {
-                    "id": tk[:160],
-                    "target_key": tk[:160],
-                    "project_code": prj,
-                    "project_name": prj,
-                    "has_bom": bom_cnt > 0,
+                    "id": tk_clean,
+                    "target_key": tk_clean,
+                    "project_code": prj[:64] if prj else None,
+                    "project_name": str(g["project_name"] or tk_clean)[:200],
+                    "in_mp": in_mp,
+                    "has_bom": bool(g["has_bom_match"] or bom_cnt > 0),
                     "has_mat_out": act_mat > 0,
-                    "project_status": "in_progress" if prj else "unassigned",
-                    "customer_name": row["customer_name"],
+                    "project_status": "completed" if deliv_pct >= 99.0 else ("in_progress" if prj else "unassigned"),
+                    "customer_name": str(g["customer_name"])[:200] if g["customer_name"] else None,
                     "so_codes_json": json.dumps(so_codes, ensure_ascii=False),
-                    "earliest": row["earliest_date"] or None,
-                    "latest": row["latest_date"] or None,
-                    "line_cnt": int(row["line_cnt"] or 0),
+                    "earliest": g["earliest"],
+                    "latest": g["latest"],
+                    "deliv_pct": deliv_pct,
+                    "line_cnt": int(g["line_cnt"]),
                     "bom_cnt": bom_cnt,
-                    "rev_tax": rev_tax,
-                    "rev_ex": rev_ex,
-                    "s1_mat": act_mat,
-                    "s1_source": "bom" if bom_cnt > 0 else "order_cost",
-                    "s2_mat": act_mat,
+                    "rev_tax": round(g["rev_tax"], 2),
+                    "rev_ex": round(g["rev_ex"], 2),
+                    "s1_mat": round(s1_cost, 2),
+                    "s1_source": s1_source,
+                    "s2_mat": round(s2_book, 2),
+                    "s2_obs": round(s2_obs, 2),
                     "act_mat": act_mat,
                     "act_sub": act_sub,
                     "now": now,
                 },
             )
             upserted += 1
+
+        if active_keys:
+            await db.execute(
+                text(
+                    "DELETE FROM mrp_project_margins "
+                    "WHERE is_archived = false AND NOT (target_key = ANY(:keys))"
+                ),
+                {"keys": active_keys},
+            )
         await db.commit()
 
     return MrpCacheRefreshData(
         dryRun=dry_run,
-        scannedProjects=len(so_agg),
+        scannedProjects=len(prj_groups),
         upsertedRows=upserted,
         durationMs=max(1, int((time.monotonic() - started) * 1000)),
         computedAt=now.isoformat(),

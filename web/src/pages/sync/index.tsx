@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  Calculator,
   Database,
   DatabaseBackup,
   FileSpreadsheet,
@@ -16,12 +17,14 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 // [YS_SYNC_UPGRADE_V2] [YS_SYNC_V4_GOVERNANCE]
 import {
   cleanupSyncZombiesApi,
   pauseSyncWorkerApi,
+  refreshAllWideTablesApi,
   resumeSyncWorkerApi,
   triggerFastChannelApi,
   useSyncSettingsQuery,
@@ -82,9 +85,12 @@ export default function SyncPage() {
     rawTab === "backfill" ? "backfill" : rawTab === "logs" ? "logs" : "config",
   );
 
+  const queryClient = useQueryClient();
   const [joinExportOpen, setJoinExportOpen] = useState(false);
   const [prodImportOpen, setProdImportOpen] = useState(false);
-  const [opsBusy, setOpsBusy] = useState<"fast" | "zombie" | "pause" | null>(null);
+  const [opsBusy, setOpsBusy] = useState<
+    "fast" | "zombie" | "pause" | "wide" | null
+  >(null);
   const [opsBanner, setOpsBanner] = useState<string | null>(null);
 
   const settingsQuery = useSyncSettingsQuery();
@@ -147,6 +153,24 @@ export default function SyncPage() {
       void statusQuery.refetch();
     } catch (err) {
       setOpsBanner(`调度控制失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOpsBusy(null);
+    }
+  };
+
+  const handleRefreshWideTables = async () => {
+    setOpsBusy("wide");
+    setOpsBanner(null);
+    try {
+      const res = await refreshAllWideTablesApi();
+      setOpsBanner(res.message);
+      void queryClient.invalidateQueries({ queryKey: ["gross-margin"] });
+      void queryClient.invalidateQueries({ queryKey: ["cockpit"] });
+      void queryClient.invalidateQueries({ queryKey: ["mrp"] });
+    } catch (err) {
+      setOpsBanner(
+        `三大经营宽表重算失败：${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       setOpsBusy(null);
     }
@@ -215,6 +239,27 @@ export default function SyncPage() {
           <Button
             variant="outline"
             size="sm"
+            render={<Link to="/platform/data-quality" />}
+            title="进入 ERP 数据校验与异常修复协同中心：查看各部门修复闭环率、生成催办通知单、导出底层待修单据 CSV"
+          >
+            <ShieldAlert className="size-3.5 text-red-600" />
+            异常修复与派单 ({statusData?.summary.open_anomalies_count ?? 0})
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={opsBusy !== null}
+            onClick={() => void handleRefreshWideTables()}
+            title="手动重算订单毛利宽表、应收催收台账与 MRP 项目毛利三大经营宽表"
+          >
+            <Calculator
+              className={`size-3.5 ${opsBusy === "wide" ? "animate-spin" : ""}`}
+            />
+            {opsBusy === "wide" ? "重算宽表中..." : "重算三大宽表"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
             onClick={() => void statusQuery.refetch()}
             disabled={statusQuery.isFetching}
           >
@@ -228,10 +273,10 @@ export default function SyncPage() {
               variant="outline"
               size="sm"
               onClick={() => setProdImportOpen(true)}
-              title="仅开发/测试环境可见：从生产 PostgreSQL 只读导入 YS 镜像数据"
+              title="仅开发/测试环境可见：清空本地同步表或从生产 PostgreSQL 只读同步 YS 净数据"
             >
               <DatabaseBackup className="size-3.5 text-blue-600" />
-              开发导数
+              清理 / 同步生产数据
             </Button>
           )}
         </div>

@@ -11,6 +11,8 @@ from app.schemas.gross_margin import (
     GmDrilldownResponse,
     GmFilterOptionsResponse,
     GmOverviewResponse,
+    GmRefreshRequest,
+    GmRefreshResponse,
     GmRefreshStatusResponse,
     GmSelectionSummaryRequest,
     GmSelectionSummaryResponse,
@@ -156,6 +158,23 @@ async def read_gross_margin_status(
 ) -> GmRefreshStatusResponse:
     st = await gross_margin_service.get_refresh_status(db)
     return GmRefreshStatusResponse(data=st)
+
+
+@router.post(
+    "/refresh",
+    response_model=GmRefreshResponse,
+    summary="手动触发订单毛利宽表全量重算（单版本BOM+本位币收入+在制品成本配比隔离）",
+)
+async def refresh_gross_margin_endpoint(
+    payload: GmRefreshRequest | None = None,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> GmRefreshResponse:
+    eff_pct = payload.laborOverheadPct if payload is not None else 8.0
+    res = await gross_margin_service.refresh_gross_margin_wide_table(
+        db, labor_overhead_pct=eff_pct
+    )
+    return GmRefreshResponse(data=res)
 
 
 @router.post(

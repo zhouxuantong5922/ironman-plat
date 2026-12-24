@@ -112,6 +112,29 @@ class GmRefreshStatusResponse(CamelBaseModel):
     data: GmRefreshStatus
 
 
+class GmRefreshRequest(CamelBaseModel):
+    laborOverheadPct: float = Field(
+        default=8.0,
+        ge=0.0,
+        le=100.0,
+        alias="laborOverheadPct",
+        description="工费分摊比例 (%)，默认 8.0",
+    )
+
+
+class GmRefreshResult(CamelBaseModel):
+    skipped: bool = False
+    scannedSalesLines: int = 0
+    upsertedRows: int = 0
+    removedRows: int = 0
+    durationMs: int = 0
+    refreshedAt: str
+
+
+class GmRefreshResponse(CamelBaseModel):
+    data: GmRefreshResult
+
+
 class GmCurrencyBreakdownItem(CamelBaseModel):
     currency: str
     orderCount: int

@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  Calculator,
   Download,
   FileSearch,
   MessageSquareText,
@@ -50,6 +51,8 @@ export function ReceivablesLedgersSection({
   onPageChange,
   onPageSizeChange,
   onRefetch,
+  onRebuild,
+  isRebuilding = false,
   onOpenDetail,
 }: {
   readonly filters: ReceivablesLedgersFilterParams;
@@ -69,6 +72,8 @@ export function ReceivablesLedgersSection({
   readonly onPageChange: (nextPage: number) => void;
   readonly onPageSizeChange: (nextSize: number) => void;
   readonly onRefetch: () => void;
+  readonly onRebuild?: () => void;
+  readonly isRebuilding?: boolean;
   readonly onOpenDetail: (ledgerId: string) => void;
 }) {
   const handleExport = () => {
@@ -84,6 +89,20 @@ export function ReceivablesLedgersSection({
           {(meta?.total ?? 0).toLocaleString("zh-CN")} 笔）
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">
+          {onRebuild && (
+            <Button
+              size="sm"
+              variant="default"
+              onClick={onRebuild}
+              disabled={isRebuilding}
+              title="从最新 YS 应收事项/发票/收款单重算催收台账（孙表去重 + 红字冲抵 + 保留催收跟进记录）"
+            >
+              <Calculator
+                className={`size-3.5 ${isRebuilding ? "animate-spin" : ""}`}
+              />
+              {isRebuilding ? "重算台账中…" : "重算应收台账"}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"

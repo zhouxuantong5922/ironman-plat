@@ -184,7 +184,8 @@ async def _load_bom_parent_codes(db: AsyncSession) -> set[str]:
       AND doc_code IS NOT NULL AND doc_code <> ''
     """
     try:
-        rows = (await db.execute(text(sql))).scalars().all()
+        async with db.begin_nested():
+            rows = (await db.execute(text(sql))).scalars().all()
     except Exception:  # pragma: no cover
         logger.warning("load bom parent codes failed", exc_info=True)
         return set()
@@ -343,8 +344,8 @@ async def _load_subcontract_rows(db: AsyncSession) -> list[dict[str, Any]]:
 async def _load_material_categories(db: AsyncSession) -> dict[str, str]:
     sql = f"""
     SELECT
-        raw_payload::jsonb->>'code' AS code,
-        COALESCE(raw_payload::jsonb->>'manageClassName', raw_payload::jsonb->>'manageClassCode', raw_payload::jsonb->>'productFamily')
+        j->>'code' AS code,
+        COALESCE(j->>'manageClassName', j->>'manageClassCode', j->>'productFamily')
             AS category
     FROM (
         SELECT raw_payload::jsonb AS j
@@ -352,10 +353,11 @@ async def _load_material_categories(db: AsyncSession) -> dict[str, str]:
         WHERE unit_key = 'master_material' AND is_mock = false AND {_NON_DELETED}
         LIMIT 50000
     ) t
-    WHERE COALESCE(raw_payload::jsonb->>'manageClassName', raw_payload::jsonb->>'manageClassCode', raw_payload::jsonb->>'productFamily') <> ''
+    WHERE COALESCE(j->>'manageClassName', j->>'manageClassCode', j->>'productFamily', '') <> ''
     """
     try:
-        rows = (await db.execute(text(sql))).mappings().all()
+        async with db.begin_nested():
+            rows = (await db.execute(text(sql))).mappings().all()
     except Exception:  # pragma: no cover - 分类仅用于白名单判断，失败不阻断巡检
         logger.warning("load material categories failed", exc_info=True)
         return {}

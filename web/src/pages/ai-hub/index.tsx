@@ -51,7 +51,7 @@ import {
   fetchAiSessionMessagesApi,
   fetchAiSessionsApi,
   parseAiAttachmentApi,
-  sendAiChatApi,
+  sendAiChatStreamApi,
   testAiProviderApi,
   updateAiProviderApi,
   updateAiSessionApi,
@@ -73,6 +73,8 @@ interface ChatMessage {
   readonly id: string;
   readonly role: "user" | "assistant";
   readonly text: string;
+  readonly reasoningText?: string;
+  readonly isStreaming?: boolean;
   readonly meta?: AiChatResponse | null;
   readonly isError?: boolean;
   readonly attachedNames?: readonly string[];
@@ -514,6 +516,7 @@ export function AiHubPage() {
   const [modelOverride, setModelOverride] = useState("");
   const [allowExternalSummary, setAllowExternalSummary] = useState(true);
   const [allowWebSearch, setAllowWebSearch] = useState(false);
+  const [enableThinking, setEnableThinking] = useState(false);
   const [selectedTools, setSelectedTools] = useState<string[]>([]);
   const [selectedKbs, setSelectedKbs] = useState<string[]>([]);
   const [input, setInput] = useState("");
@@ -906,48 +909,119 @@ export function AiHubPage() {
       },
     ]);
 
+    const streamMsgId = `a_${Date.now()}`;
+    const requestThinking = enableThinking;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: streamMsgId,
+        role: "assistant",
+        text: "",
+        reasoningText: "",
+        isStreaming: true,
+      },
+    ]);
+
     try {
-      const res = await sendAiChatApi({
-        question: q,
-        scene: useScene,
-        provider_key: provider,
-        model_override:
-          provider === "ollama" && modelOverride.trim()
-            ? modelOverride.trim()
-            : undefined,
-        allow_external_summary: allowExternalSummary,
-        allow_web_search: allowWebSearch,
-        selected_tools:
-          useScene === "codex_analysis" || useScene === "biz_data"
-            ? useTools.length > 0
-              ? useTools
-              : undefined
-            : undefined,
-        selected_kbs: selectedKbs.length > 0 ? selectedKbs : undefined,
-        session_id: activeSessionId,
-        attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
-      });
+      const res = await sendAiChatStreamApi(
+        {
+          question: q,
+          scene: useScene,
+          provider_key: provider,
+          model_override:
+            provider === "ollama" && modelOverride.trim()
+              ? modelOverride.trim()
+              : undefined,
+          allow_external_summary: allowExternalSummary,
+          allow_web_search: allowWebSearch,
+          enable_thinking: enableThinking,
+          selected_tools:
+            useScene === "codex_analysis" || useScene === "biz_data"
+              ? useTools.length > 0
+                ? useTools
+                : undefined
+              : undefined,
+          selected_kbs: selectedKbs.length > 0 ? selectedKbs : undefined,
+          session_id: activeSessionId,
+          attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
+        },
+        {
+          onInit: (init) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === streamMsgId
+                  ? {
+                      ...m,
+                      meta: {
+                        reply: m.text,
+                        scene: init.scene,
+                        data_zone: init.data_zone,
+                        provider_key: init.provider_key,
+                        model_name: init.model_name,
+                        execution_mode: "live",
+                        firewall_note: init.firewall_note,
+                        tools_used: init.tools_used,
+                        citations: [],
+                        tables: [],
+                        latency_ms: 0,
+                      },
+                    }
+                  : m,
+              ),
+            );
+          },
+          onReasoning: (chunk) => {
+            if (!requestThinking) return;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === streamMsgId
+                  ? { ...m, reasoningText: (m.reasoningText ?? "") + chunk }
+                  : m,
+              ),
+            );
+          },
+          onDelta: (chunk) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === streamMsgId ? { ...m, text: m.text + chunk } : m,
+              ),
+            );
+          },
+        },
+      );
       if (res.session_id) {
         setActiveSessionId(res.session_id);
       }
-      setMessages((prev) => [
-        ...prev,
-        { id: `a_${Date.now()}`, role: "assistant", text: res.reply, meta: res },
-      ]);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamMsgId
+            ? {
+                ...m,
+                text: res.reply || m.text,
+                reasoningText: res.reasoning_text ?? m.reasoningText,
+                meta: res,
+                isStreaming: false,
+              }
+            : m,
+        ),
+      );
       void loadAudit();
       void loadSessions(sessionSearch);
     } catch (err) {
       const msgText = err instanceof Error ? err.message : String(err);
       setBanner(msgText);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `e_${Date.now()}`,
-          role: "assistant",
-          text: `请求失败：${msgText}\n请检查后端终端日志或右上角「模型配置、验证与审计」中的通道连通性。`,
-          isError: true,
-        },
-      ]);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamMsgId
+            ? {
+                ...m,
+                text: `请求失败：${msgText}\n请检查后端终端日志或右上角「模型配置、验证与审计」中的通道连通性。`,
+                isError: true,
+                isStreaming: false,
+              }
+            : m,
+        ),
+      );
     } finally {
       setSending(false);
     }
@@ -1434,13 +1508,43 @@ export function AiHubPage() {
                         </div>
                       )}
 
-                      {msg.role === "user" || msg.isError ? (
-                        <div className="whitespace-pre-wrap">{msg.text}</div>
-                      ) : (
-                        <SimpleMarkdown content={msg.text} />
+                      {(msg.reasoningText || msg.meta?.reasoning_text) && (
+                        <details
+                          open={Boolean(msg.isStreaming && !msg.text)}
+                          className="mb-2 rounded-lg border border-purple-200/80 bg-purple-50/50 px-2.5 py-1.5 text-[11px] text-purple-900 dark:border-purple-900/60 dark:bg-purple-950/20 dark:text-purple-200"
+                        >
+                          <summary className="cursor-pointer select-none font-medium">
+                            {msg.isStreaming && !msg.text
+                              ? "深度思考中..."
+                              : "深度思考过程（点击展开/收起）"}
+                          </summary>
+                          <div className="mt-1.5 whitespace-pre-wrap font-mono text-[11px] leading-relaxed opacity-85">
+                            {msg.reasoningText || msg.meta?.reasoning_text}
+                          </div>
+                        </details>
                       )}
 
-                      {msg.meta?.tables && msg.meta.tables.length > 0 && (
+                      {msg.role === "user" || msg.isError ? (
+                        <div className="whitespace-pre-wrap">{msg.text}</div>
+                      ) : msg.text ? (
+                        <div>
+                          <SimpleMarkdown content={msg.text} />
+                          {msg.isStreaming && (
+                            <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-blue-500 align-middle" />
+                          )}
+                        </div>
+                      ) : msg.isStreaming ? (
+                        <div className="flex items-center gap-2 text-muted-foreground">
+                          <Loader2 className="size-3.5 animate-spin text-blue-600" />
+                          <span>
+                            {msg.meta?.tools_used && msg.meta.tools_used.length > 0
+                              ? `已实时检索业务数据（${msg.meta.tools_used.join("、")}），正在结合数据深度分析，完成后将同步展示明细表...`
+                              : "正在连接模型并流式生成回答..."}
+                          </span>
+                        </div>
+                      ) : null}
+
+                      {!msg.isStreaming && msg.meta?.tables && msg.meta.tables.length > 0 && (
                         <div className="mt-3 space-y-3">
                           {msg.meta.tables.map((tbl) => (
                             <div
@@ -1525,7 +1629,7 @@ export function AiHubPage() {
                         </div>
                       )}
 
-                      {msg.meta && (
+                      {!msg.isStreaming && msg.meta && (
                         <div className="mt-2.5 space-y-1.5 border-t border-border/60 pt-2 text-[10px] text-muted-foreground">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant="outline" className="text-[10px]">
@@ -1598,7 +1702,7 @@ export function AiHubPage() {
                 ))
               )}
 
-              {sending && (
+              {sending && !messages.some((m) => m.isStreaming) && (
                 <div className="flex justify-start">
                   <div className="max-w-[92%] rounded-2xl border bg-blue-50/70 px-3.5 py-2.5 text-xs text-slate-700 dark:bg-blue-950/30 dark:text-slate-200">
                     <div className="flex items-center gap-2 font-medium">
@@ -1756,6 +1860,23 @@ export function AiHubPage() {
                       <span>
                         {allowWebSearch && !isRedBlocked ? "联网：开" : "联网：关"}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      title={
+                        enableThinking
+                          ? "已开启深度思考（Qwen / Ollama 会先输出思考过程，耗时较长）"
+                          : "已显式关闭深度思考（推荐：Qwen / Ollama 首字直出、响应更快）"
+                      }
+                      onClick={() => setEnableThinking((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                        enableThinking
+                          ? "border-purple-500 bg-purple-50 text-purple-700"
+                          : "border-border bg-muted/20 text-muted-foreground hover:bg-muted"
+                      }`}
+                    >
+                      <Sparkles className="size-3.5" />
+                      <span>{enableThinking ? "思考：开" : "思考：关"}</span>
                     </button>
 
                     {/* + 号向上弹出菜单 */}

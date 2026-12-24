@@ -94,6 +94,7 @@ class ProdImportJobState:
     error_message: str | None = None
     last_triggered_by: str | None = None
     source_summary: str | None = None
+    wide_tables_refresh: dict[str, Any] | None = None
 
 
 _job_state = ProdImportJobState()
@@ -167,22 +168,24 @@ async def _connect_source_readonly(params: ProdImportConnParams) -> asyncpg.Conn
         database=params.database,
         user=params.username,
         password=params.password,
-        timeout=15.0,
+        timeout=20.0,
     )
     await conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-    await conn.execute("SET statement_timeout = '300s'")
+    await conn.execute("SET statement_timeout = '0'")
     return conn
 
 
 async def _connect_target() -> asyncpg.Connection:
-    return await asyncpg.connect(
+    conn = await asyncpg.connect(
         host=settings.DB_HOST,
         port=settings.DB_PORT,
         database=settings.DB_DATABASE,
         user=settings.DB_USERNAME,
         password=settings.DB_PASSWORD,
-        timeout=15.0,
+        timeout=20.0,
     )
+    await conn.execute("SET statement_timeout = '0'")
+    return conn
 
 
 async def _get_table_columns(conn: asyncpg.Connection, table_name: str) -> list[str]:
@@ -225,6 +228,7 @@ def get_prod_import_status() -> dict[str, Any]:
             "total_rows": _job_state.total_rows,
             "per_table_counts": dict(_job_state.per_table_counts),
             "skipped_tables": list(_job_state.skipped_tables),
+            "wide_tables_refresh": _job_state.wide_tables_refresh,
             "started_at": _job_state.started_at,
             "finished_at": _job_state.finished_at,
             "elapsed_seconds": round(_job_state.elapsed_seconds, 2),
@@ -300,10 +304,137 @@ async def test_prod_connection(
             await conn.close()
 
 
+async def clear_local_sync_data(
+    *,
+    include_wide_tables: bool = True,
+    operator: str = "admin",
+) -> dict[str, Any]:
+    """清空本地 127.0.0.1 开发/测试库全部 YS 同步表（及可选经营分析宽表），生产硬锁拒绝执行。"""
+    allowed, block_reason = check_target_safety()
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=block_reason or "当前环境禁止清空同步数据。",
+        )
+    async with _job_lock:
+        if _job_state.status == "running" and _job_task is not None and not _job_task.done():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前有生产导数任务正在运行，请等待结束后再执行清空。",
+            )
+        tgt_conn = await _connect_target()
+        cleared_tables: list[str] = []
+        try:
+            target_tables = list(YS_IMPORT_TABLES)
+            if include_wide_tables:
+                target_tables.extend(
+                    [
+                        "cockpit_ar_actions",
+                        "cockpit_ar_ledgers",
+                        "cockpit_order_gross_margins",
+                        "mrp_project_margins",
+                    ]
+                )
+            async with tgt_conn.transaction():
+                for tbl in target_tables:
+                    cols = await _get_table_columns(tgt_conn, tbl)
+                    if cols:
+                        await tgt_conn.execute(
+                            f'TRUNCATE TABLE public."{tbl}" RESTART IDENTITY CASCADE'
+                        )
+                        cleared_tables.append(tbl)
+                settings_cols = await _get_table_columns(tgt_conn, "sync_ys_settings")
+                if settings_cols:
+                    upd_parts = ["auto_sync_enabled = false", "updated_at = NOW()"]
+                    if "worker_channel_mode" in settings_cols:
+                        upd_parts.append("worker_channel_mode = 'paused'")
+                    if "sync_time_scope_mode" in settings_cols:
+                        upd_parts.append("sync_time_scope_mode = 'all'")
+                    await tgt_conn.execute(
+                        f"UPDATE public.sync_ys_settings SET {', '.join(upd_parts)}"
+                    )
+            _job_state.per_table_counts = {}
+            _job_state.total_rows = 0
+            _job_state.wide_tables_refresh = None
+            _job_state.last_triggered_by = f"{operator}:clear-local"
+        finally:
+            await tgt_conn.close()
+
+    target_summary = f"{settings.DB_HOST}:{settings.DB_PORT}/{settings.DB_DATABASE}"
+    return {
+        "cleared": True,
+        "target_summary": target_summary,
+        "cleared_tables": cleared_tables,
+        "message": (
+            f"已清空本地库 ({target_summary}) 共 {len(cleared_tables)} 张同步/宽表数据，"
+            "并已将本地自动同步 Worker 置为暂停保护态。"
+        ),
+    }
+
+
+async def _export_records_parallel(
+    params: ProdImportConnParams,
+    src_conn: asyncpg.Connection,
+    cols_sql: str,
+    t0: float,
+) -> list[str]:
+    uk_rows = await src_conn.fetch(
+        """
+        SELECT COALESCE(unit_key, '') AS uk, COUNT(*) AS cnt
+        FROM public."sync_ys_records"
+        GROUP BY COALESCE(unit_key, '')
+        ORDER BY cnt DESC
+        """
+    )
+    unit_items = [(str(r["uk"]), int(r["cnt"] or 0)) for r in uk_rows]
+    total_uk = len(unit_items)
+    done_uk = 0
+    done_expected_rows = 0
+    sem = asyncio.Semaphore(6)
+
+    async def _export_one_unit(uk_val: str, expected_cnt: int) -> str:
+        nonlocal done_uk, done_expected_rows
+        async with sem:
+            with tempfile.NamedTemporaryFile(
+                prefix=f"ys_rec_{uk_val or 'null'}_",
+                suffix=".copy",
+                delete=False,
+            ) as tf:
+                out_p = tf.name
+            where_sql = (
+                "unit_key IS NULL OR unit_key = ''"
+                if uk_val == ""
+                else f"unit_key = '{uk_val.replace(chr(39), chr(39) * 2)}'"
+            )
+            w_conn = await _connect_source_readonly(params)
+            try:
+                await w_conn.copy_from_query(
+                    f'SELECT {cols_sql} FROM public."sync_ys_records" WHERE {where_sql}',
+                    output=out_p,
+                    format="text",
+                )
+            finally:
+                await w_conn.close()
+            done_uk += 1
+            done_expected_rows += expected_cnt
+            _job_state.current_table = (
+                f"sync_ys_records (并行拉取 {done_uk}/{total_uk}: "
+                f"{uk_val or 'NULL'}, {done_expected_rows:,} 行)"
+            )
+            _job_state.elapsed_seconds = time.monotonic() - t0
+            return out_p
+
+    _job_state.current_table = f"sync_ys_records (启动 6 路并发拉取 {total_uk} 个单元...)"
+    return list(await asyncio.gather(*(_export_one_unit(uk, cnt) for uk, cnt in unit_items)))
+
+
 async def _run_import_job(
     params: ProdImportConnParams,
     selected_tables: list[str],
     operator: str,
+    *,
+    clear_all_before_import: bool = True,
+    auto_refresh_wide_tables: bool = True,
 ) -> None:
     t0 = time.monotonic()
     src_conn: asyncpg.Connection | None = None
@@ -311,6 +442,26 @@ async def _run_import_job(
     try:
         src_conn = await _connect_source_readonly(params)
         tgt_conn = await _connect_target()
+
+        if clear_all_before_import:
+            _job_state.current_table = "清空本地旧同步表..."
+            async with tgt_conn.transaction():
+                for tbl in YS_IMPORT_TABLES:
+                    t_cols = await _get_table_columns(tgt_conn, tbl)
+                    if t_cols:
+                        await tgt_conn.execute(
+                            f'TRUNCATE TABLE public."{tbl}" RESTART IDENTITY CASCADE'
+                        )
+                s_cols = await _get_table_columns(tgt_conn, "sync_ys_settings")
+                if s_cols:
+                    upd_parts = ["auto_sync_enabled = false", "updated_at = NOW()"]
+                    if "worker_channel_mode" in s_cols:
+                        upd_parts.append("worker_channel_mode = 'paused'")
+                    if "sync_time_scope_mode" in s_cols:
+                        upd_parts.append("sync_time_scope_mode = 'all'")
+                    await tgt_conn.execute(
+                        f"UPDATE public.sync_ys_settings SET {', '.join(upd_parts)}"
+                    )
 
         for tbl in selected_tables:
             _job_state.current_table = tbl
@@ -326,6 +477,42 @@ async def _run_import_job(
                 continue
 
             cols_sql = ", ".join(f'"{c}"' for c in common_cols)
+
+            # 对超大表 sync_ys_records 采用 6 路并发只读连接按 unit_key 并行导出至本地缓冲，再单事务写入本地库
+            if tbl == "sync_ys_records" and "unit_key" in common_cols:
+                chunk_files: list[str] = []
+                try:
+                    chunk_files = await _export_records_parallel(params, src_conn, cols_sql, t0)
+                    _job_state.current_table = "sync_ys_records (本地事务高速装载中...)"
+                    async with tgt_conn.transaction():
+                        await tgt_conn.execute(
+                            'TRUNCATE TABLE public."sync_ys_records" RESTART IDENTITY'
+                        )
+                        for cf in chunk_files:
+                            await tgt_conn.copy_to_table(
+                                "sync_ys_records",
+                                schema_name="public",
+                                source=cf,
+                                columns=common_cols,
+                                format="text",
+                            )
+                    imported_cnt = int(
+                        await tgt_conn.fetchval('SELECT COUNT(*) FROM public."sync_ys_records"')
+                        or 0
+                    )
+                    _job_state.per_table_counts[tbl] = imported_cnt
+                    _job_state.total_rows += imported_cnt
+                    _job_state.completed_tables += 1
+                    _job_state.elapsed_seconds = time.monotonic() - t0
+                finally:
+                    for cf in chunk_files:
+                        if cf and os.path.exists(cf):
+                            try:
+                                os.remove(cf)
+                            except OSError:
+                                pass
+                continue
+
             tmp_path: str | None = None
             try:
                 with tempfile.NamedTemporaryFile(
@@ -417,6 +604,16 @@ async def _run_import_job(
                 """
             )
 
+        # 4. 可选：导入完成后自动重算本地三大经营分析宽表
+        if auto_refresh_wide_tables and "sync_ys_records" in _job_state.per_table_counts:
+            _job_state.current_table = "重算三大经营分析宽表..."
+            from app.db.database import MainSessionLocal
+            from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+            async with MainSessionLocal() as session:
+                wt_res = await refresh_all_wide_tables(session)
+                _job_state.wide_tables_refresh = wt_res
+
         _job_state.current_table = None
         _job_state.status = "succeeded"
         _job_state.finished_at = _utc_now_iso()
@@ -441,6 +638,8 @@ async def start_prod_import(
     database: str | None = None,
     username: str | None = None,
     password: str | None = None,
+    clear_all_before_import: bool = True,
+    auto_refresh_wide_tables: bool = True,
     operator: str = "admin",
 ) -> dict[str, Any]:
     global _job_task
@@ -504,6 +703,7 @@ async def start_prod_import(
         _job_state.total_rows = 0
         _job_state.per_table_counts = {}
         _job_state.skipped_tables = []
+        _job_state.wide_tables_refresh = None
         _job_state.started_at = _utc_now_iso()
         _job_state.finished_at = None
         _job_state.elapsed_seconds = 0.0
@@ -514,7 +714,13 @@ async def start_prod_import(
         )
 
         _job_task = asyncio.create_task(
-            _run_import_job(params, selected, operator),
+            _run_import_job(
+                params,
+                selected,
+                operator,
+                clear_all_before_import=clear_all_before_import,
+                auto_refresh_wide_tables=auto_refresh_wide_tables,
+            ),
             name="prod-ys-manual-import",
         )
 

@@ -1,9 +1,14 @@
+import asyncio
 import csv
 import io
+import json
 import math
+import re
+import time
 import uuid
+from collections import defaultdict
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -26,10 +31,19 @@ from app.schemas.receivables import (
     ReceivablesLedgerItem,
     ReceivablesOverviewData,
     ReceivablesPageMeta,
+    ReceivablesRefreshData,
     ReceivablesRemindTemplateData,
     ReceivablesTopCustomer,
     SortByField,
     SortOrder,
+)
+
+_AR_REFRESH_LOCK = asyncio.Lock()
+_DATE_YMD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_DYN_OVERDUE_SQL = (
+    "(CASE WHEN due_date ~ '^\\d{4}-\\d{2}-\\d{2}' "
+    "THEN (CURRENT_DATE - CAST(SUBSTRING(due_date, 1, 10) AS date)) "
+    "ELSE COALESCE(overdue_days, 0) END)"
 )
 
 RISK_POOL_LABELS: dict[str, str] = {
@@ -50,7 +64,7 @@ AGING_BUCKET_ORDER: list[tuple[AgingBucketKey, str]] = [
 
 _SORT_COLUMN_MAP: dict[SortByField, str] = {
     "unpaid_amt": "unpaid_amt",
-    "overdue_days": "overdue_days",
+    "overdue_days": _DYN_OVERDUE_SQL,
     "due_date": "due_date",
     "remind_count": "remind_count",
 }
@@ -73,7 +87,19 @@ def _round2(val: Any) -> float:
     return round(float(val or 0.0), 2)
 
 
+def _compute_live_overdue(due_date_raw: Any, fallback_days: Any) -> int:
+    s = str(due_date_raw or "").strip()[:10]
+    if _DATE_YMD_RE.match(s):
+        try:
+            d = date.fromisoformat(s)
+            return (date.today() - d).days
+        except ValueError:
+            pass
+    return int(fallback_days or 0)
+
+
 def _map_ledger(r: Any) -> ReceivablesLedgerItem:
+    live_overdue = _compute_live_overdue(r["due_date"], r["overdue_days"])
     return ReceivablesLedgerItem(
         id=str(r["id"]),
         ar_doc_code=str(r["ar_doc_code"]),
@@ -91,7 +117,7 @@ def _map_ledger(r: Any) -> ReceivablesLedgerItem:
         assignee_user_id=r["assignee_user_id"],
         stage_label=r["stage_label"],
         due_date=str(r["due_date"]),
-        overdue_days=int(r["overdue_days"] or 0),
+        overdue_days=live_overdue,
         contract_amt=_round2(r["contract_amt"]),
         invoiced_amt=_round2(r["invoiced_amt"]),
         received_amt=_round2(r["received_amt"]),
@@ -175,18 +201,18 @@ def _build_ledger_where(
         params["is_disputed"] = is_disputed
 
     if aging_bucket == "not_due":
-        clauses.append("overdue_days <= 0")
+        clauses.append(f"{_DYN_OVERDUE_SQL} <= 0")
     elif aging_bucket == "1_30":
-        clauses.append("overdue_days BETWEEN 1 AND 30")
+        clauses.append(f"{_DYN_OVERDUE_SQL} BETWEEN 1 AND 30")
     elif aging_bucket == "31_90":
-        clauses.append("overdue_days BETWEEN 31 AND 90")
+        clauses.append(f"{_DYN_OVERDUE_SQL} BETWEEN 31 AND 90")
     elif aging_bucket == "91_180":
-        clauses.append("overdue_days BETWEEN 91 AND 180")
+        clauses.append(f"{_DYN_OVERDUE_SQL} BETWEEN 91 AND 180")
     elif aging_bucket == "over_180":
-        clauses.append("overdue_days > 180")
+        clauses.append(f"{_DYN_OVERDUE_SQL} > 180")
 
     if min_overdue_days is not None:
-        clauses.append("overdue_days >= :min_overdue_days")
+        clauses.append(f"{_DYN_OVERDUE_SQL} >= :min_overdue_days")
         params["min_overdue_days"] = min_overdue_days
 
     return " AND ".join(clauses), params
@@ -196,16 +222,16 @@ async def get_receivables_overview(db: AsyncSession) -> ReceivablesOverviewData:
     kpi_row = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_count,
                     COALESCE(SUM(contract_amt::double precision), 0) AS contract_amt,
                     COALESCE(SUM(invoiced_amt::double precision), 0) AS invoiced_amt,
                     COALESCE(SUM(received_amt::double precision), 0) AS received_amt,
                     COALESCE(SUM(unpaid_amt::double precision), 0) AS unpaid_amt,
-                    COUNT(*) FILTER (WHERE overdue_days > 0) AS overdue_count,
+                    COUNT(*) FILTER (WHERE {_DYN_OVERDUE_SQL} > 0) AS overdue_count,
                     COALESCE(
-                        SUM(unpaid_amt::double precision) FILTER (WHERE overdue_days > 0),
+                        SUM(unpaid_amt::double precision) FILTER (WHERE {_DYN_OVERDUE_SQL} > 0),
                         0
                     ) AS overdue_unpaid_amt,
                     COUNT(*) FILTER (WHERE is_warranty = true) AS warranty_count,
@@ -241,13 +267,13 @@ async def get_receivables_overview(db: AsyncSession) -> ReceivablesOverviewData:
     aging_rows = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT
                     CASE
-                        WHEN overdue_days <= 0 THEN 'not_due'
-                        WHEN overdue_days <= 30 THEN '1_30'
-                        WHEN overdue_days <= 90 THEN '31_90'
-                        WHEN overdue_days <= 180 THEN '91_180'
+                        WHEN {_DYN_OVERDUE_SQL} <= 0 THEN 'not_due'
+                        WHEN {_DYN_OVERDUE_SQL} <= 30 THEN '1_30'
+                        WHEN {_DYN_OVERDUE_SQL} <= 90 THEN '31_90'
+                        WHEN {_DYN_OVERDUE_SQL} <= 180 THEN '91_180'
                         ELSE 'over_180'
                     END AS bucket,
                     COUNT(*) AS cnt,
@@ -272,13 +298,13 @@ async def get_receivables_overview(db: AsyncSession) -> ReceivablesOverviewData:
     pool_rows = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT
                     risk_pool AS grp_key,
                     COUNT(*) AS cnt,
                     COALESCE(SUM(unpaid_amt::double precision), 0) AS unpaid_amt,
                     COALESCE(
-                        SUM(unpaid_amt::double precision) FILTER (WHERE overdue_days > 0),
+                        SUM(unpaid_amt::double precision) FILTER (WHERE {_DYN_OVERDUE_SQL} > 0),
                         0
                     ) AS overdue_unpaid_amt
                 FROM cockpit_ar_ledgers
@@ -302,13 +328,13 @@ async def get_receivables_overview(db: AsyncSession) -> ReceivablesOverviewData:
     dept_rows = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT
                     COALESCE(NULLIF(sales_dept, ''), '未分配部门') AS grp_key,
                     COUNT(*) AS cnt,
                     COALESCE(SUM(unpaid_amt::double precision), 0) AS unpaid_amt,
                     COALESCE(
-                        SUM(unpaid_amt::double precision) FILTER (WHERE overdue_days > 0),
+                        SUM(unpaid_amt::double precision) FILTER (WHERE {_DYN_OVERDUE_SQL} > 0),
                         0
                     ) AS overdue_unpaid_amt
                 FROM cockpit_ar_ledgers
@@ -332,19 +358,19 @@ async def get_receivables_overview(db: AsyncSession) -> ReceivablesOverviewData:
     top_cust_rows = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT
                     MAX(customer_code) AS customer_code,
                     customer_name,
-                    COUNT(*) FILTER (WHERE overdue_days > 0) AS overdue_count,
-                    COALESCE(MAX(overdue_days), 0) AS max_overdue_days,
+                    COUNT(*) FILTER (WHERE {_DYN_OVERDUE_SQL} > 0) AS overdue_count,
+                    COALESCE(MAX({_DYN_OVERDUE_SQL}), 0) AS max_overdue_days,
                     COALESCE(SUM(unpaid_amt::double precision), 0) AS unpaid_amt,
                     COALESCE(
-                        SUM(unpaid_amt::double precision) FILTER (WHERE overdue_days > 0),
+                        SUM(unpaid_amt::double precision) FILTER (WHERE {_DYN_OVERDUE_SQL} > 0),
                         0
                     ) AS overdue_unpaid_amt
                 FROM cockpit_ar_ledgers
-                WHERE overdue_days > 0
+                WHERE {_DYN_OVERDUE_SQL} > 0
                 GROUP BY customer_name
                 ORDER BY overdue_unpaid_amt DESC
                 LIMIT 10
@@ -863,3 +889,574 @@ async def update_ledger_flags(
         ledger=_map_ledger(updated_ledger),
         action=created_action,
     )
+
+
+def _ar_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(str(raw))
+        return obj if isinstance(obj, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _ar_num(val: Any, default: float | None = 0.0) -> float | None:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return default
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _ar_str(val: Any) -> str:
+    if val is None or isinstance(val, (dict, list)):
+        return ""
+    return str(val).strip()
+
+
+def _classify_ar_risk_pool(
+    overdue_days: int,
+    is_unbilled_hint: bool,
+) -> str:
+    if overdue_days > 90:
+        return "overdue_high"
+    if overdue_days > 30:
+        return "overdue_mid"
+    if overdue_days > 0:
+        return "overdue_mild"
+    if is_unbilled_hint:
+        return "unbilled"
+    return "upcoming"
+
+
+async def refresh_receivables_ledgers(db: AsyncSession) -> ReceivablesRefreshData:
+    """从 sync_ys_records 重算 cockpit_ar_ledgers（孙表去重 + 红字冲抵 + 远期异常账期标注 + 保留催收标记）。"""
+    t0 = time.monotonic()
+    now = _utc_now_naive()
+    today = date.today()
+    max_normal_due = today + timedelta(days=365 * 5)
+
+    async with _AR_REFRESH_LOCK:
+        # 跨进程/跨容器（多 Uvicorn Worker + Sync Worker）事务级互斥锁
+        await db.execute(text("SELECT pg_advisory_xact_lock(91827302)"))
+        member_rows = (
+            await db.execute(text("SELECT name, nocobase_user_id FROM sync_ys_org_members"))
+        ).mappings().all()
+        user_by_name = {
+            _ar_str(m["name"]): _ar_str(m["nocobase_user_id"])
+            for m in member_rows
+            if _ar_str(m["name"]) and _ar_str(m["nocobase_user_id"])
+        }
+
+        existing_rows = (
+            await db.execute(text("SELECT * FROM cockpit_ar_ledgers"))
+        ).mappings().all()
+        existing_by_code = {str(r["ar_doc_code"]): dict(r) for r in existing_rows}
+
+        # 1. 销售订单：按订单号汇总人民币合同含税额、已收款、客户联系人、销售部门/业务员
+        so_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT doc_code, org_name, partner_name, project_code, owner_name, amount, raw_payload
+                    FROM sync_ys_records
+                    WHERE unit_key = 'sales_order' AND is_mock = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                    """
+                )
+            )
+        ).mappings().all()
+        order_map: dict[str, dict[str, Any]] = {}
+        for rec in so_rows:
+            p = _ar_json(rec["raw_payload"])
+            order_no = _ar_str(p.get("code") or rec["doc_code"])
+            if not order_no:
+                continue
+            odp = _ar_json(p.get("orderDetailPrices"))
+            op = _ar_json(p.get("orderPrices"))
+            odc = _ar_json(p.get("orderDefineCharacter"))
+            exch_rate = (
+                _ar_num(p.get("orderDefineCharacter__TR65"), None)
+                or _ar_num(odc.get("TR65"), None)
+                or _ar_num(op.get("exchRate"), 1.0)
+                or 1.0
+            )
+            line_cny = _ar_num(odp.get("natSum") or p.get("natSum"), None)
+            if line_cny is None or line_cny <= 0:
+                line_cny = (_ar_num(p.get("oriSum"), float(rec["amount"] or 0.0)) or 0.0) * exch_rate
+            collect_money = (_ar_num(p.get("collectMoney"), 0.0) or 0.0) * exch_rate
+
+            prev = order_map.get(order_no)
+            if prev is None:
+                order_map[order_no] = {
+                    "contract_amt": max(0.0, line_cny),
+                    "collect_money": max(0.0, collect_money),
+                    "customer_name": _ar_str(
+                        p.get("invoiceAgentId_name")
+                        or p.get("receiverCustId_name")
+                        or p.get("agentId_name")
+                        or rec["partner_name"]
+                    ),
+                    "customer_code": _ar_str(p.get("receiverCustId_code") or p.get("agentId_code")) or None,
+                    "customer_contact": _ar_str(p.get("receiver")) or None,
+                    "customer_phone": _ar_str(p.get("receiveMobile")) or None,
+                    "sales_dept": _ar_str(
+                        p.get("saleDepartmentId_name") or p.get("salesDept_name") or rec["org_name"]
+                    )
+                    or None,
+                    "sales_person": _ar_str(
+                        p.get("corpContact_name") or p.get("corpContactUserName") or rec["owner_name"]
+                    )
+                    or None,
+                    "project_code": _ar_str(
+                        rec["project_code"]
+                        or p.get("projectId_code")
+                        or p.get("orderDefineCharacter__TR20")
+                        or odc.get("TR20")
+                    )
+                    or None,
+                    "project_name": _ar_str(
+                        p.get("orderDefineCharacter__TR21") or odc.get("TR21") or p.get("projectId_name")
+                    )
+                    or None,
+                    "sales_type": _ar_str(p.get("orderDefineCharacter__TR05_name") or odc.get("TR05_name"))
+                    or None,
+                }
+            else:
+                prev["contract_amt"] += max(0.0, line_cny)
+                prev["collect_money"] = max(prev["collect_money"], collect_money)
+                if not prev["customer_contact"] and p.get("receiver"):
+                    prev["customer_contact"] = _ar_str(p.get("receiver")) or None
+                if not prev["customer_phone"] and p.get("receiveMobile"):
+                    prev["customer_phone"] = _ar_str(p.get("receiveMobile")) or None
+                if not prev["sales_person"] and rec["owner_name"]:
+                    prev["sales_person"] = _ar_str(rec["owner_name"]) or None
+
+        # 2. 销售发票：按订单号汇总真实本币含税开票金额与发票号
+        inv_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT doc_code, org_name, owner_name, amount, raw_payload
+                    FROM sync_ys_records
+                    WHERE unit_key = 'sales_invoice' AND is_mock = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                    """
+                )
+            )
+        ).mappings().all()
+        invoice_map: dict[str, dict[str, Any]] = {}
+        for rec in inv_rows:
+            p = _ar_json(rec["raw_payload"])
+            det = _ar_json(p.get("saleInvoiceDetails"))
+            order_no = _ar_str(
+                p.get("orderNo")
+                or det.get("orderNo")
+                or p.get("saleInvoiceDetails_orderNo")
+                or p.get("firstupcode")
+            )
+            if not order_no:
+                continue
+            amt = _ar_num(
+                det.get("natSum")
+                or p.get("saleInvoiceDetails_natSum")
+                or p.get("natSum")
+                or p.get("natAccReceiveMoney"),
+                float(rec["amount"] or 0.0),
+            ) or 0.0
+            inv_no = _ar_str(p.get("einvoiceHm") or p.get("code") or rec["doc_code"]) or None
+            sp_name = _ar_str(
+                p.get("saleInvoiceDetails_saleUserName")
+                or p.get("saleInvoiceDetails_workTransferOwner_name")
+                or rec["owner_name"]
+            ) or None
+            sd_name = _ar_str(p.get("saleInvoiceDetails_saleDeptName") or rec["org_name"]) or None
+
+            prev_inv = invoice_map.get(order_no)
+            if prev_inv is None:
+                invoice_map[order_no] = {
+                    "invoiced_amt": amt,
+                    "invoice_no": inv_no,
+                    "sales_person": sp_name,
+                    "sales_dept": sd_name,
+                }
+            else:
+                prev_inv["invoiced_amt"] = _round2(prev_inv["invoiced_amt"] + amt)
+                if not prev_inv["invoice_no"] and inv_no:
+                    prev_inv["invoice_no"] = inv_no
+                if not prev_inv["sales_person"] and sp_name:
+                    prev_inv["sales_person"] = sp_name
+                if not prev_inv["sales_dept"] and sd_name:
+                    prev_inv["sales_dept"] = sd_name
+
+        # 3. 收款单：按订单号汇总真实本位币已收款金额
+        coll_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT amount, raw_payload
+                    FROM sync_ys_records
+                    WHERE unit_key = 'fin_collection' AND is_mock = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                    """
+                )
+            )
+        ).mappings().all()
+        collection_map: dict[str, float] = defaultdict(float)
+        for rec in coll_rows:
+            p = _ar_json(rec["raw_payload"])
+            order_no = _ar_str(p.get("bodyItemOrderNo") or p.get("orderNo"))
+            if not order_no:
+                continue
+            cny_amt = _ar_num(
+                p.get("bodyItemLocalTaxIncludedAmount") or p.get("bodyItem_localTaxIncludedAmount"),
+                None,
+            )
+            if cny_amt is None:
+                rate = _ar_num(p.get("bodyItemExchangeRate"), 1.0) or 1.0
+                ver = _ar_num(p.get("bodyItem_verifyAmount"), None)
+                cny_amt = (ver * rate) if ver is not None else float(rec["amount"] or 0.0)
+            if cny_amt > 0:
+                collection_map[order_no] = _round2(collection_map[order_no] + cny_amt)
+
+        # 4. 应收事项 fin_ar_event：按孙表/表体精确去重并保留负数红字冲销进行净额轧差
+        ar_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT id, doc_id, line_id, doc_code, doc_date, org_name, partner_name,
+                           project_code, amount, raw_payload
+                    FROM sync_ys_records
+                    WHERE unit_key = 'fin_ar_event' AND is_mock = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                    """
+                )
+            )
+        ).mappings().all()
+
+        seen_ar_leaf: set[str] = set()
+        grouped: dict[str, dict[str, Any]] = {}
+
+        for rec in ar_rows:
+            p = _ar_json(rec["raw_payload"])
+            doc_id = _ar_str(p.get("id") or p.get("headerId") or rec["doc_id"] or rec["id"])
+            body_id = _ar_str(p.get("bodyItem_id") or p.get("bodyItemId"))
+            grandson_id = _ar_str(p.get("bodyItem_grandsonItem_id") or rec["line_id"])
+
+            g_bal = _ar_num(p.get("bodyItem_grandsonItem_accBalance"), None)
+            b_bal = _ar_num(
+                p.get("bodyItem_accBalance")
+                if p.get("bodyItem_accBalance") is not None
+                else p.get("bodyItem_orgBalance"),
+                None,
+            )
+            if g_bal is not None and grandson_id:
+                dedup_key = f"{doc_id}::G::{grandson_id}"
+                unpaid = g_bal
+            else:
+                dedup_key = f"{doc_id}::B::{body_id or grandson_id or rec['id']}"
+                unpaid = b_bal if b_bal is not None else 0.0
+
+            if dedup_key in seen_ar_leaf:
+                continue
+            seen_ar_leaf.add(dedup_key)
+
+            # 仅跳过已完全核销为 0 的分录；保留负数红字/预收冲抵项参与同订单/同单据轧差！
+            if abs(unpaid) < 0.005:
+                continue
+
+            raw_doc_code = _ar_str(p.get("code") or rec["doc_code"] or rec["id"])
+            order_no = _ar_str(p.get("bodyItem_orderNo") or p.get("bodyItem_oriBillNo")) or None
+            group_key = order_no or raw_doc_code
+
+            raw_expire = _ar_str(p.get("bodyItem_grandsonItem_expireDate"))[:10]
+            acc_date_str = _ar_str(
+                p.get("accDate") or p.get("srcBillDate") or rec["doc_date"]
+            )[:10]
+            has_real_expire = False
+            abnormal_due = False
+            due_dt: date | None = None
+            if _DATE_YMD_RE.match(raw_expire):
+                try:
+                    parsed_exp = date.fromisoformat(raw_expire)
+                    # 剔除用友 9999-12-31 等哨兵占位日期（回退至立账日+30天）；仅真实人工误填远期(>5年且<2099年)打异常待核标
+                    if date(2020, 1, 1) <= parsed_exp < date(2099, 1, 1):
+                        due_dt = parsed_exp
+                        has_real_expire = True
+                        if parsed_exp > max_normal_due:
+                            abnormal_due = True
+                except ValueError:
+                    due_dt = None
+            if due_dt is None:
+                base_dt = today
+                if _DATE_YMD_RE.match(acc_date_str):
+                    try:
+                        base_dt = date.fromisoformat(acc_date_str)
+                    except ValueError:
+                        base_dt = today
+                due_dt = base_dt + timedelta(days=30)
+            due_date_str = due_dt.isoformat()
+
+            orig_curr = _ar_str(p.get("oriCurrencyCode") or p.get("accCurrencyCode") or "CNY") or "CNY"
+            exch_rate = (
+                _ar_num(p.get("bodyItem_accExchangeRate") or p.get("bodyItem_orgExchangeRate"), 1.0)
+                or 1.0
+            )
+            src_bill_type = _ar_str(
+                p.get("srcBillType_name") or p.get("bizBillType_name") or "应收事项"
+            )
+            cust_name = _ar_str(p.get("customerName") or rec["partner_name"] or "未知客户")
+            prj_code = _ar_str(p.get("bodyItem_project_code") or rec["project_code"]) or None
+            prj_name = _ar_str(p.get("bodyItem_project_name")) or None
+            sales_dept = _ar_str(p.get("bodyItem_dept_name") or rec["org_name"]) or None
+
+            grp = grouped.get(group_key)
+            if grp is None:
+                grouped[group_key] = {
+                    "ar_doc_code": group_key,
+                    "order_no": order_no,
+                    "customer_name": cust_name,
+                    "project_code": prj_code,
+                    "project_name": prj_name,
+                    "sales_dept": sales_dept,
+                    "src_bill_type": src_bill_type,
+                    "unpaid_amt": unpaid,
+                    "due_date": due_date_str,
+                    "has_real_expire": has_real_expire,
+                    "abnormal_due": abnormal_due,
+                    "orig_currency": orig_curr,
+                    "exchange_rate": exch_rate,
+                }
+            else:
+                grp["unpaid_amt"] += unpaid
+                if unpaid > 0 and due_date_str < grp["due_date"]:
+                    grp["due_date"] = due_date_str
+                    grp["has_real_expire"] = has_real_expire
+                if abnormal_due:
+                    grp["abnormal_due"] = True
+                if not grp["project_code"] and prj_code:
+                    grp["project_code"] = prj_code
+                if not grp["project_name"] and prj_name:
+                    grp["project_name"] = prj_name
+                if not grp["sales_dept"] and sales_dept:
+                    grp["sales_dept"] = sales_dept
+
+        upserted = 0
+        total_unpaid_amt = 0.0
+        abnormal_due_cnt = 0
+        active_codes: set[str] = set()
+
+        upsert_sql = text(
+            """
+            INSERT INTO cockpit_ar_ledgers (
+                id, ar_doc_code, order_no, invoice_no, project_code, project_name,
+                customer_code, customer_name, customer_contact, customer_phone, customer_email,
+                sales_dept, sales_person, assignee_user_id, stage_label, due_date, overdue_days,
+                contract_amt, invoiced_amt, received_amt, unpaid_amt, risk_pool,
+                is_warranty, is_disputed, promised_date, remind_count, last_reminded_at, updated_at
+            ) VALUES (
+                :id, :ar_doc_code, :order_no, :invoice_no, :project_code, :project_name,
+                :customer_code, :customer_name, :customer_contact, :customer_phone, :customer_email,
+                :sales_dept, :sales_person, :assignee_user_id, :stage_label, :due_date, :overdue_days,
+                :contract_amt, :invoiced_amt, :received_amt, :unpaid_amt, :risk_pool,
+                :is_warranty, :is_disputed, :promised_date, :remind_count, :last_reminded_at, :updated_at
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                ar_doc_code = EXCLUDED.ar_doc_code,
+                order_no = EXCLUDED.order_no,
+                invoice_no = EXCLUDED.invoice_no,
+                project_code = EXCLUDED.project_code,
+                project_name = EXCLUDED.project_name,
+                customer_code = EXCLUDED.customer_code,
+                customer_name = EXCLUDED.customer_name,
+                customer_contact = EXCLUDED.customer_contact,
+                customer_phone = EXCLUDED.customer_phone,
+                customer_email = EXCLUDED.customer_email,
+                sales_dept = EXCLUDED.sales_dept,
+                sales_person = EXCLUDED.sales_person,
+                assignee_user_id = EXCLUDED.assignee_user_id,
+                stage_label = EXCLUDED.stage_label,
+                due_date = EXCLUDED.due_date,
+                overdue_days = EXCLUDED.overdue_days,
+                contract_amt = EXCLUDED.contract_amt,
+                invoiced_amt = EXCLUDED.invoiced_amt,
+                received_amt = EXCLUDED.received_amt,
+                unpaid_amt = EXCLUDED.unpaid_amt,
+                risk_pool = EXCLUDED.risk_pool,
+                is_warranty = EXCLUDED.is_warranty,
+                is_disputed = EXCLUDED.is_disputed,
+                promised_date = EXCLUDED.promised_date,
+                remind_count = EXCLUDED.remind_count,
+                last_reminded_at = EXCLUDED.last_reminded_at,
+                updated_at = EXCLUDED.updated_at
+            """
+        )
+
+        upsert_batch: list[dict[str, Any]] = []
+        for grp in grouped.values():
+            net_unpaid = _round2(grp["unpaid_amt"])
+            if net_unpaid <= 0.01:
+                continue
+            code = str(grp["ar_doc_code"])[:64]
+            active_codes.add(code)
+            total_unpaid_amt = _round2(total_unpaid_amt + net_unpaid)
+            if grp["abnormal_due"]:
+                abnormal_due_cnt += 1
+
+            ord_no = grp["order_no"]
+            so = order_map.get(ord_no) if ord_no else None
+            inv = invoice_map.get(ord_no) if ord_no else None
+            coll_amt = collection_map.get(ord_no, 0.0) if ord_no else 0.0
+            prev = existing_by_code.get(code)
+
+            contract_amt = _round2(max(float(so["contract_amt"]) if so else 0.0, net_unpaid + coll_amt))
+            invoiced_amt = _round2(float(inv["invoiced_amt"]) if inv else 0.0)
+            received_amt = _round2(max(float(so["collect_money"]) if so else 0.0, coll_amt))
+            overdue_d = _compute_live_overdue(grp["due_date"], 0)
+
+            sales_person = (
+                (so and so["sales_person"])
+                or (inv and inv["sales_person"])
+                or (prev and prev.get("sales_person"))
+                or "未分配销售"
+            )
+            sales_dept = (
+                (so and so["sales_dept"])
+                or (inv and inv["sales_dept"])
+                or grp["sales_dept"]
+                or (prev and prev.get("sales_dept"))
+                or "营销中心"
+            )
+
+            if grp["abnormal_due"]:
+                term_tag = "异常远期账期(待核)"
+            elif grp["has_real_expire"]:
+                term_tag = "合同账期"
+            else:
+                term_tag = "默认30天账期"
+            fx_tag = (
+                f" · {grp['orig_currency']}@{round(float(grp['exchange_rate']), 4)}"
+                if grp["orig_currency"] != "CNY"
+                else ""
+            )
+            stage_label = f"{grp['src_bill_type']}（{term_tag}{fx_tag}）"[:64]
+            is_unbilled = (invoiced_amt <= 0) and ("发票" not in grp["src_bill_type"])
+            is_warranty = (
+                bool(prev["is_warranty"])
+                if prev is not None
+                else bool(
+                    re.search(
+                        r"质保|保修",
+                        f"{grp['project_name'] or ''}{(so and so['sales_type']) or ''}{grp['src_bill_type']}",
+                    )
+                )
+            )
+            risk_pool = (
+                str(prev["risk_pool"])
+                if (prev and prev.get("is_disputed") and prev.get("risk_pool"))
+                else _classify_ar_risk_pool(overdue_d, is_unbilled)
+            )
+
+            upsert_batch.append(
+                {
+                    "id": str(prev["id"]) if prev else str(uuid.uuid4()),
+                    "ar_doc_code": code,
+                    "order_no": str(ord_no)[:64] if ord_no else None,
+                    "invoice_no": str(
+                        (inv and inv["invoice_no"]) or (prev and prev.get("invoice_no")) or ""
+                    )[:64]
+                    or None,
+                    "project_code": str(
+                        (so and so["project_code"]) or grp["project_code"] or ""
+                    )[:64]
+                    or None,
+                    "project_name": str(
+                        (so and so["project_name"])
+                        or grp["project_name"]
+                        or (so and so["sales_type"])
+                        or ""
+                    )[:200]
+                    or None,
+                    "customer_code": str(
+                        (so and so["customer_code"]) or (prev and prev.get("customer_code")) or ""
+                    )[:64]
+                    or None,
+                    "customer_name": str((so and so["customer_name"]) or grp["customer_name"])[:200],
+                    "customer_contact": str(
+                        (prev and prev.get("customer_contact"))
+                        or (so and so["customer_contact"])
+                        or "财务对账人"
+                    )[:64],
+                    "customer_phone": str(
+                        (prev and prev.get("customer_phone")) or (so and so["customer_phone"]) or ""
+                    )[:32]
+                    or None,
+                    "customer_email": str((prev and prev.get("customer_email")) or "")[:128] or None,
+                    "sales_dept": str(sales_dept)[:120],
+                    "sales_person": str(sales_person)[:64],
+                    "assignee_user_id": str(
+                        user_by_name.get(str(sales_person))
+                        or (prev and prev.get("assignee_user_id"))
+                        or ""
+                    )[:64]
+                    or None,
+                    "stage_label": stage_label,
+                    "due_date": grp["due_date"][:16],
+                    "overdue_days": overdue_d,
+                    "contract_amt": contract_amt,
+                    "invoiced_amt": invoiced_amt,
+                    "received_amt": received_amt,
+                    "unpaid_amt": net_unpaid,
+                    "risk_pool": risk_pool[:32],
+                    "is_warranty": is_warranty,
+                    "is_disputed": bool(prev["is_disputed"]) if prev is not None else False,
+                    "promised_date": (prev and prev.get("promised_date")) or None,
+                    "remind_count": int(prev["remind_count"] or 0) if prev is not None else 0,
+                    "last_reminded_at": (prev and prev.get("last_reminded_at")) or None,
+                    "updated_at": now,
+                }
+            )
+
+        chunk_size = 500
+        for i in range(0, len(upsert_batch), chunk_size):
+            await db.execute(upsert_sql, upsert_batch[i : i + chunk_size])
+        upserted = len(upsert_batch)
+
+        stale_ids = [
+            str(old["id"])
+            for code, old in existing_by_code.items()
+            if code not in active_codes
+        ]
+        removed = 0
+        if stale_ids:
+            await db.execute(
+                text("DELETE FROM cockpit_ar_actions WHERE ledger_id = ANY(:ids)"),
+                {"ids": stale_ids},
+            )
+            del_res = await db.execute(
+                text("DELETE FROM cockpit_ar_ledgers WHERE id = ANY(:ids)"),
+                {"ids": stale_ids},
+            )
+            removed = int(del_res.rowcount or 0)
+
+        await db.commit()
+        return ReceivablesRefreshData(
+            source="ys_mirror" if ar_rows else "ys_mirror_empty",
+            scanned_ar_lines=len(ar_rows),
+            deduped_ar_items=len(seen_ar_leaf),
+            upserted_rows=upserted,
+            removed_rows=removed,
+            total_unpaid_amt=total_unpaid_amt,
+            abnormal_due_count=abnormal_due_cnt,
+            duration_ms=max(1, int((time.monotonic() - t0) * 1000)),
+            refreshed_at=now.isoformat(),
+        )

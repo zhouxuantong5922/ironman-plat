@@ -1,4 +1,9 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { authFetch } from "../lib/auth-http";
 
 export type GmBasis = "order" | "realized";
@@ -310,6 +315,39 @@ export async function fetchGrossMarginDrilldown(
   });
   const body = await parseJsonOrThrow<{ data: GmDrilldownData }>(res);
   return body.data;
+}
+
+export interface GmRefreshResult {
+  readonly skipped: boolean;
+  readonly scannedSalesLines: number;
+  readonly upsertedRows: number;
+  readonly removedRows: number;
+  readonly durationMs: number;
+  readonly refreshedAt: string;
+}
+
+export async function refreshGrossMarginWideTableApi(
+  laborOverheadPct = 8,
+): Promise<GmRefreshResult> {
+  const res = await authFetch("/api/gross-margin/refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ laborOverheadPct }),
+  });
+  const body = await parseJsonOrThrow<{ data: GmRefreshResult }>(res);
+  return body.data;
+}
+
+export function useRefreshGrossMarginMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (laborOverheadPct?: number) =>
+      refreshGrossMarginWideTableApi(laborOverheadPct ?? 8),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["gross-margin"] });
+      void qc.invalidateQueries({ queryKey: ["cockpit"] });
+    },
+  });
 }
 
 export function useGrossMarginOverviewQuery(params: GmOverviewParams) {

@@ -42,6 +42,8 @@ from app.sync.ys_sync import (
 logger = logging.getLogger("ironman.sync.worker")
 
 _STOP_EVENT = asyncio.Event()
+_FAST_CONTINUATION_STREAK: dict[str, int] = {}
+_MAX_FAST_CONTINUATION_STREAK = 5
 _NIGHT_START_HOUR = int(os.getenv("YS_NIGHT_ACCEL_START_HOUR", "18"))
 _NIGHT_END_HOUR = int(os.getenv("YS_NIGHT_ACCEL_END_HOUR", "8"))
 _DAYTIME_CORE_SET = frozenset(DAYTIME_CORE_UNITS)
@@ -144,7 +146,6 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
             "poll_seconds": max(10, settings.YS_WORKER_POLL_SECONDS),
         }
 
-    runner = YsMirrorSyncRunner()
     processed: list[dict[str, Any]] = []
     now = utc_now_naive()
 
@@ -187,6 +188,26 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                 if _in_window(cp["fast_channel_start_hour"], cp["fast_channel_end_hour"])
                 else "day_core"
             )
+
+        effective_qps = cp["night_qps_limit"] if active_channel == "night_accel" else cp["daytime_qps_limit"]
+        runner = YsMirrorSyncRunner(qps_limit=effective_qps)
+
+        if active_channel == "night_accel":
+            await db.execute(
+                text(
+                    """
+                    UPDATE sync_ys_unit_configs
+                    SET auto_sync_enabled = true,
+                        interval_minutes = GREATEST(interval_minutes, 720),
+                        next_run_at = COALESCE(next_run_at, :now),
+                        updated_at = :now
+                    WHERE id IN ('org_dept', 'org_unit', 'org_role')
+                      AND auto_sync_enabled = false
+                    """
+                ),
+                {"now": now},
+            )
+            await db.commit()
 
         settings_row = (
             (
@@ -259,7 +280,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
             break
         is_night = active_channel == "night_accel"
         strategy = "incremental"
-        unit_max_pages = default_max_pages if is_night else min(default_max_pages, 10)
+        unit_max_pages = max(default_max_pages, 60) if is_night else min(default_max_pages, 10)
         try:
             async with MainSessionLocal() as db:
                 res = await runner.run_unit_sync(
@@ -282,10 +303,29 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                         logger.warning("夜间自动终态冻结跳过 (%s)", unit_key, exc_info=True)
 
                 has_more = bool(res.get("has_more"))
+                if has_more:
+                    streak = _FAST_CONTINUATION_STREAK.get(unit_key, 0) + 1
+                    _FAST_CONTINUATION_STREAK[unit_key] = streak
+                else:
+                    streak = 0
+                    _FAST_CONTINUATION_STREAK.pop(unit_key, None)
+
                 if is_night:
-                    next_run = utc_now_naive() + (
-                        timedelta(minutes=1) if has_more else timedelta(minutes=interval_min)
-                    )
+                    if has_more and streak <= _MAX_FAST_CONTINUATION_STREAK:
+                        next_run = utc_now_naive() + timedelta(minutes=1)
+                    else:
+                        if has_more and streak > _MAX_FAST_CONTINUATION_STREAK:
+                            _FAST_CONTINUATION_STREAK.pop(unit_key, None)
+                            backoff_min = max(interval_min, 120)
+                            logger.info(
+                                "Unit %s reached max fast continuation streak (%s), backing off %sm",
+                                unit_key,
+                                _MAX_FAST_CONTINUATION_STREAK,
+                                backoff_min,
+                            )
+                            next_run = utc_now_naive() + timedelta(minutes=backoff_min)
+                        else:
+                            next_run = utc_now_naive() + timedelta(minutes=interval_min)
                 else:
                     # 白天核心表慢速保鲜：每 60~120 分钟一轮，避免频繁打扰 ERP
                     day_interval = max(60, min(interval_min, 120))
@@ -348,6 +388,32 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
             except Exception:
                 logger.exception("Failed to record worker error for unit %s", unit_key)
             processed.append({"domain": unit_key, "status": "failed", "message": err_msg})
+
+    if active_channel == "night_accel" and not _STOP_EVENT.is_set():
+        try:
+            from app.services.reconcile_service import run_nightly_auto_reconcile
+
+            async with MainSessionLocal() as db:
+                rec_res = await run_nightly_auto_reconcile(db, purge_days=7)
+                if not rec_res.get("skipped"):
+                    logger.info(
+                        "Nightly auto-reconcile done: soft=%s purged=%s review=%s",
+                        rec_res.get("total_soft_deleted", 0),
+                        rec_res.get("total_purged", 0),
+                        rec_res.get("manual_review_units", []),
+                    )
+        except Exception:
+            logger.exception("Nightly auto-reconcile encountered an error")
+
+        if processed:
+            try:
+                from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+                async with MainSessionLocal() as db:
+                    wt_res = await refresh_all_wide_tables(db)
+                    logger.info("Nightly wide-tables refresh done: %s", wt_res.get("message"))
+            except Exception:
+                logger.exception("Nightly wide-tables refresh encountered an error")
 
     return {
         "skipped": False,
