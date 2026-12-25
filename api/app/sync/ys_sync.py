@@ -388,6 +388,13 @@ UNIT_DOMAIN_GROUP_MAP: dict[str, tuple[str, str]] = {
     "fin_gl_voucher": ("fin", "总账凭证"),
     "fin_subject_balance": ("fin", "科目余额表"),
     "fin_inventory_cost": ("fin", "存货期间结存"),
+    "audit_gl_balance": ("audit", "总账科目余额 (审计专表)"),
+    "audit_inv_posting": ("audit", "存货事项过账状态 (审计专表)"),
+    "audit_fa_card": ("audit", "固定/无形资产卡片 (审计专表)"),
+    "audit_fa_depreciation": ("audit", "固定资产折旧清单 (审计专表)"),
+    "audit_ar_writeoff": ("audit", "应收核销事务 (审计专表)"),
+    "audit_prj_register": ("audit", "项目登记单 (审计专表)"),
+    "audit_stock_snapshot": ("audit", "现存量每日快照 (审计专表)"),
 }
 
 
@@ -539,6 +546,41 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
     "fin_subject_balance": {
         "path": "/iuap-api-gateway/yonbip/fi/fipub/basedoc/querybd",
         "style": "paged",
+    },
+    "audit_gl_balance": {
+        "path": "/iuap-api-gateway/yonbip/fi/ficloud/openapi/report/queryBalance",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.gl_subject_balance",
+    },
+    "audit_inv_posting": {
+        "path": "/iuap-api-gateway/yonbip/EFI/fieia/queryEventStatus",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.inv_event_posting_status",
+    },
+    "audit_fa_card": {
+        "path": "/iuap-api-gateway/yonbip/fi/fa/fixedasset/list",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.fa_card",
+    },
+    "audit_fa_depreciation": {
+        "path": "/iuap-api-gateway/yonbip/fi/fa/depreciation/list",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.fa_depreciation",
+    },
+    "audit_ar_writeoff": {
+        "path": "/iuap-api-gateway/yonbip/EFI/arverifyevent/list",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.ar_writeoff_event",
+    },
+    "audit_prj_register": {
+        "path": "/iuap-api-gateway/yonbip/digitalModel/project/list",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.prj_register",
+    },
+    "audit_stock_snapshot": {
+        "path": "local://sync_ys_records/scm_current_stock",
+        "style": "dedicated_audit_ods",
+        "ods_table": "ods_ys.inv_current_stock_daily_snapshot",
     },
 }
 
@@ -2137,6 +2179,20 @@ class YsMirrorSyncRunner:
         mode = self.mode
         is_live = mode == "live"
         batch_no = f"YS-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+
+        # [YS_SYNC_V150_UNIFIED_AUDIT] 7 张审计域独立结构化专表走统一控制面分发
+        unit_api_cfg = UNIT_API_CONFIG_MAP.get(domain) or {}
+        if unit_api_cfg.get("style") == "dedicated_audit_ods":
+            from app.sync.ys_audit_sync import sync_single_audit_unit
+
+            return await sync_single_audit_unit(
+                db,
+                unit_key=domain,
+                mode=mode,
+                sync_strategy=sync_strategy,
+                batch_no=batch_no,
+                operator_id=operator_id,
+            )
 
         # 未配置直连 API 或一期遗留汇总域：安全跳过（绝不抛错阻断 worker/批量任务）
         if is_live and (domain in LEGACY_SUMMARY_DOMAINS or domain not in UNIT_API_CONFIG_MAP):

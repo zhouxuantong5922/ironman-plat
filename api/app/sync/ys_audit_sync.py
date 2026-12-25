@@ -744,3 +744,301 @@ async def run_nightly_audit_sync(
     fresh_items = await collect_freshness(db, max_hours=24.0)
     result["freshness"] = await record_freshness_alert(db, fresh_items, max_hours=24.0)
     return result
+
+
+# ---------------------------------------------------------------------------
+# v1.5.0 统一 41 同步单元控制面适配（水印回写 + 单表分发）
+# ---------------------------------------------------------------------------
+
+AUDIT_UNIT_SPECS: dict[str, tuple[str, str]] = {
+    "audit_gl_balance": ("ods_ys.gl_subject_balance", "总账科目余额 (审计专表)"),
+    "audit_inv_posting": ("ods_ys.inv_event_posting_status", "存货事项过账状态 (审计专表)"),
+    "audit_fa_card": ("ods_ys.fa_card", "固定/无形资产卡片 (审计专表)"),
+    "audit_fa_depreciation": ("ods_ys.fa_depreciation", "固定资产折旧清单 (审计专表)"),
+    "audit_ar_writeoff": ("ods_ys.ar_writeoff_event", "应收核销事务 (审计专表)"),
+    "audit_prj_register": ("ods_ys.prj_register", "项目登记单 (审计专表)"),
+    "audit_stock_snapshot": (
+        "ods_ys.inv_current_stock_daily_snapshot",
+        "现存量每日快照 (审计专表)",
+    ),
+}
+
+
+def _recent_accounting_periods() -> list[str]:
+    """返回当前会计期及上一会计期（YYYY-MM），兼顾月初结账跨期刷新。"""
+    from datetime import UTC, datetime, timedelta
+
+    now_cst = datetime.now(UTC) + timedelta(hours=8)
+    cur = now_cst.strftime("%Y-%m")
+    prev_dt = now_cst.replace(day=1) - timedelta(days=1)
+    prev = prev_dt.strftime("%Y-%m")
+    return [prev, cur] if prev != cur else [cur]
+
+
+async def _upsert_audit_watermark(
+    db: AsyncSession,
+    *,
+    unit_key: str,
+    status: str,
+    record_count: int,
+    sync_mode: str = "live",
+    cursor: str | None = None,
+    last_synced_at: Any | None = None,
+    last_error: str | None = None,
+) -> None:
+    from datetime import UTC, datetime
+
+    _, title = AUDIT_UNIT_SPECS.get(unit_key, ("", unit_key))
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_watermarks (
+                id, domain, domain_title, sync_mode, cursor, last_synced_at,
+                status, record_count, last_error, created_at, updated_at
+            ) VALUES (
+                :id, :domain, :domain_title, :sync_mode, :cursor, :last_synced_at,
+                :status, :record_count, :last_error, :now, :now
+            )
+            ON CONFLICT (domain) DO UPDATE SET
+                domain_title = EXCLUDED.domain_title,
+                sync_mode = EXCLUDED.sync_mode,
+                cursor = COALESCE(EXCLUDED.cursor, sync_ys_watermarks.cursor),
+                last_synced_at = COALESCE(EXCLUDED.last_synced_at, sync_ys_watermarks.last_synced_at),
+                status = EXCLUDED.status,
+                record_count = EXCLUDED.record_count,
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at
+            """
+        ),
+        {
+            "id": f"wm-{unit_key}",
+            "domain": unit_key,
+            "domain_title": title,
+            "sync_mode": sync_mode,
+            "cursor": cursor,
+            "last_synced_at": last_synced_at,
+            "status": status,
+            "record_count": int(record_count),
+            "last_error": last_error,
+            "now": now_naive,
+        },
+    )
+
+
+async def sync_all_audit_watermarks(db: AsyncSession) -> None:
+    """将 7 张 ods_ys.* 审计专表的实时行数与最近同步时间回写至 sync_ys_watermarks。"""
+    for unit_key, (ods_table, _) in AUDIT_UNIT_SPECS.items():
+        row = (
+            await db.execute(
+                text(f"SELECT COUNT(*)::int AS cnt, MAX(synced_at) AS ts FROM {ods_table}")
+            )
+        ).mappings().first()
+        cnt = int((row or {}).get("cnt") or 0)
+        ts = (row or {}).get("ts")
+        await _upsert_audit_watermark(
+            db,
+            unit_key=unit_key,
+            status="succeeded" if cnt > 0 else "idle",
+            record_count=cnt,
+            sync_mode="live",
+            last_synced_at=ts,
+            last_error=None,
+        )
+    await db.commit()
+
+
+async def sync_single_audit_unit(
+    db: AsyncSession,
+    *,
+    unit_key: str,
+    mode: str = "live",
+    sync_strategy: str = "incremental",
+    batch_no: str = "",
+    operator_id: str | None = None,
+) -> dict[str, Any]:
+    """统一控制面单表调度入口：将 audit_* 单元路由到对应 ods_ys.* 专表同步并回写水印与日志。"""
+    import time
+    import uuid
+    from datetime import UTC, datetime
+
+    if unit_key not in AUDIT_UNIT_SPECS:
+        raise ValueError(f"未知的审计专表同步单元: {unit_key}")
+
+    ods_table, title = AUDIT_UNIT_SPECS[unit_key]
+    started = time.monotonic()
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    batch_id = batch_no or f"YS-AUD-{now_naive.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+
+    cur_row = (
+        await db.execute(
+            text(f"SELECT COUNT(*)::int AS cnt, MAX(synced_at) AS ts FROM {ods_table}")
+        )
+    ).mappings().first()
+    cur_cnt = int((cur_row or {}).get("cnt") or 0)
+    cur_ts = (cur_row or {}).get("ts")
+
+    if mode != "live":
+        await _upsert_audit_watermark(
+            db,
+            unit_key=unit_key,
+            status="succeeded" if cur_cnt > 0 else "idle",
+            record_count=cur_cnt,
+            sync_mode=mode,
+            last_synced_at=cur_ts,
+            last_error=None,
+        )
+        await db.commit()
+        return {
+            "domain": unit_key,
+            "mode": mode,
+            "sync_strategy": sync_strategy,
+            "synced_pages": 0,
+            "fetched_rows": 0,
+            "upserted_rows": 0,
+            "has_more": False,
+            "local_total": cur_cnt,
+            "remote_total": None,
+            "batch_no": batch_id,
+            "status": "succeeded",
+            "message": f"[{mode}] {title}（物理表 {ods_table}）当前本地 {cur_cnt} 行（非 live 模式跳过拉取）",
+        }
+
+    await _upsert_audit_watermark(
+        db,
+        unit_key=unit_key,
+        status="running",
+        record_count=cur_cnt,
+        sync_mode="live",
+        last_synced_at=cur_ts,
+        last_error=None,
+    )
+    await db.commit()
+
+    fetched = 0
+    cursor_val: str | None = None
+    try:
+        if unit_key == "audit_stock_snapshot":
+            fetched = await snapshot_current_stock_daily(db)
+            cursor_val = now_naive.strftime("%Y-%m-%d")
+        else:
+            from app.sync.ys_gateway_client import YonSuiteClient
+
+            async with YonSuiteClient(qps_limit=1.0) as client:
+                if unit_key == "audit_gl_balance":
+                    periods = _recent_accounting_periods()
+                    for p in periods:
+                        fetched += await sync_gl_subject_balance(db, client, period=p, tally=0)
+                    cursor_val = periods[-1]
+                elif unit_key == "audit_inv_posting":
+                    periods = _recent_accounting_periods()
+                    for p in periods:
+                        fetched += await sync_inv_event_posting_status(db, client, period=p)
+                    cursor_val = periods[-1]
+                elif unit_key == "audit_fa_card":
+                    fetched = await sync_fa_cards(db, client, max_pages=200)
+                elif unit_key == "audit_fa_depreciation":
+                    fetched = await sync_fa_depreciation(db, client, max_pages=200)
+                elif unit_key == "audit_ar_writeoff":
+                    fetched = await sync_ar_writeoff(db, client, max_pages=500)
+                elif unit_key == "audit_prj_register":
+                    fetched = await sync_prj_register(db, client, max_pages=500)
+
+        after_row = (
+            await db.execute(
+                text(f"SELECT COUNT(*)::int AS cnt, MAX(synced_at) AS ts FROM {ods_table}")
+            )
+        ).mappings().first()
+        local_total = int((after_row or {}).get("cnt") or 0)
+        done_ts = (after_row or {}).get("ts") or datetime.now(UTC).replace(tzinfo=None)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        msg = f"[live] {title} 同步完成：拉取 {fetched} 行，专表 {ods_table} 共 {local_total} 行"
+
+        await _upsert_audit_watermark(
+            db,
+            unit_key=unit_key,
+            status="succeeded",
+            record_count=local_total,
+            sync_mode="live",
+            cursor=cursor_val,
+            last_synced_at=done_ts,
+            last_error=None,
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO sync_ys_logs (
+                    id, batch_no, domain, mode, idempotency_key,
+                    record_count, duration_ms, status, message, operator_id, created_at
+                ) VALUES (
+                    :id, :batch_no, :domain, :mode, :idempotency_key,
+                    :record_count, :duration_ms, 'succeeded', :message, :operator_id, :created_at
+                )
+                """
+            ),
+            {
+                "id": f"log-{uuid.uuid4().hex[:16]}",
+                "batch_no": batch_id,
+                "domain": unit_key,
+                "mode": mode,
+                "idempotency_key": f"{unit_key}:{batch_id}",
+                "record_count": fetched,
+                "duration_ms": duration_ms,
+                "message": msg[:500],
+                "operator_id": operator_id or "system",
+                "created_at": datetime.now(UTC).replace(tzinfo=None),
+            },
+        )
+        await db.commit()
+        return {
+            "domain": unit_key,
+            "mode": mode,
+            "sync_strategy": sync_strategy,
+            "synced_pages": 1,
+            "fetched_rows": fetched,
+            "upserted_rows": fetched,
+            "has_more": False,
+            "local_total": local_total,
+            "remote_total": local_total,
+            "batch_no": batch_id,
+            "status": "succeeded",
+            "message": msg,
+        }
+    except Exception as exc:
+        err = str(exc)[:500]
+        duration_ms = int((time.monotonic() - started) * 1000)
+        await _upsert_audit_watermark(
+            db,
+            unit_key=unit_key,
+            status="failed",
+            record_count=cur_cnt,
+            sync_mode="live",
+            last_synced_at=cur_ts,
+            last_error=err,
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO sync_ys_logs (
+                    id, batch_no, domain, mode, idempotency_key,
+                    record_count, duration_ms, status, message, operator_id, created_at
+                ) VALUES (
+                    :id, :batch_no, :domain, :mode, :idempotency_key,
+                    0, :duration_ms, 'failed', :message, :operator_id, :created_at
+                )
+                """
+            ),
+            {
+                "id": f"log-{uuid.uuid4().hex[:16]}",
+                "batch_no": batch_id,
+                "domain": unit_key,
+                "mode": mode,
+                "idempotency_key": f"{unit_key}:{batch_id}",
+                "duration_ms": duration_ms,
+                "message": f"[live] {title} 同步失败: {err}"[:500],
+                "operator_id": operator_id or "system",
+                "created_at": datetime.now(UTC).replace(tzinfo=None),
+            },
+        )
+        await db.commit()
+        raise

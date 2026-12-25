@@ -45,8 +45,8 @@ import { SyncTopologyView } from "./SyncTopologyView";
 import { SyncAuditMirrorTab } from "./SyncAuditMirrorTab";
 import { SyncWatermarksTab } from "./SyncWatermarksTab";
 
-type SyncTabKey = "overview" | "audit" | "governance" | "records" | "strategy";
-type GovernanceSubTab = "anomalies" | "topology";
+type SyncTabKey = "overview" | "governance" | "records" | "strategy";
+type GovernanceSubTab = "anomalies" | "audit_rules" | "topology";
 type StrategySubTab = "config" | "backfill" | "logs";
 
 function parseTab(raw: string | null): SyncTabKey {
@@ -55,7 +55,7 @@ function parseTab(raw: string | null): SyncTabKey {
     case "watermarks":
       return "overview";
     case "audit":
-      return "audit";
+      return "governance";
     case "governance":
     case "anomalies":
     case "topology":
@@ -82,7 +82,7 @@ export default function SyncPage() {
   const initialAnomalyStatus = searchParams.get("anomalyStatus") ?? undefined;
 
   const [govSubTab, setGovSubTab] = useState<GovernanceSubTab>(
-    rawTab === "topology" ? "topology" : "anomalies",
+    rawTab === "topology" ? "topology" : rawTab === "audit" ? "audit_rules" : "anomalies",
   );
   const [strategySubTab, setStrategySubTab] = useState<StrategySubTab>(
     rawTab === "backfill" ? "backfill" : rawTab === "logs" ? "logs" : "config",
@@ -191,7 +191,7 @@ export default function SyncPage() {
             用友 YonSuite 数据同步中心
           </h1>
           <p className="text-[13px] leading-relaxed text-muted-foreground">
-            纳管 34 个业务同步单元 + 7 张审计域镜像表（共 41 项，覆盖 L0~L3 业财全链路），
+            纳管 {statusData?.summary.unit_configs_count ?? 41} 个活跃同步单元（L0 主数据 / L1 源头锚点 / L2 执行单 / L3 财务账与审计专表），
             共{" "}
             {statusData
               ? `${statusData.summary.records_count.toLocaleString("zh-CN")} 行`
@@ -367,13 +367,8 @@ export default function SyncPage() {
             [
               {
                 key: "overview",
-                label: "同步总览与血缘调度 (34)",
+                label: `同步总览与血缘调度 (${statusData?.summary.unit_configs_count ?? 41})`,
                 icon: ListChecks,
-              },
-              {
-                key: "audit",
-                label: "审计域镜像与 24h 巡检 (7)",
-                icon: ShieldCheck,
               },
               {
                 key: "governance",
@@ -435,9 +430,6 @@ export default function SyncPage() {
         />
       )}
 
-      {/* 视图 1.5：新增审计域镜像与 24h 巡检 */}
-      {activeTab === "audit" && <SyncAuditMirrorTab />}
-
       {/* 视图 2：异常、对账与拓扑 */}
       {activeTab === "governance" && (
         <div className="space-y-3">
@@ -448,6 +440,13 @@ export default function SyncPage() {
               onClick={() => setGovSubTab("anomalies")}
             >
               异常台账与闭环 ({statusData?.summary.open_anomalies_count ?? 0})
+            </Button>
+            <Button
+              size="xs"
+              variant={govSubTab === "audit_rules" ? "secondary" : "ghost"}
+              onClick={() => setGovSubTab("audit_rules")}
+            >
+              业财自动勾稽 (ads_audit)
             </Button>
             <Button
               size="xs"
@@ -462,6 +461,8 @@ export default function SyncPage() {
               initialUnitKey={initialAnomalyUnit}
               initialStatus={initialAnomalyStatus}
             />
+          ) : govSubTab === "audit_rules" ? (
+            <SyncAuditMirrorTab />
           ) : (
             <SyncTopologyView
               onOpenUnitRecords={(unitKey, domainGroup) =>

@@ -1,6 +1,6 @@
 """通用数据同步表依赖注册表（Table Sync Registry · V4 源头血缘与终态冻结）。
 
-统一声明全部 34 个同步单元的：
+统一声明全部 41 个同步单元（34 业务镜像 + 7 审计专表）的：
 - 四层血缘定位（L0 基础主数据 / L1 核心业务源头 / L2 锚点执行单 / L3 财务结果账）
 - 上下游锚点依赖与关联键
 - 终态冻结条件（支持 self_terminal 单据自冻结 + all_upstream_terminal 级联冻结，配合缓冲观察期）
@@ -415,6 +415,20 @@ def _default_meta(unit_key: str) -> TableSyncMeta:
                 lineage_tier="L2_execution",
                 is_source=False,
                 daytime_core=daytime_core,
+            ),
+        )
+    if unit_key.startswith("audit_"):
+        return TableSyncMeta(
+            unit_key=unit_key,
+            domain_group="audit",
+            sync_category="ledger",
+            reconcile=ReconcileRule(enabled=False),
+            display=DisplayMeta(
+                group_label="L3 审计域专表 (ods_ys)",
+                dependency_hint="IPO 审计独立结构化专表，自动同步并原生剔除远端已删记录",
+                lineage_tier="L3_finance",
+                is_source=False,
+                daytime_core=False,
             ),
         )
     if unit_key.startswith(_LEDGER_PREFIXES):
