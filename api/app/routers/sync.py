@@ -42,6 +42,10 @@ from app.schemas.sync import (
     SyncOrgMemberPageResponse,
     SyncReconcileExecuteRequest,
     SyncReconcileExecuteResponse,
+    SyncReconcileJobCreateRequest,
+    SyncReconcileJobItem,
+    SyncReconcileJobListResponse,
+    SyncReconcileJobResponse,
     SyncReconcileLogItem,
     SyncReconcileLogListResponse,
     SyncReconcilePreviewRequest,
@@ -861,6 +865,62 @@ async def list_unit_reconcile_logs(
     items = await reconcile_service.list_reconcile_logs(db, unit_key, limit=limit)
     return SyncReconcileLogListResponse(
         data=[SyncReconcileLogItem(**item) for item in items],
+        total=len(items),
+    )
+
+
+@router.post(
+    "/units/{unit_key}/reconcile/jobs",
+    response_model=SyncReconcileJobResponse,
+    summary="[YS_MIRROR_RECONCILE_V1_4_0] 创建异步对账任务（预演 / 安全软删 / 手动物理清理）",
+)
+async def create_unit_reconcile_job(
+    unit_key: str,
+    payload: SyncReconcileJobCreateRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncReconcileJobResponse:
+    item = await reconcile_service.create_reconcile_job(
+        db,
+        unit_key,
+        job_type=payload.job_type,
+        remote_verify=payload.remote_verify,
+        categories=list(payload.categories) if payload.categories else None,
+        purge_days=payload.purge_days,
+        ids=payload.ids,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncReconcileJobResponse(data=SyncReconcileJobItem(**item))
+
+
+@router.get(
+    "/reconcile/jobs/{job_id}",
+    response_model=SyncReconcileJobResponse,
+    summary="查询异步对账任务进度与结果",
+)
+async def get_unit_reconcile_job(
+    job_id: str,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncReconcileJobResponse:
+    item = await reconcile_service.get_reconcile_job(db, job_id)
+    return SyncReconcileJobResponse(data=SyncReconcileJobItem(**item))
+
+
+@router.get(
+    "/units/{unit_key}/reconcile/jobs",
+    response_model=SyncReconcileJobListResponse,
+    summary="查询单元近期异步对账任务列表",
+)
+async def list_unit_reconcile_jobs(
+    unit_key: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncReconcileJobListResponse:
+    items = await reconcile_service.list_reconcile_jobs(db, unit_key, limit=limit)
+    return SyncReconcileJobListResponse(
+        data=[SyncReconcileJobItem(**item) for item in items],
         total=len(items),
     )
 

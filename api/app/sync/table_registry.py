@@ -381,11 +381,20 @@ def _default_meta(unit_key: str) -> TableSyncMeta:
                 daytime_core=False,
             ),
         )
+    # [YS_MIRROR_RECONCILE_V1_4_0] 全部非 legacy 同步单元默认启用对账清理规则（覆盖全量 34 张表）
+    default_reconcile = ReconcileRule(
+        enabled=True,
+        categories=["duplicate", "deleted_remote"],
+        duplicate_keep="latest_pubts",
+        purge_days_default=7,
+        allow_purge=True,
+    )
     if unit_key in _ANCHOR_UNITS:
         return TableSyncMeta(
             unit_key=unit_key,
             domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
             sync_category="anchor",
+            reconcile=default_reconcile.model_copy(deep=True),
             display=DisplayMeta(
                 group_label="L1 需求/计划源头单",
                 dependency_hint="MRP 供需预测与请购源头单据",
@@ -399,6 +408,7 @@ def _default_meta(unit_key: str) -> TableSyncMeta:
             unit_key=unit_key,
             domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
             sync_category="anchor_driven",
+            reconcile=default_reconcile.model_copy(deep=True),
             display=DisplayMeta(
                 group_label="L2 锚点执行单",
                 dependency_hint="由上游销售/采购源头驱动，夜间加速同步",
@@ -412,6 +422,7 @@ def _default_meta(unit_key: str) -> TableSyncMeta:
             unit_key=unit_key,
             domain_group="fin",
             sync_category="ledger",
+            reconcile=default_reconcile.model_copy(deep=True),
             display=DisplayMeta(
                 group_label="L3 财务结果与总账",
                 dependency_hint="支撑应收/应付/成本与总账勾稽，夜间加速同步",
@@ -424,6 +435,7 @@ def _default_meta(unit_key: str) -> TableSyncMeta:
         unit_key=unit_key,
         domain_group=unit_key.split("_", 1)[0] if "_" in unit_key else "misc",
         sync_category="master_data",
+        reconcile=default_reconcile.model_copy(deep=True),
         display=DisplayMeta(
             group_label="L0 基础主数据（档案源头）",
             dependency_hint="全平台物料/客商/项目/组织映射基准，夜间每日刷新",

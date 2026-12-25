@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections import defaultdict
@@ -33,7 +35,10 @@ from app.sync.ys_sync import (
     utc_now_naive,
 )
 
+logger = logging.getLogger(__name__)
+
 _SAMPLE_LIMIT = 20
+_ACTIVE_RECONCILE_TASKS: set[asyncio.Task[Any]] = set()
 _REMOTE_KEY_CACHE: dict[str, tuple[float, set[str]]] = {}
 _REMOTE_KEY_CACHE_TTL_SECONDS = 300.0
 
@@ -991,9 +996,17 @@ async def run_nightly_auto_reconcile(
                     """
                     DELETE FROM sync_ys_records
                     WHERE unit_key = :unit_key
-                      AND sync_status IN ('orphan', 'deleted_remote', 'duplicate')
-                      AND last_reconciled_at IS NOT NULL
-                      AND last_reconciled_at <= :cutoff
+                      AND (
+                        (
+                          sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                          AND last_reconciled_at IS NOT NULL
+                          AND last_reconciled_at <= :cutoff
+                        )
+                        OR (
+                          status = 'DELETED'
+                          AND synced_at <= :cutoff
+                        )
+                      )
                     """
                 ),
                 {"unit_key": uk, "cutoff": cutoff},
@@ -1022,7 +1035,8 @@ async def run_nightly_auto_reconcile(
                     },
                 )
             await db.commit()
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.warning("Nightly auto-reconcile failed for unit=%s", uk, exc_info=True)
             await db.rollback()
 
     # 即使今晚 0 异常 0 清理，也写一条哨兵审计日志防止本夜重复扫描
@@ -1277,3 +1291,272 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
             else "全量 34 张活表 24h 内新鲜且夜间自动治理无异常，无需手动操作"
         ),
     }
+
+
+# [YS_MIRROR_RECONCILE_V1_4_0] 异步对账任务引擎（避免大表预演/清理阻塞 HTTP 请求）
+def _serialize_reconcile_job(row: Any) -> dict[str, Any]:
+    payload = row["result_payload"]
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = None
+    return {
+        "id": str(row["id"]),
+        "unit_key": str(row["unit_key"]),
+        "job_type": str(row["job_type"]),
+        "status": str(row["status"]),
+        "remote_verify": bool(row["remote_verify"]),
+        "purge_days": int(row["purge_days"]) if row["purge_days"] is not None else None,
+        "operator_id": row["operator_id"],
+        "progress_pct": int(row["progress_pct"] or 0),
+        "progress_stage": row["progress_stage"],
+        "result_payload": payload if isinstance(payload, dict) else None,
+        "error_message": row["error_message"],
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "started_at": row["started_at"].isoformat() if row["started_at"] else None,
+        "finished_at": row["finished_at"].isoformat() if row["finished_at"] else None,
+    }
+
+
+async def _update_reconcile_job_progress(
+    db: AsyncSession,
+    job_id: str,
+    *,
+    status_val: str | None = None,
+    progress_pct: int | None = None,
+    progress_stage: str | None = None,
+    result_payload: dict[str, Any] | None = None,
+    error_message: str | None = None,
+    started_at: Any = None,
+    finished_at: Any = None,
+) -> None:
+    sets: list[str] = []
+    params: dict[str, Any] = {"id": job_id}
+    if status_val is not None:
+        sets.append("status = :status")
+        params["status"] = status_val
+    if progress_pct is not None:
+        sets.append("progress_pct = :progress_pct")
+        params["progress_pct"] = max(0, min(100, int(progress_pct)))
+    if progress_stage is not None:
+        sets.append("progress_stage = :progress_stage")
+        params["progress_stage"] = progress_stage[:128]
+    if result_payload is not None:
+        sets.append("result_payload = CAST(:result_payload AS jsonb)")
+        params["result_payload"] = json.dumps(result_payload, ensure_ascii=False, default=str)
+    if error_message is not None:
+        sets.append("error_message = :error_message")
+        params["error_message"] = error_message[:2000]
+    if started_at is not None:
+        sets.append("started_at = :started_at")
+        params["started_at"] = started_at
+    if finished_at is not None:
+        sets.append("finished_at = :finished_at")
+        params["finished_at"] = finished_at
+    if not sets:
+        return
+    await db.execute(
+        text(f"UPDATE sync_ys_reconcile_jobs SET {', '.join(sets)} WHERE id = :id"),
+        params,
+    )
+    await db.commit()
+
+
+async def _run_reconcile_job_bg(
+    job_id: str,
+    *,
+    unit_key: str,
+    job_type: str,
+    remote_verify: bool,
+    categories: list[str] | None,
+    purge_days: int | None,
+    ids: list[str] | None,
+    operator_id: str | None,
+) -> None:
+    from app.db.database import MainSessionLocal
+    from app.services.sync_service import invalidate_watermark_stats_cache
+
+    async with MainSessionLocal() as db:
+        try:
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="running",
+                progress_pct=15,
+                progress_stage="正在回填业务键并加载锚点上下文...",
+                started_at=utc_now_naive(),
+            )
+            if job_type == "preview":
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    progress_pct=45,
+                    progress_stage=(
+                        "正在调用远端 API 复核并分类本地镜像..."
+                        if remote_verify
+                        else "正在扫描本地镜像异常（孤单/重复/隔离池）..."
+                    ),
+                )
+                result = await preview_reconcile(
+                    db, unit_key, remote_verify=remote_verify
+                )
+            else:
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    progress_pct=45,
+                    progress_stage=(
+                        "正在执行安全软删隔离并写入审计日志..."
+                        if job_type == "soft"
+                        else "正在执行手动物理清理并写入审计日志..."
+                    ),
+                )
+                result = await execute_reconcile(
+                    db,
+                    unit_key,
+                    mode=job_type,
+                    categories=categories,
+                    purge_days=purge_days,
+                    ids=ids,
+                    remote_verify=remote_verify,
+                    operator_id=operator_id,
+                )
+                invalidate_watermark_stats_cache()
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="succeeded",
+                progress_pct=100,
+                progress_stage="执行完成",
+                result_payload=result,
+                finished_at=utc_now_naive(),
+            )
+        except Exception as exc:
+            logger.warning("Async reconcile job %s failed", job_id, exc_info=True)
+            await db.rollback()
+            err_msg = getattr(exc, "detail", None) or str(exc) or "异步对账任务执行失败"
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="failed",
+                progress_pct=100,
+                progress_stage="执行失败",
+                error_message=str(err_msg),
+                finished_at=utc_now_naive(),
+            )
+
+
+async def create_reconcile_job(
+    db: AsyncSession,
+    unit_key: str,
+    *,
+    job_type: str = "preview",
+    remote_verify: bool = False,
+    categories: list[str] | None = None,
+    purge_days: int | None = None,
+    ids: list[str] | None = None,
+    operator_id: str | None = None,
+) -> dict[str, Any]:
+    meta = get_table_meta(unit_key)
+    if not meta.reconcile.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"同步单元 {unit_key} 未启用对账清理规则",
+        )
+    if job_type not in ("preview", "soft", "purge"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的对账任务类型: {job_type}",
+        )
+    if job_type == "purge" and not meta.reconcile.allow_purge:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"同步单元 {unit_key} 不允许物理清理",
+        )
+    job_id = f"rjob-{uuid.uuid4().hex[:24]}"
+    now = utc_now_naive()
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_reconcile_jobs (
+                id, unit_key, job_type, status, remote_verify, purge_days,
+                operator_id, progress_pct, progress_stage, created_at
+            ) VALUES (
+                :id, :unit_key, :job_type, 'queued', :remote_verify, :purge_days,
+                :operator_id, 5, '已提交后台队列，等待启动...', :now
+            )
+            """
+        ),
+        {
+            "id": job_id,
+            "unit_key": unit_key,
+            "job_type": job_type,
+            "remote_verify": bool(remote_verify),
+            "purge_days": purge_days,
+            "operator_id": operator_id,
+            "now": now,
+        },
+    )
+    await db.commit()
+
+    task = asyncio.create_task(
+        _run_reconcile_job_bg(
+            job_id,
+            unit_key=unit_key,
+            job_type=job_type,
+            remote_verify=bool(remote_verify),
+            categories=categories,
+            purge_days=purge_days,
+            ids=ids,
+            operator_id=operator_id,
+        )
+    )
+    _ACTIVE_RECONCILE_TASKS.add(task)
+    task.add_done_callback(_ACTIVE_RECONCILE_TASKS.discard)
+
+    row = (
+        await db.execute(
+            text("SELECT * FROM sync_ys_reconcile_jobs WHERE id = :id"),
+            {"id": job_id},
+        )
+    ).mappings().one()
+    return _serialize_reconcile_job(row)
+
+
+async def get_reconcile_job(db: AsyncSession, job_id: str) -> dict[str, Any]:
+    row = (
+        await db.execute(
+            text("SELECT * FROM sync_ys_reconcile_jobs WHERE id = :id"),
+            {"id": job_id},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"未找到对账任务: {job_id}",
+        )
+    return _serialize_reconcile_job(row)
+
+
+async def list_reconcile_jobs(
+    db: AsyncSession,
+    unit_key: str,
+    *,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(
+            text(
+                """
+                SELECT *
+                FROM sync_ys_reconcile_jobs
+                WHERE unit_key = :unit_key
+                ORDER BY created_at DESC
+                LIMIT :limit
+                """
+            ),
+            {"unit_key": unit_key, "limit": max(1, min(50, limit))},
+        )
+    ).mappings().all()
+    return [_serialize_reconcile_job(r) for r in rows]

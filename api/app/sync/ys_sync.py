@@ -2821,18 +2821,9 @@ class YsMirrorSyncRunner:
                 is_mock = EXCLUDED.is_mock,
                 raw_payload = EXCLUDED.raw_payload,
                 synced_at = EXCLUDED.synced_at,
-                is_frozen = CASE
-                    WHEN sync_ys_records.is_frozen
-                         AND ABS(COALESCE(sync_ys_records.amount, 0)) < 0.000001
-                         AND ABS(COALESCE(EXCLUDED.amount, 0)) >= 0.000001
-                    THEN false
-                    ELSE sync_ys_records.is_frozen
-                END
-            WHERE NOT sync_ys_records.is_frozen
-               OR (
-                   ABS(COALESCE(sync_ys_records.amount, 0)) < 0.000001
-                   AND ABS(COALESCE(EXCLUDED.amount, 0)) >= 0.000001
-               )
+                is_frozen = false,
+                frozen_at = NULL,
+                last_reconciled_at = NULL
             """
         )
 
@@ -2925,27 +2916,12 @@ class YsMirrorSyncRunner:
                     {"domain": domain, "uids": uids},
                 )
             ).mappings().all()
-            frozen_uids: set[str] = set()
-            for r in existing_rows:
-                if not r["is_frozen"]:
-                    continue
-                uid_str = str(r["row_uid"])
-                inc_amt = float((deduped_batch.get(uid_str) or {}).get("amount") or 0.0)
-                cur_amt = float(r["amount"] or 0.0)
-                # 零金额未记账冻结单据一旦远端完成存货核算并回传非零成本，允许自动破冰更新
-                if abs(cur_amt) < 1e-6 and abs(inc_amt) >= 1e-6:
-                    continue
-                frozen_uids.add(uid_str)
+            # [YS_MIRROR_RECONCILE_V1_4_0] 远端增量/全量同步命中已冻结行时自动解冻并覆盖，确保镜像与用友一致
             existing_live = {
                 str(r["row_uid"])
                 for r in existing_rows
                 if r["status"] != "DELETED" and r["sync_status"] == "active"
             }
-            if frozen_uids:
-                for uid in frozen_uids:
-                    if uid in deduped_batch:
-                        deduped_batch.pop(uid, None)
-                        skipped_frozen_rows += 1
             if not deduped_batch:
                 return 0, 0
             active_uids = list(deduped_batch.keys())

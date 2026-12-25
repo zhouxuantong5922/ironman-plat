@@ -1240,8 +1240,12 @@ async def list_deleted_sync_records(
     unit_key: str | None = None,
     search: str | None = None,
 ) -> tuple[list[SyncRecordItem], PageMeta]:
-    """分页查询已软删除（status='DELETED'）的本地镜像记录。"""
-    clauses = ["status = 'DELETED'", "is_mock = false"]
+    """分页查询已软删除与隔离池（status='DELETED' OR sync_status<>'active'）记录。"""
+    # [YS_MIRROR_RECONCILE_V1_4_0] 与 _get_watermark_record_stats 的 deleted_cnt 口径 100% 统一
+    clauses = [
+        "(status = 'DELETED' OR COALESCE(sync_status, 'active') <> 'active')",
+        "is_mock = false",
+    ]
     params: dict[str, Any] = {}
     if unit_key and unit_key != "all":
         clauses.append("unit_key = :unit_key")
@@ -1270,8 +1274,9 @@ async def list_deleted_sync_records(
                 text(
                     f"""
                 SELECT id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code, doc_date,
-                       pubts, status, org_name, partner_name, project_code, owner_name,
-                       material_code, material_name, qty, amount, is_mock, synced_at
+                       pubts, status, sync_status, org_name, partner_name, project_code, owner_name,
+                       material_code, material_name, qty, amount, is_mock,
+                       COALESCE(last_reconciled_at, synced_at) AS synced_at
                 FROM sync_ys_records
                 WHERE {where_sql}
                 ORDER BY synced_at DESC, id DESC
@@ -1297,6 +1302,7 @@ async def list_deleted_sync_records(
             doc_date=r["doc_date"],
             pubts=r["pubts"],
             status=r["status"],
+            sync_status=str(r["sync_status"] or "active"),
             org_name=r["org_name"],
             partner_name=r["partner_name"],
             project_code=r["project_code"],
@@ -1321,22 +1327,24 @@ async def purge_deleted_sync_records(
     unit_key: str | None = None,
     purge_all: bool = False,
 ) -> int:
-    """物理彻底删除本地已软删（status='DELETED'）记录，绝不触碰有效在库数据。"""
+    """物理彻底删除本地已软删与隔离池记录，绝不触碰有效在库数据。"""
+    # [YS_MIRROR_RECONCILE_V1_4_0] 与抽屉列表和角标口径保持一致
+    soft_cond = "(status = 'DELETED' OR COALESCE(sync_status, 'active') <> 'active')"
     if ids:
         clean_ids = [str(i).strip() for i in ids if str(i).strip()]
         if not clean_ids:
             return 0
         res = await db.execute(
-            text("DELETE FROM sync_ys_records WHERE status = 'DELETED' AND id = ANY(:ids)"),
+            text(f"DELETE FROM sync_ys_records WHERE {soft_cond} AND id = ANY(:ids)"),
             {"ids": clean_ids},
         )
     elif unit_key:
         res = await db.execute(
-            text("DELETE FROM sync_ys_records WHERE status = 'DELETED' AND unit_key = :unit_key"),
+            text(f"DELETE FROM sync_ys_records WHERE {soft_cond} AND unit_key = :unit_key"),
             {"unit_key": unit_key},
         )
     elif purge_all:
-        res = await db.execute(text("DELETE FROM sync_ys_records WHERE status = 'DELETED'"))
+        res = await db.execute(text(f"DELETE FROM sync_ys_records WHERE {soft_cond}"))
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

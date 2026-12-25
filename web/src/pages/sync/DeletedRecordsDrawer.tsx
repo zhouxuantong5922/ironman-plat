@@ -282,6 +282,7 @@ export function DeletedRecordsDrawer({
                         />
                       </th>
                       <th className="px-2.5 py-2">业务域</th>
+                      <th className="px-2.5 py-2">隔离状态</th>
                       <th className="px-2.5 py-2">单据号</th>
                       <th className="px-2.5 py-2">项目号</th>
                       <th className="px-2.5 py-2">往来单位 / 物料</th>
@@ -311,6 +312,17 @@ export function DeletedRecordsDrawer({
                           <td className="px-2.5 py-2">
                             <Badge variant="outline" data-size="sm">
                               {titleMap.get(item.unit_key) ?? item.unit_key}
+                            </Badge>
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <Badge variant="secondary" data-size="sm">
+                              {item.sync_status === "orphan"
+                                ? "无锚点孤单"
+                                : item.sync_status === "deleted_remote"
+                                  ? "远端已删"
+                                  : item.sync_status === "duplicate"
+                                    ? "历史重复"
+                                    : "已软删"}
                             </Badge>
                           </td>
                           <td className="px-2.5 py-2 font-mono font-medium">

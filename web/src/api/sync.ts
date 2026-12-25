@@ -1793,3 +1793,67 @@ export function useOvernightReportQuery() {
     refetchInterval: 30_000,
   });
 }
+
+
+// [YS_MIRROR_RECONCILE_V1_4_0] 异步对账任务 API
+export interface SyncReconcileJobCreateRequest {
+  readonly job_type: "preview" | "soft" | "purge";
+  readonly remote_verify?: boolean;
+  readonly categories?: readonly ("orphan" | "deleted_remote" | "duplicate")[];
+  readonly purge_days?: number;
+  readonly ids?: readonly string[];
+}
+
+export interface SyncReconcileJobItem {
+  readonly id: string;
+  readonly unit_key: string;
+  readonly job_type: "preview" | "soft" | "purge";
+  readonly status: "queued" | "running" | "succeeded" | "failed";
+  readonly remote_verify: boolean;
+  readonly purge_days?: number | null;
+  readonly operator_id?: string | null;
+  readonly progress_pct: number;
+  readonly progress_stage?: string | null;
+  readonly result_payload?: Record<string, unknown> | null;
+  readonly error_message?: string | null;
+  readonly created_at?: string | null;
+  readonly started_at?: string | null;
+  readonly finished_at?: string | null;
+}
+
+export async function createUnitReconcileJobApi(
+  unitKey: string,
+  payload: SyncReconcileJobCreateRequest,
+): Promise<SyncReconcileJobItem> {
+  const res = await authFetch(
+    `/api/sync/units/${encodeURIComponent(unitKey)}/reconcile/jobs`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  const body = await parseJsonOrThrow<{ data: SyncReconcileJobItem }>(res);
+  return body.data;
+}
+
+export async function fetchReconcileJobApi(
+  jobId: string,
+): Promise<SyncReconcileJobItem> {
+  const res = await authFetch(
+    `/api/sync/reconcile/jobs/${encodeURIComponent(jobId)}`,
+  );
+  const body = await parseJsonOrThrow<{ data: SyncReconcileJobItem }>(res);
+  return body.data;
+}
+
+export async function listUnitReconcileJobsApi(
+  unitKey: string,
+  limit = 10,
+): Promise<readonly SyncReconcileJobItem[]> {
+  const res = await authFetch(
+    `/api/sync/units/${encodeURIComponent(unitKey)}/reconcile/jobs?limit=${limit}`,
+  );
+  const body = await parseJsonOrThrow<{ data: readonly SyncReconcileJobItem[] }>(res);
+  return body.data;
+}

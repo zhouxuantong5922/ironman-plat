@@ -889,3 +889,38 @@ class ProdImportStartResponse(SyncBaseModel):
     selected_tables: list[str] = Field(default_factory=list)
     source_summary: str | None = None
     message: str
+
+
+# [YS_MIRROR_RECONCILE_V1_4_0] 异步对账任务 Schema
+class SyncReconcileJobCreateRequest(SyncBaseModel):
+    job_type: Literal["preview", "soft", "purge"] = "preview"
+    remote_verify: bool = False
+    categories: list[Literal["orphan", "deleted_remote", "duplicate"]] | None = None
+    purge_days: int | None = Field(default=None, ge=0, le=365)
+    ids: list[str] | None = None
+
+
+class SyncReconcileJobItem(SyncBaseModel):
+    id: str
+    unit_key: str
+    job_type: Literal["preview", "soft", "purge"]
+    status: Literal["queued", "running", "succeeded", "failed"]
+    remote_verify: bool = False
+    purge_days: int | None = None
+    operator_id: str | None = None
+    progress_pct: int = 0
+    progress_stage: str | None = None
+    result_payload: dict[str, Any] | None = None
+    error_message: str | None = None
+    created_at: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class SyncReconcileJobResponse(SyncBaseModel):
+    data: SyncReconcileJobItem
+
+
+class SyncReconcileJobListResponse(SyncBaseModel):
+    data: list[SyncReconcileJobItem]
+    total: int

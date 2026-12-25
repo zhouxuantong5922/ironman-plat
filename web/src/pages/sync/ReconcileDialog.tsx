@@ -9,9 +9,10 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  executeUnitReconcileApi,
-  previewUnitReconcileApi,
+  createUnitReconcileJobApi,
+  fetchReconcileJobApi,
   type SyncReconcileExecuteResponse,
+  type SyncReconcileJobItem,
   type SyncReconcilePreviewData,
 } from "../../api/sync";
 import { Badge } from "#components/ui/badge";
@@ -54,8 +55,22 @@ export function ReconcileDialog({
   const [executing, setExecuting] = useState<"soft" | "purge" | null>(null);
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [result, setResult] = useState<SyncReconcileExecuteResponse | null>(null);
+  const [activeJob, setActiveJob] = useState<SyncReconcileJobItem | null>(null);
   const [purgeDays, setPurgeDays] = useState(String(purgeDaysDefault));
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+
+  // [YS_MIRROR_RECONCILE_V1_4_0] 异步轮询辅助：提交后台任务后每 1.2s 轮询进度，彻底告别 HTTP 超时
+  const pollReconcileJob = useCallback(async (jobId: string): Promise<SyncReconcileJobItem> => {
+    for (let i = 0; i < 600; i += 1) {
+      const latest = await fetchReconcileJobApi(jobId);
+      setActiveJob(latest);
+      if (latest.status === "succeeded" || latest.status === "failed") {
+        return latest;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+    }
+    throw new Error("后台对账任务仍在运行中，请稍后刷新查看结果");
+  }, []);
 
   const runPreview = useCallback(
     async (verify: boolean) => {
@@ -65,10 +80,16 @@ export function ReconcileDialog({
       setExecuteError(null);
       setSelectedIds(new Set());
       try {
-        const data = await previewUnitReconcileApi(unitKey, {
+        const created = await createUnitReconcileJobApi(unitKey, {
+          job_type: "preview",
           remote_verify: verify,
         });
-        setPreview(data);
+        setActiveJob(created);
+        const done = await pollReconcileJob(created.id);
+        if (done.status === "failed") {
+          throw new Error(done.error_message || "预演对账扫描失败");
+        }
+        setPreview((done.result_payload as unknown as SyncReconcilePreviewData) ?? null);
       } catch (err) {
         setPreview(null);
         setPreviewError(
@@ -78,7 +99,7 @@ export function ReconcileDialog({
         setPreviewLoading(false);
       }
     },
-    [unitKey],
+    [pollReconcileJob, unitKey],
   );
 
   useEffect(() => {
@@ -164,8 +185,8 @@ export function ReconcileDialog({
     setExecuteError(null);
     try {
       const ids = Array.from(selectedIds);
-      const res = await executeUnitReconcileApi(unitKey, {
-        mode,
+      const created = await createUnitReconcileJobApi(unitKey, {
+        job_type: mode,
         remote_verify: remoteVerify,
         ...(mode === "purge"
           ? ids.length > 0
@@ -173,10 +194,14 @@ export function ReconcileDialog({
             : { purge_days: Math.max(0, Number(purgeDays) || 0) }
           : {}),
       });
-      setResult(res);
+      setActiveJob(created);
+      const done = await pollReconcileJob(created.id);
+      if (done.status === "failed") {
+        throw new Error(done.error_message || "对账清理执行失败");
+      }
+      setResult((done.result_payload as unknown as SyncReconcileExecuteResponse) ?? null);
       setSelectedIds(new Set());
       onChanged();
-      void previewUnitReconcileApi(unitKey, { remote_verify: remoteVerify }).then(setPreview).catch(() => undefined);
     } catch (err) {
       setExecuteError(
         err instanceof Error ? err.message : "对账清理执行失败",
@@ -240,10 +265,26 @@ export function ReconcileDialog({
             </div>
           )}
 
-          {previewLoading && (
-            <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-3 py-4 text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" />
-              正在对比本地镜像与上游锚点/远端有效数据，执行 Dry-Run 预演扫描（不修改数据）...
+          {(previewLoading || executing !== null) && (
+            <div className="space-y-2 rounded-lg border bg-muted/30 px-3 py-3 text-muted-foreground">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="size-4 animate-spin text-primary" />
+                  <span>
+                    {activeJob?.progress_stage ||
+                      "正在后台异步执行对账任务（不阻塞页面）..."}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] font-medium text-foreground">
+                  {activeJob?.progress_pct ?? 10}%
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full bg-primary transition-all duration-300"
+                  style={{ width: `${Math.max(5, activeJob?.progress_pct ?? 10)}%` }}
+                />
+              </div>
             </div>
           )}
 
