@@ -1857,3 +1857,68 @@ export async function listUnitReconcileJobsApi(
   const body = await parseJsonOrThrow<{ data: readonly SyncReconcileJobItem[] }>(res);
   return body.data;
 }
+
+
+export interface AuditMirrorOdsItem {
+  readonly name: string;
+  readonly label: string;
+  readonly row_count: number;
+  readonly last_synced_at: string | null;
+  readonly age_hours: number | null;
+  readonly status: "OK" | "STALE" | "EMPTY";
+}
+
+export interface AuditMirrorAlertItem {
+  readonly alert_id: string;
+  readonly period: string;
+  readonly rule_code: string;
+  readonly rule_name: string;
+  readonly severity: "INFO" | "WARN" | "ERROR";
+  readonly status: "OPEN" | "ACK" | "RESOLVED";
+  readonly expected_amount: number | null;
+  readonly actual_amount: number | null;
+  readonly diff_amount: number | null;
+  readonly note: string | null;
+  readonly detected_at: string | null;
+}
+
+export interface AuditMirrorStatusResponse {
+  readonly running: boolean;
+  readonly summary: {
+    readonly max_hours: number;
+    readonly total_tables: number;
+    readonly ok_count: number;
+    readonly stale_count: number;
+    readonly legacy_34_total: number;
+    readonly legacy_34_ok: number;
+    readonly ods_audit_total: number;
+    readonly ods_audit_ok: number;
+    readonly ods_total_rows: number;
+  };
+  readonly ods_tables: readonly AuditMirrorOdsItem[];
+  readonly alerts: readonly AuditMirrorAlertItem[];
+}
+
+export async function fetchAuditMirrorStatusApi(): Promise<AuditMirrorStatusResponse> {
+  const res = await authFetch("/api/sync/audit-mirror");
+  return parseJsonOrThrow<AuditMirrorStatusResponse>(res);
+}
+
+export function useAuditMirrorStatusQuery() {
+  return useQuery({
+    queryKey: ["sync", "audit-mirror"],
+    queryFn: fetchAuditMirrorStatusApi,
+    refetchInterval: 15_000,
+  });
+}
+
+export async function triggerAuditMirrorSyncApi(): Promise<{
+  readonly started: boolean;
+  readonly running: boolean;
+  readonly message: string;
+}> {
+  const res = await authFetch("/api/sync/audit-mirror/run", {
+    method: "POST",
+  });
+  return parseJsonOrThrow(res);
+}

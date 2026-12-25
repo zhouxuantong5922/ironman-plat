@@ -1214,3 +1214,117 @@ async def get_overnight_report_endpoint(
     from app.services.reconcile_service import get_overnight_sync_report
 
     return await get_overnight_sync_report(db)
+
+
+_AUDIT_MIRROR_RUNNING = False
+
+
+async def _run_audit_mirror_bg() -> None:
+    global _AUDIT_MIRROR_RUNNING
+    try:
+        from app.db.database import MainSessionLocal
+        from app.sync.ys_audit_sync import run_nightly_audit_sync
+
+        async with MainSessionLocal() as db:
+            await run_nightly_audit_sync(db, force=True, qps_limit=1.0)
+    finally:
+        _AUDIT_MIRROR_RUNNING = False
+
+
+@router.get(
+    "/audit-mirror",
+    summary="新增 7 张审计域镜像表状态、全量 41 项 <24h 新鲜度汇总与自动勾稽告警",
+)
+async def get_audit_mirror_status_endpoint(
+    max_hours: float = Query(default=24.0, ge=1.0, le=168.0),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> dict:
+    from app.audit.freshness_check import collect_freshness
+
+    items = await collect_freshness(db, max_hours=max_hours)
+    legacy_items = [x for x in items if x.group == "legacy_34"]
+    ods_items = [x for x in items if x.group == "ods_audit"]
+
+    alert_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT
+                    alert_id, period, rule_code, rule_name, severity, status,
+                    expected_amount, actual_amount, diff_amount,
+                    detail_payload, detected_at
+                FROM ads_audit.reconciliation_alerts
+                ORDER BY period DESC, detected_at DESC
+                LIMIT 30
+                """
+            )
+        )
+    ).mappings().all()
+
+    return {
+        "running": _AUDIT_MIRROR_RUNNING,
+        "summary": {
+            "max_hours": max_hours,
+            "total_tables": len(items),
+            "ok_count": sum(1 for x in items if x.status == "OK"),
+            "stale_count": sum(1 for x in items if x.status != "OK"),
+            "legacy_34_total": len(legacy_items),
+            "legacy_34_ok": sum(1 for x in legacy_items if x.status == "OK"),
+            "ods_audit_total": len(ods_items),
+            "ods_audit_ok": sum(1 for x in ods_items if x.status == "OK"),
+            "ods_total_rows": sum(x.row_count for x in ods_items),
+        },
+        "ods_tables": [
+            {
+                "name": x.name,
+                "label": x.label,
+                "row_count": x.row_count,
+                "last_synced_at": x.last_synced_at.isoformat() if x.last_synced_at else None,
+                "age_hours": x.age_hours,
+                "status": x.status,
+            }
+            for x in ods_items
+        ],
+        "alerts": [
+            {
+                "alert_id": r["alert_id"],
+                "period": r["period"],
+                "rule_code": r["rule_code"],
+                "rule_name": r["rule_name"],
+                "severity": r["severity"],
+                "status": r["status"],
+                "expected_amount": float(r["expected_amount"]) if r["expected_amount"] is not None else None,
+                "actual_amount": float(r["actual_amount"]) if r["actual_amount"] is not None else None,
+                "diff_amount": float(r["diff_amount"]) if r["diff_amount"] is not None else None,
+                "note": (r["detail_payload"] or {}).get("note") if isinstance(r["detail_payload"], dict) else None,
+                "detected_at": r["detected_at"].isoformat() if r["detected_at"] else None,
+            }
+            for r in alert_rows
+        ],
+    }
+
+
+@router.post(
+    "/audit-mirror/run",
+    summary="后台异步触发新增审计域全量同步、远端删清与自动勾稽",
+)
+async def trigger_audit_mirror_sync_endpoint(
+    _user: dict = Depends(require_roles("admin")),
+) -> dict:
+    import asyncio
+
+    global _AUDIT_MIRROR_RUNNING
+    if _AUDIT_MIRROR_RUNNING:
+        return {
+            "started": False,
+            "running": True,
+            "message": "审计域同步与勾稽任务已在后台运行中，请稍候刷新查看最新结果。",
+        }
+    _AUDIT_MIRROR_RUNNING = True
+    asyncio.create_task(_run_audit_mirror_bg(), name="audit-mirror-manual-sync")
+    return {
+        "started": True,
+        "running": True,
+        "message": "已启动后台审计域同步（含现存量快照、远端已删脏数据清理、自动勾稽与 24h 新鲜度巡检），预计 1~3 分钟完成。",
+    }

@@ -42,9 +42,10 @@ import { SyncConfigTab } from "./SyncConfigTab";
 import { SyncLogsTab } from "./SyncLogsTab";
 import { SyncRecordsTab } from "./SyncRecordsTab";
 import { SyncTopologyView } from "./SyncTopologyView";
+import { SyncAuditMirrorTab } from "./SyncAuditMirrorTab";
 import { SyncWatermarksTab } from "./SyncWatermarksTab";
 
-type SyncTabKey = "overview" | "governance" | "records" | "strategy";
+type SyncTabKey = "overview" | "audit" | "governance" | "records" | "strategy";
 type GovernanceSubTab = "anomalies" | "topology";
 type StrategySubTab = "config" | "backfill" | "logs";
 
@@ -53,6 +54,8 @@ function parseTab(raw: string | null): SyncTabKey {
     case "overview":
     case "watermarks":
       return "overview";
+    case "audit":
+      return "audit";
     case "governance":
     case "anomalies":
     case "topology":
@@ -188,7 +191,7 @@ export default function SyncPage() {
             用友 YonSuite 数据同步中心
           </h1>
           <p className="text-[13px] leading-relaxed text-muted-foreground">
-            纳管 34 个活跃同步单元（L0 主数据 / L1 源头锚点 / L2 执行单 / L3 财务账），
+            纳管 34 个业务同步单元 + 7 张审计域镜像表（共 41 项，覆盖 L0~L3 业财全链路），
             共{" "}
             {statusData
               ? `${statusData.summary.records_count.toLocaleString("zh-CN")} 行`
@@ -368,6 +371,11 @@ export default function SyncPage() {
                 icon: ListChecks,
               },
               {
+                key: "audit",
+                label: "审计域镜像与 24h 巡检 (7)",
+                icon: ShieldCheck,
+              },
+              {
                 key: "governance",
                 label: `异常、对账与拓扑 (${statusData?.summary.open_anomalies_count ?? 0})`,
                 icon: GitFork,
@@ -426,6 +434,9 @@ export default function SyncPage() {
           onOpenUnitRecords={(unitKey) => setTab("records", { unit: unitKey })}
         />
       )}
+
+      {/* 视图 1.5：新增审计域镜像与 24h 巡检 */}
+      {activeTab === "audit" && <SyncAuditMirrorTab />}
 
       {/* 视图 2：异常、对账与拓扑 */}
       {activeTab === "governance" && (
