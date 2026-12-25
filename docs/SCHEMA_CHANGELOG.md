@@ -1,6 +1,6 @@
 # 数据库表结构变更台账（SCHEMA_CHANGELOG）
 
-> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-24 09:13 UTC）。
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-25 07:35 UTC）。
 > 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
 
 ## 版本演进总览
@@ -17,6 +17,9 @@
 | 8 | `c9d0e1f2a3b4` | `b8c9d0e1f2a3` | Add sys_ai_chat_sessions and sys_ai_chat_messages for per-user AI history. | `sys_ai_chat_sessions`, `sys_ai_chat_messages` | - |
 | 9 | `d0e1f2a3b4c5` | `c9d0e1f2a3b4` | sync v4 night window, daytime/night qps limits, and configurable freeze grace days | - | +`sync_ys_settings.freeze_grace_days` |
 | 10 | `e1f2a3b4c5d6` | `d0e1f2a3b4c5` | engineering domain tables: intakes, selection snapshots, standard rules, and rbac group mappings | `eng_project_intakes`, `eng_selection_snapshots`, `eng_standard_rules`, `eng_rbac_group_mappings` | - |
+| 11 | `f2a3b4c5d6e7` | `e1f2a3b4c5d6` | mirror reconcile v1.4: fix reconcile_logs action constraint and add async jobs | `sync_ys_reconcile_jobs` | ~`sync_ys_reconcile_logs.action` |
+| 12 | `a3b4c5d6e7f8` | `f2a3b4c5d6e7` | ys audit layers phase2: ods_ys, dwd_ys, ads_audit base | - | - |
+| 13 | `b4c5d6e7f8a9` | `a3b4c5d6e7f8` | ys audit ads views phase3: 5 core IPO audit views | - | - |
 
 ## 发版前 DDL 干跑预览命令（不修改数据库）
 

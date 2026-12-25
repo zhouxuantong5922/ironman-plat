@@ -16,11 +16,11 @@ down_revision: str | None = "f2a3b4c5d6e7"
 branch_labels: str | None = None
 depends_on: str | None = None
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 
 
 def _exec_sql_file(rel_path: str) -> None:
-    raw = (_REPO_ROOT / rel_path).read_text(encoding="utf-8")
+    raw = (_SQL_DIR / Path(rel_path).name).read_text(encoding="utf-8")
     cleaned = "\n".join(line for line in raw.splitlines() if not line.lstrip().startswith("--"))
     for stmt in cleaned.split(";"):
         stmt = stmt.strip()
