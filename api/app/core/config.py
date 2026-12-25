@@ -47,6 +47,14 @@ class Settings(BaseSettings):
     YS_APP_SECRET: str = ""
     YS_TENANT_ID: str = ""
     YS_TIMEOUT_SECONDS: float = 30.0
+    # [YS_AUDIT_PHASE1_V1] 动态网关发现、Token 续期提前量与审计探针配置（向后兼容旧 YS_BASE_URL）
+    YS_GATEWAY_DISCOVERY_ENABLED: bool = True
+    YS_GATEWAY_DISCOVERY_URL: str = (
+        "https://apigateway.yonyoucloud.com/open-auth/dataCenter/getGatewayAddress"
+    )
+    YS_TOKEN_REFRESH_MARGIN_SECONDS: int = 300
+    YS_AUDIT_DEFAULT_ACCBOOK_CODE: str = ""
+    YS_AUDIT_SAMPLES_DIR: str = "samples" 
 
     # MRP 数据门禁只读巡检
     MRP_AUDIT_ENABLED: bool = True

@@ -415,6 +415,21 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
             except Exception:
                 logger.exception("Nightly wide-tables refresh encountered an error")
 
+        try:
+            from app.sync.ys_audit_sync import run_nightly_audit_sync
+
+            async with MainSessionLocal() as db:
+                audit_res = await run_nightly_audit_sync(db, qps_limit=1.0)
+                if not audit_res.get("audit_sync_skipped"):
+                    logger.info(
+                        "Nightly audit sync done: snapshot=%s counts=%s pruned=%s",
+                        audit_res.get("snapshot_rows", 0),
+                        audit_res.get("counts", {}),
+                        audit_res.get("pruned", {}),
+                    )
+        except Exception:
+            logger.exception("Nightly audit sync encountered an error")
+
     return {
         "skipped": False,
         "channel": active_channel,
