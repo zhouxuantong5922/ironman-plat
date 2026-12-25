@@ -118,6 +118,21 @@ backup_db_schema() {
     fi
 }
 
+verify_db_at_head() {
+    local tag="$1"
+    echo "==> 核验生产库 Alembic 版本是否已对齐镜像 ${tag} 的 head"
+    local curr_rev head_rev
+    curr_rev="$(run_compose_with_tag "${tag}" run --rm --no-deps api alembic current 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
+    head_rev="$(run_compose_with_tag "${tag}" run --rm --no-deps api alembic heads 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
+    echo "    alembic current: ${curr_rev:-<空>}"
+    echo "    alembic heads  : ${head_rev:-<空>}"
+    if [ -z "${curr_rev}" ] || [ -z "${head_rev}" ] || [ "${curr_rev}" != "${head_rev}" ]; then
+        echo "ERROR: 数据库迁移校验未通过！current(${curr_rev:-空}) != head(${head_rev:-空})，已阻断后续发布，请检查数据库连接与迁移日志。" >&2
+        exit 1
+    fi
+    echo "    ✓ 数据库版本校验通过 (current == head == ${head_rev})"
+}
+
 mkdir -p "${BACKUP_DIR}" "${DEPLOY_DIR}/dist-images"
 
 NODE_ENV_VAL="$(read_env_value "NODE_ENV")"
@@ -211,6 +226,7 @@ if [ "${MODE}" = "db-only" ]; then
     backup_db_schema "${TARGET_TAG}"
     echo "==> 执行 Alembic 增量迁移 (alembic upgrade head，使用镜像 ${TARGET_TAG})"
     run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade head
+    verify_db_at_head "${TARGET_TAG}"
     echo "$(date -Iseconds) | mode=db-only | from=${CURRENT_TAG} | to=${TARGET_TAG} | status=OK" >> "${HISTORY_LOG}"
     echo "✅ [PROD][DB-ONLY] 数据库迁移完成！业务容器与 .env IMAGE_TAG 均保持不变。"
     echo "下一步可独立发布应用镜像："
@@ -227,6 +243,7 @@ if [ "${MODE}" = "all" ]; then
     backup_db_schema "${TARGET_TAG}"
     echo "==> 执行 Alembic 增量迁移 (alembic upgrade head)"
     run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade head
+    verify_db_at_head "${TARGET_TAG}"
 elif [ "${MODE}" = "app-only" ]; then
     echo "==> [APP-ONLY] 跳过数据库迁移（仅更新并重启应用容器）"
 elif [ "${MODE}" = "rollback" ]; then

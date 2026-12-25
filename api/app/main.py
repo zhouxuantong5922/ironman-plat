@@ -24,6 +24,7 @@ from app.routers import (
     roadmap,
     sync,
 )
+from app.services.engineering_service import seed_engineering_defaults
 from app.sync.dingtalk_sync import (
     start_dingtalk_sync_scheduler,
     stop_dingtalk_sync_scheduler,
@@ -45,6 +46,13 @@ async def lifespan(_app: FastAPI):
             )
     except Exception:
         logger.warning("API 启动清理僵尸同步状态跳过", exc_info=True)
+    try:
+        async with MainSessionLocal() as db:
+            seed_res = await seed_engineering_defaults(db, actor="api_startup_seed")
+            if seed_res.get("rules_inserted") or seed_res.get("mappings_inserted"):
+                logger.info("API 启动已自动幂等初始化工程技术域默认配置: %s", seed_res)
+    except Exception:
+        logger.warning("API 启动初始化工程技术域默认配置跳过（可能尚未执行迁移）", exc_info=True)
     scheduler_handle = start_scheduler()
     dt_sync_task = start_dingtalk_sync_scheduler()
     try:

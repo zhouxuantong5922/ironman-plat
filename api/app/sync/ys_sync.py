@@ -527,6 +527,7 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
         "path": "/iuap-api-gateway/yonbip/fi/ficloud/openapi/voucher/queryVouchers",
         "style": "voucher_pager",
         "accbook_code": "0001",
+        "slice_backfill_by_month": True,
     },
     "fin_inventory_cost": {
         "path": "/iuap-api-gateway/yonbip/EFI/fieia/queryBalance",
@@ -710,6 +711,7 @@ def is_slice_capable_domain(domain: str) -> bool:
     return bool(cfg.get("slice_backfill_by_month")) and str(cfg.get("style") or "") in (
         "paged",
         "efi_paged",
+        "voucher_pager",
     )
 
 
@@ -1444,7 +1446,11 @@ class YsMirrorSyncRunner:
                 "accbookCode": str(api_cfg.get("accbook_code") or "0001"),
                 "pager": {"pageIndex": page, "pageSize": page_size},
             }
-            if cursor or start_time or end_time:
+            if pubts_start and len(pubts_start) >= 7:
+                # 按月切片补采模式：精准锁定单月会计期间（支持补采 2026-02 ~ 2026-09 等历史断档凭证）
+                payload["periodStart"] = pubts_start[:7]
+                payload["periodEnd"] = pubts_start[:7]
+            elif cursor or start_time or end_time:
                 now_cst = utc_now_naive() + timedelta(hours=8)
                 cur_period = now_cst.strftime("%Y-%m")
                 # 增量默认回看前 2 个会计期间（覆盖跨月结账补录凭证）；显式区间则严格遵循起止月份
@@ -2428,7 +2434,7 @@ class YsMirrorSyncRunner:
             nonlocal phase, fast_incremental, incremental_cursor, start_page, diff_escalate
             phase = "incremental"
             diff_escalate = escalate
-            if api_style in ("paged", "efi_paged"):
+            if api_style in ("paged", "efi_paged", "page_pager", "voucher_pager"):
                 fast_incremental = True
                 inc_lower: str | None = None
                 inc_page = 1
@@ -3039,7 +3045,9 @@ class YsMirrorSyncRunner:
                         else effective_page_size
                     )
                     slice_finished = (
-                        (not has_more_page) or (len(records) < expected_ps) or not records
+                        ((not has_more_page) or not records)
+                        if api_style == "voucher_pager"
+                        else ((not has_more_page) or (len(records) < expected_ps) or not records)
                     )
                     if slice_finished:
                         if not records and slice_page == 1:

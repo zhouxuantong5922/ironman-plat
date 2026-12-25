@@ -9,7 +9,16 @@ from httpx import ASGITransport, AsyncClient
 from app.core.config import settings
 from app.main import app
 from app.services import prod_import_service
-from app.sync.ys_sync import _extract_normalized_fields, _normalize_doc_date_val
+from app.sync.ys_sync import (
+    _extract_normalized_fields,
+    _normalize_doc_date_val,
+    is_slice_capable_domain,
+)
+
+
+def test_gl_voucher_slice_capable_enabled() -> None:
+    """确保总账会计凭证已开启按月切片补采能力，支撑 2026-02~2026-09 历史断档补齐。"""
+    assert is_slice_capable_domain("fin_gl_voucher") is True
 
 
 def test_normalize_doc_date_ms_epoch() -> None:
