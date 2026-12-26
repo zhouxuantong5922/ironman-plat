@@ -1535,6 +1535,7 @@ class YsMirrorSyncRunner:
                         WHERE unit_key = 'scm_current_stock'
                           AND is_mock = false
                           AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(sync_status, 'active') = 'active'
                         ORDER BY id ASC
                         LIMIT :lim OFFSET :off
                         """
@@ -2202,7 +2203,8 @@ class YsMirrorSyncRunner:
                         text(
                             "SELECT COUNT(*) FROM sync_ys_records "
                             "WHERE unit_key = :domain AND is_mock = false "
-                            "AND COALESCE(status, '') <> 'DELETED'"
+                            "AND COALESCE(status, '') <> 'DELETED' "
+                            "AND COALESCE(sync_status, 'active') = 'active'"
                         ),
                         {"domain": domain},
                     )
@@ -2305,10 +2307,7 @@ class YsMirrorSyncRunner:
         )
         api_cfg = UNIT_API_CONFIG_MAP.get(domain) or {}
         api_style = str(api_cfg.get("style") or "")
-        is_slice_capable = bool(api_cfg.get("slice_backfill_by_month")) and api_style in (
-            "paged",
-            "efi_paged",
-        )
+        is_slice_capable = is_slice_capable_domain(domain)
         uc_exists = uc_row is not None
         backfill_done = bool(uc_row["backfill_done"]) if uc_row is not None else (not is_live)
         auto_sync_enabled = (
@@ -3367,7 +3366,40 @@ class YsMirrorSyncRunner:
                         latest_cursor = to_cst_str(full_start)
                     elif not latest_cursor:
                         latest_cursor = run_start_cst
-                    if reconcile_soft_delete and full_start is not None and upserted_rows > 0:
+                    # [YS_MIRROR_GUARD_V1_5_1] 硬锁全量底账安全：按月切片/按期凭证/时间窗裁剪/拉取不完整时，严禁触发全表软删
+                    allow_full_soft_delete = (
+                        reconcile_soft_delete
+                        and full_start is not None
+                        and upserted_rows > 0
+                        and not is_slice_capable
+                        and not explicit_range
+                        and scope_floor_str is None
+                        and api_style
+                        not in ("voucher_pager", "inventory_cost_upstream", "dedicated_audit_ods")
+                    )
+                    if allow_full_soft_delete and full_start is not None:
+                        cutoff = full_start - timedelta(seconds=2)
+                        if not anchor_filter_enabled and latest_remote_total and latest_remote_total > 0:
+                            touched_rows = int(
+                                (
+                                    await db.execute(
+                                        text(
+                                            """
+                                            SELECT COUNT(*)
+                                            FROM sync_ys_records
+                                            WHERE unit_key = :domain
+                                              AND is_mock = false
+                                              AND synced_at >= :cutoff
+                                            """
+                                        ),
+                                        {"domain": domain, "cutoff": cutoff},
+                                    )
+                                ).scalar()
+                                or 0
+                            )
+                            if touched_rows < int(latest_remote_total * 0.90):
+                                allow_full_soft_delete = False
+                    if allow_full_soft_delete and full_start is not None:
                         cutoff = full_start - timedelta(seconds=2)
                         del_res = await db.execute(
                             text(

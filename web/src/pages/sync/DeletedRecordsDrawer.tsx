@@ -1,18 +1,23 @@
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Loader2,
+  RotateCcw,
   Search,
   Trash2,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   fmtDateTime,
+  previewPurgeDeletedSyncRecordsApi,
+  type SyncDeletedRecordsPurgePreviewResponse,
   type SyncWatermarkItem,
   useDeletedSyncRecordsQuery,
   usePurgeDeletedRecordsMutation,
+  useRestoreDeletedRecordsMutation,
 } from "../../api/sync";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Badge } from "#components/ui/badge";
@@ -30,13 +35,15 @@ import { Skeleton } from "#components/ui/skeleton";
 export function DeletedRecordsDrawer({
   open,
   watermarks,
+  initialUnitKey = "all",
   onClose,
 }: {
   readonly open: boolean;
   readonly watermarks: readonly SyncWatermarkItem[];
+  readonly initialUnitKey?: string;
   readonly onClose: () => void;
 }) {
-  const [unitKey, setUnitKey] = useState("all");
+  const [unitKey, setUnitKey] = useState(initialUnitKey);
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -45,6 +52,19 @@ export function DeletedRecordsDrawer({
     type: "success" | "error";
     text: string;
   } | null>(null);
+  const [purgeConfirm, setPurgeConfirm] = useState<{
+    readonly payload: { ids?: string[]; unit_key?: string; purge_all?: boolean };
+    readonly preview: SyncDeletedRecordsPurgePreviewResponse;
+  } | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setUnitKey(initialUnitKey || "all");
+    setPage(1);
+    setSelectedIds(new Set());
+    setPurgeConfirm(null);
+  }, [open, initialUnitKey]);
 
   const query = useDeletedSyncRecordsQuery(
     {
@@ -56,6 +76,7 @@ export function DeletedRecordsDrawer({
     open,
   );
   const purgeMut = usePurgeDeletedRecordsMutation();
+  const restoreMut = useRestoreDeletedRecordsMutation();
 
   const items = query.data?.data ?? [];
   const meta = query.data?.meta;
@@ -90,52 +111,65 @@ export function DeletedRecordsDrawer({
     });
   };
 
-  const handlePurgeSelected = async () => {
-    if (selectedIds.size === 0) return;
-    if (
-      !window.confirm(
-        `确认彻底物理删除已勾选的 ${selectedIds.size} 条软删记录？删除后不可恢复（不影响有效业务数据）。`,
-      )
-    ) {
-      return;
-    }
+  const openPurgePreview = async (payload: {
+    ids?: string[];
+    unit_key?: string;
+    purge_all?: boolean;
+  }) => {
     setNotice(null);
+    setPreviewBusy(true);
     try {
-      const res = await purgeMut.mutateAsync({ ids: Array.from(selectedIds) });
-      setSelectedIds(new Set());
-      setNotice({ type: "success", text: res.message });
+      const preview = await previewPurgeDeletedSyncRecordsApi(payload);
+      if (preview.total_rows === 0) {
+        setNotice({ type: "error", text: "当前范围内没有可物理删除的已软删记录。" });
+        return;
+      }
+      setPurgeConfirm({ payload, preview });
     } catch (err) {
       setNotice({
         type: "error",
-        text: err instanceof Error ? err.message : "彻底删除失败",
+        text: err instanceof Error ? err.message : "物理删除预览统计失败",
       });
+    } finally {
+      setPreviewBusy(false);
     }
   };
 
-  const handlePurgeAll = async () => {
-    const scopeText =
-      unitKey !== "all"
-        ? `【${titleMap.get(unitKey) ?? unitKey}】下的全部软删记录`
-        : "全库所有已软删记录";
-    if (
-      !window.confirm(
-        `确认彻底物理清空${scopeText}？删除后不可恢复（仅删除 status=DELETED 的隔离数据，不影响有效数据）。`,
-      )
-    ) {
-      return;
-    }
+  const handleConfirmPurge = async () => {
+    if (!purgeConfirm) return;
     setNotice(null);
     try {
-      const res = await purgeMut.mutateAsync(
-        unitKey !== "all" ? { unit_key: unitKey } : { purge_all: true },
-      );
+      const res = await purgeMut.mutateAsync(purgeConfirm.payload);
+      setPurgeConfirm(null);
       setSelectedIds(new Set());
       setPage(1);
       setNotice({ type: "success", text: res.message });
     } catch (err) {
       setNotice({
         type: "error",
-        text: err instanceof Error ? err.message : "清空失败",
+        text: err instanceof Error ? err.message : "物理删除失败",
+      });
+    }
+  };
+
+  const handleRestore = async (mode: "selected" | "scope") => {
+    setNotice(null);
+    setPurgeConfirm(null);
+    try {
+      const payload =
+        mode === "selected"
+          ? { ids: Array.from(selectedIds) }
+          : unitKey !== "all"
+            ? { unit_key: unitKey }
+            : { restore_all: true };
+      const res = await restoreMut.mutateAsync(payload);
+      setSelectedIds(new Set());
+      setPage(1);
+      setNotice({ type: "success", text: res.message });
+    } catch (err) {
+      setNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "恢复失败",
       });
     }
   };
@@ -157,8 +191,7 @@ export function DeletedRecordsDrawer({
             已软删本地数据隔离区（默认不参与驾驶舱统计）
           </SheetTitle>
           <SheetDescription className="text-xs">
-            展示全量对账时发现用友远端已删除、并在本地标记为 DELETED
-            的隔离记录。您可按需勾选并彻底物理删除本地记录。
+            展示已软删与对账隔离（远端已删 / 无锚点孤单 / 历史重复）记录，全局统计与宽表已自动剔除。支持一键原地恢复误软删数据，或二次确认后物理清除。
           </SheetDescription>
         </SheetHeader>
 
@@ -171,12 +204,86 @@ export function DeletedRecordsDrawer({
                 <CheckCircle2 className="size-4 text-emerald-600" />
               )}
               <AlertTitle className="text-xs">
-                {notice.type === "error" ? "清理失败" : "清理完成"}
+                {notice.type === "error" ? "操作失败" : "操作完成"}
               </AlertTitle>
               <AlertDescription className="text-xs">
                 {notice.text}
               </AlertDescription>
             </Alert>
+          )}
+
+          {purgeConfirm && (
+            <div className="space-y-2.5 rounded-xl border border-rose-400 bg-rose-50/85 p-3 text-xs text-rose-950 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-100">
+              <div className="flex items-center gap-2 font-semibold text-rose-700 dark:text-rose-300">
+                <AlertTriangle className="size-4 shrink-0" />
+                <span>
+                  二次确认：即将物理删除以下 {purgeConfirm.preview.units.length} 张表共{" "}
+                  {purgeConfirm.preview.total_rows.toLocaleString("zh-CN")} 行已软删隔离记录
+                </span>
+              </div>
+              <div className="max-h-40 overflow-auto rounded-lg border border-rose-200 bg-background/90 dark:border-rose-900">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="border-b bg-muted/60 text-muted-foreground">
+                    <tr>
+                      <th className="px-2.5 py-1.5">表名（业务域）</th>
+                      <th className="px-2.5 py-1.5 text-right">精确待删行数</th>
+                      <th className="px-2.5 py-1.5">分类构成</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {purgeConfirm.preview.units.map((u) => (
+                      <tr key={u.unit_key}>
+                        <td className="px-2.5 py-1.5 font-medium">
+                          {u.domain_title}{" "}
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            ({u.unit_key})
+                          </span>
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right font-mono font-semibold text-rose-700 dark:text-rose-300">
+                          {u.total_rows.toLocaleString("zh-CN")}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-[10px] text-muted-foreground">
+                          {[
+                            u.deleted_remote_rows > 0 ? `远端已删 ${u.deleted_remote_rows}` : "",
+                            u.orphan_rows > 0 ? `无锚点孤单 ${u.orphan_rows}` : "",
+                            u.duplicate_rows > 0 ? `历史重复 ${u.duplicate_rows}` : "",
+                            u.status_deleted_rows > 0 ? `软删标记 ${u.status_deleted_rows}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || "已软删"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-[11px] font-medium text-rose-800 dark:text-rose-300">
+                ⚠️ 本地为镜像库，物理清理后不可恢复，但源端 YonSuite 保留完整底账（仅作用已软删隔离数据，绝不触碰正常有效数据）。
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={purgeMut.isPending}
+                  onClick={() => setPurgeConfirm(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  disabled={purgeMut.isPending}
+                  onClick={() => void handleConfirmPurge()}
+                >
+                  {purgeMut.isPending ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="size-3.5" />
+                  )}
+                  确认彻底物理删除 ({purgeConfirm.preview.total_rows.toLocaleString("zh-CN")} 行)
+                </Button>
+              </div>
+            </div>
           )}
 
           <div className="flex flex-wrap items-center gap-2">
@@ -187,6 +294,7 @@ export function DeletedRecordsDrawer({
                 setUnitKey(e.target.value);
                 setPage(1);
                 setSelectedIds(new Set());
+                setPurgeConfirm(null);
               }}
               aria-label="按业务域筛选已软删数据"
             >
@@ -224,27 +332,66 @@ export function DeletedRecordsDrawer({
               </Button>
             </div>
 
+            {selectedIds.size > 0 ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={restoreMut.isPending || purgeMut.isPending}
+                onClick={() => void handleRestore("selected")}
+                title="将勾选的误软删记录原地恢复为 active 并刷新统计宽表"
+              >
+                {restoreMut.isPending ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3.5" />
+                )}
+                恢复选中 ({selectedIds.size})
+              </Button>
+            ) : (
+              unitKey !== "all" &&
+              (meta?.total ?? 0) > 0 && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={restoreMut.isPending || purgeMut.isPending}
+                  onClick={() => void handleRestore("scope")}
+                  title="将当前筛选业务域的全部已软删记录恢复为正常有效状态"
+                >
+                  {restoreMut.isPending ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="size-3.5" />
+                  )}
+                  恢复当前域
+                </Button>
+              )
+            )}
+
             <Button
               size="sm"
               variant="destructive"
-              disabled={selectedIds.size === 0 || purgeMut.isPending}
-              onClick={() => void handlePurgeSelected()}
+              disabled={selectedIds.size === 0 || purgeMut.isPending || previewBusy}
+              onClick={() => void openPurgePreview({ ids: Array.from(selectedIds) })}
             >
-              {purgeMut.isPending ? (
+              {previewBusy ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <Trash2 className="size-3.5" />
               )}
-              彻底删除选中 ({selectedIds.size})
+              物理删除选中 ({selectedIds.size})
             </Button>
 
             <Button
               size="sm"
               variant="outline"
-              disabled={(meta?.total ?? 0) === 0 || purgeMut.isPending}
-              onClick={() => void handlePurgeAll()}
+              disabled={(meta?.total ?? 0) === 0 || purgeMut.isPending || previewBusy}
+              onClick={() =>
+                void openPurgePreview(
+                  unitKey !== "all" ? { unit_key: unitKey } : { purge_all: true },
+                )
+              }
             >
-              清空{unitKey !== "all" ? "当前域" : "全部"}已软删
+              物理清空{unitKey !== "all" ? "当前域" : "全部"}已软删
             </Button>
           </div>
 

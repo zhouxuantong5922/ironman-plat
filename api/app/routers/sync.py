@@ -35,8 +35,12 @@ from app.schemas.sync import (
     SyncBackfillJobResponse,
     SyncBackfillStartRequest,
     SyncConfirmBackfillResponse,
+    SyncDeletedRecordsPurgePreviewRequest,
+    SyncDeletedRecordsPurgePreviewResponse,
     SyncDeletedRecordsPurgeRequest,
     SyncDeletedRecordsPurgeResponse,
+    SyncDeletedRecordsRestoreRequest,
+    SyncDeletedRecordsRestoreResponse,
     SyncFastChannelTriggerResponse,
     SyncLogPageResponse,
     SyncOrgMemberPageResponse,
@@ -484,6 +488,46 @@ async def list_deleted_records(
         search=search,
     )
     return SyncRecordPageResponse(data=items, meta=meta)
+
+
+@router.post(
+    "/deleted-records/purge-preview",
+    response_model=SyncDeletedRecordsPurgePreviewResponse,
+    summary="物理彻底删除前按表精确统计待删行数（二次确认防呆弹窗同源数据）",
+)
+async def preview_purge_deleted_records(
+    payload: SyncDeletedRecordsPurgePreviewRequest,
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(require_roles("admin")),
+) -> SyncDeletedRecordsPurgePreviewResponse:
+    data = await sync_service.preview_purge_deleted_sync_records(
+        db,
+        ids=payload.ids,
+        unit_key=payload.unit_key,
+        purge_all=payload.purge_all,
+        min_age_days=payload.min_age_days,
+    )
+    return SyncDeletedRecordsPurgePreviewResponse(**data)
+
+
+@router.post(
+    "/deleted-records/restore",
+    response_model=SyncDeletedRecordsRestoreResponse,
+    summary="将误软删/已隔离的本地镜像记录原地恢复为正常有效状态（联动刷新水位与宽表）",
+)
+async def restore_deleted_records(
+    payload: SyncDeletedRecordsRestoreRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncDeletedRecordsRestoreResponse:
+    data = await sync_service.restore_deleted_sync_records(
+        db,
+        ids=payload.ids,
+        unit_key=payload.unit_key,
+        restore_all=payload.restore_all,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncDeletedRecordsRestoreResponse(**data)
 
 
 @router.post(

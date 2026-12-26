@@ -67,7 +67,8 @@ async def run_mrp_simulation(
             await db.execute(
                 text(
                     "SELECT project_code, material_code, amount FROM sync_ys_records "
-                    "WHERE unit_key = 'sales_order' AND COALESCE(status, '') <> 'DELETED' "
+                    "WHERE unit_key = 'sales_order' AND is_mock = false "
+                    "AND COALESCE(status, '') <> 'DELETED' "
                     "AND COALESCE(sync_status, 'active') = 'active' AND doc_code = :t LIMIT 200"
                 ),
                 {"t": target},
@@ -122,6 +123,7 @@ async def run_mrp_simulation(
                 SELECT DISTINCT ON (COALESCE(NULLIF(project_code, ''), doc_code)) doc_id
                 FROM sync_ys_records
                 WHERE unit_key = 'mfg_bom'
+                  AND is_mock = false
                   AND COALESCE(status, '') <> 'DELETED'
                   AND COALESCE(sync_status, 'active') = 'active'
                   AND (project_code IN :bkeys OR doc_code IN :bkeys)
@@ -133,6 +135,7 @@ async def run_mrp_simulation(
             FROM sync_ys_records b
             JOIN latest_bom lb ON b.doc_id = lb.doc_id
             WHERE b.unit_key = 'mfg_bom'
+              AND b.is_mock = false
               AND COALESCE(b.status, '') <> 'DELETED'
               AND COALESCE(b.sync_status, 'active') = 'active'
               AND b.material_code IS NOT NULL
@@ -169,7 +172,7 @@ async def run_mrp_simulation(
         # 现存量
         st_stmt = text(
             "SELECT material_code, SUM(COALESCE(qty, 0)) AS qty FROM sync_ys_records "
-            "WHERE unit_key = 'scm_current_stock' AND COALESCE(status, '') <> 'DELETED' "
+            "WHERE unit_key = 'scm_current_stock' AND is_mock = false AND COALESCE(status, '') <> 'DELETED' "
             "AND COALESCE(sync_status, 'active') = 'active' AND material_code IN :mats GROUP BY material_code"
         ).bindparams(bindparam("mats", expanding=True))
         for r in (await db.execute(st_stmt, {"mats": mat_codes})).mappings().all():
@@ -178,7 +181,7 @@ async def run_mrp_simulation(
         # 在途采购/计划单
         po_stmt = text(
             "SELECT unit_key, material_code, SUM(COALESCE(qty, 0)) AS qty FROM sync_ys_records "
-            "WHERE unit_key IN ('scm_purchase_order', 'mfg_plan_order') "
+            "WHERE unit_key IN ('scm_purchase_order', 'mfg_plan_order') AND is_mock = false "
             "AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' "
             "AND material_code IN :mats GROUP BY unit_key, material_code"
         ).bindparams(bindparam("mats", expanding=True))
@@ -192,7 +195,7 @@ async def run_mrp_simulation(
         # 存货标准单价
         ic_stmt = text(
             "SELECT material_code, SUM(COALESCE(amount, 0)) AS amt, SUM(COALESCE(qty, 0)) AS qty "
-            "FROM sync_ys_records WHERE unit_key = 'fin_inventory_cost' "
+            "FROM sync_ys_records WHERE unit_key = 'fin_inventory_cost' AND is_mock = false "
             "AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active' "
             "AND material_code IN :mats AND COALESCE(qty, 0) > 0 GROUP BY material_code"
         ).bindparams(bindparam("mats", expanding=True))

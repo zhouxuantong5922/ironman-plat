@@ -220,6 +220,7 @@ export function SyncWatermarksTab({
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [onlyDiff, setOnlyDiff] = useState(false);
   const [deletedDrawerOpen, setDeletedDrawerOpen] = useState(false);
+  const [deletedDrawerUnit, setDeletedDrawerUnit] = useState("all");
   const [selectedDomains, setSelectedDomains] = useState<Set<string>>(
     () => new Set(),
   );
@@ -868,9 +869,22 @@ export function SyncWatermarksTab({
                   {overnightReport.needs_manual_action ? "需关注" : "无需干预"}
                 </Badge>
                 <span className="text-[11px] font-normal text-muted-foreground">
-                  {overnightReport.overnight.synced_units_count}/{overnightReport.total_active_units} 表 · 软删{" "}
-                  <strong className="text-foreground">{overnightReport.reconcile_24h.soft_deleted_rows}</strong> · 清理{" "}
-                  <strong className="text-foreground">{overnightReport.reconcile_24h.purged_rows}</strong>
+                  {overnightReport.overnight.synced_units_count}/{overnightReport.total_active_units} 表 · 夜间软删{" "}
+                  <strong className="text-foreground">{overnightReport.reconcile_24h.soft_deleted_rows}</strong> · 物理清理{" "}
+                  <strong className="text-foreground">{overnightReport.reconcile_24h.purged_rows}</strong> · 当前隔离池{" "}
+                  <button
+                    type="button"
+                    className="font-semibold text-foreground underline decoration-dotted hover:text-primary"
+                    onClick={() => {
+                      setDeletedDrawerUnit("all");
+                      setDeletedDrawerOpen(true);
+                    }}
+                  >
+                    {overnightReport.reconcile_24h.soft_pool_total.toLocaleString("zh-CN")}
+                  </button>
+                  {overnightReport.reconcile_24h.last_nightly_at
+                    ? ` · 最近对账 ${fmtDateTime(overnightReport.reconcile_24h.last_nightly_at)}`
+                    : ""}
                 </span>
               </div>
               {overnightReport.freshness.stale_over_24h.length > 0 && (
@@ -918,6 +932,9 @@ export function SyncWatermarksTab({
                 <div>
                   窗口：{overnightReport.window_label} · 写入{" "}
                   {overnightReport.overnight.rows_written.toLocaleString("zh-CN")} 行
+                  {overnightReport.reconcile_24h.last_nightly_summary
+                    ? ` · 夜间巡检：${overnightReport.reconcile_24h.last_nightly_summary}`
+                    : " · 夜间自动对账：每晚 20:00 后自动运行（软删隔离立即退出统计，满 7 天自动物理清理）"}
                 </div>
                 {overnightReport.freshness.stale_over_24h.length > 0 && (
                   <div>
@@ -1289,8 +1306,11 @@ export function SyncWatermarksTab({
             <Button
               size="sm"
               variant="outline"
-              onClick={() => setDeletedDrawerOpen(true)}
-              title="点击展开查看已软删除（不参与看板统计）的本地隔离数据，可选择彻底删除"
+              onClick={() => {
+                setDeletedDrawerUnit("all");
+                setDeletedDrawerOpen(true);
+              }}
+              title="点击展开查看已软删除（不参与看板统计）的本地隔离数据，支持恢复或二次确认物理删除"
             >
               <Trash2 className="size-3.5 text-muted-foreground" />
               已软删 ({totalDeletedCount.toLocaleString("zh-CN")})
@@ -1525,12 +1545,17 @@ export function SyncWatermarksTab({
                               </span>
                             )}
                             {(wm.isolated_count ?? 0) > 0 && (
-                              <span
-                                className="cursor-help text-rose-600 underline decoration-dotted dark:text-rose-400"
-                                title="【已软删隔离池】无上游锚点孤单/远端已删单/重复行，已从看板统计隐藏；满 7 天后每晚 20:00 自动物理清理，也可点「一键对账清理」提前处理。"
+                              <button
+                                type="button"
+                                className="cursor-pointer text-rose-600 underline decoration-dotted hover:text-rose-700 dark:text-rose-400"
+                                title="点击打开该表已软删隔离明细（已彻底退出看板统计，支持恢复或物理清理）"
+                                onClick={() => {
+                                  setDeletedDrawerUnit(wm.domain);
+                                  setDeletedDrawerOpen(true);
+                                }}
                               >
                                 隔离 {wm.isolated_count}
-                              </span>
+                              </button>
                             )}
                             {(wm.frozen_count ?? 0) > 0 && (
                               <span
@@ -1858,6 +1883,7 @@ export function SyncWatermarksTab({
       <DeletedRecordsDrawer
         open={deletedDrawerOpen}
         watermarks={allItems}
+        initialUnitKey={deletedDrawerUnit}
         onClose={() => setDeletedDrawerOpen(false)}
       />
       {reconcileTarget && (

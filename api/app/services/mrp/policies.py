@@ -233,6 +233,7 @@ async def infer_policies(
                         COUNT(DISTINCT NULLIF(project_code, '')) AS distinct_projects
                     FROM sync_ys_records
                     WHERE unit_key = 'scm_purchase_order'
+                      AND is_mock = false
                       AND COALESCE(status, '') <> 'DELETED'
                       AND COALESCE(sync_status, 'active') = 'active'
                       AND material_code IS NOT NULL AND material_code <> ''
@@ -246,6 +247,7 @@ async def infer_policies(
                         AVG(COALESCE(qty, 0)) AS avg_out_qty
                     FROM sync_ys_records
                     WHERE unit_key = 'scm_material_out'
+                      AND is_mock = false
                       AND COALESCE(status, '') <> 'DELETED'
                       AND COALESCE(sync_status, 'active') = 'active'
                       AND material_code IS NOT NULL AND material_code <> ''

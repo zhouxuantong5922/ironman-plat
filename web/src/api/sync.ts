@@ -1349,6 +1349,57 @@ export async function fetchDeletedSyncRecords(
   return parseJsonOrThrow<SyncRecordPageResponse>(res);
 }
 
+export interface SyncDeletedRecordsPurgePreviewUnitItem {
+  readonly unit_key: string;
+  readonly domain_title: string;
+  readonly total_rows: number;
+  readonly orphan_rows: number;
+  readonly deleted_remote_rows: number;
+  readonly duplicate_rows: number;
+  readonly status_deleted_rows: number;
+}
+
+export interface SyncDeletedRecordsPurgePreviewResponse {
+  readonly total_rows: number;
+  readonly units: readonly SyncDeletedRecordsPurgePreviewUnitItem[];
+  readonly warning_message: string;
+}
+
+export async function previewPurgeDeletedSyncRecordsApi(payload: {
+  ids?: string[];
+  unit_key?: string;
+  purge_all?: boolean;
+  min_age_days?: number;
+}): Promise<SyncDeletedRecordsPurgePreviewResponse> {
+  const res = await authFetch("/api/sync/deleted-records/purge-preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<SyncDeletedRecordsPurgePreviewResponse>(res);
+}
+
+export async function restoreDeletedSyncRecordsApi(payload: {
+  ids?: string[];
+  unit_key?: string;
+  restore_all?: boolean;
+}): Promise<{
+  restored_count: number;
+  affected_units: string[];
+  message: string;
+}> {
+  const res = await authFetch("/api/sync/deleted-records/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{
+    restored_count: number;
+    affected_units: string[];
+    message: string;
+  }>(res);
+}
+
 export async function purgeDeletedSyncRecordsApi(payload: {
   ids?: string[];
   unit_key?: string;
@@ -1388,9 +1439,25 @@ export function usePurgeDeletedRecordsMutation() {
       purge_all?: boolean;
     }) => purgeDeletedSyncRecordsApi(payload),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["sync", "deleted-records"] });
-      void qc.invalidateQueries({ queryKey: ["sync", "watermarks"] });
-      void qc.invalidateQueries({ queryKey: ["sync", "status"] });
+      void qc.invalidateQueries({ queryKey: ["sync"] });
+    },
+  });
+}
+
+export function useRestoreDeletedRecordsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: {
+      ids?: string[];
+      unit_key?: string;
+      restore_all?: boolean;
+    }) => restoreDeletedSyncRecordsApi(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sync"] });
+      void qc.invalidateQueries({ queryKey: ["cockpit"] });
+      void qc.invalidateQueries({ queryKey: ["gross-margin"] });
+      void qc.invalidateQueries({ queryKey: ["receivables"] });
+      void qc.invalidateQueries({ queryKey: ["mrp"] });
     },
   });
 }
@@ -1771,6 +1838,9 @@ export interface SyncOvernightReportResponse {
   };
   readonly reconcile_24h: {
     readonly nightly_reconcile_ran: boolean;
+    readonly last_nightly_at?: string | null;
+    readonly last_nightly_summary?: string | null;
+    readonly auto_purge_grace_days?: number;
     readonly soft_deleted_rows: number;
     readonly purged_rows: number;
     readonly soft_pool_total: number;

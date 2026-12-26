@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.sync.table_registry import (
     KeyExtractRule,
     TableSyncMeta,
+    compute_record_keys,
     ensure_keys_backfilled,
     extract_key_from_payload,
     get_table_meta,
@@ -30,6 +31,8 @@ from app.sync.ys_sync import (
     UNIT_API_CONFIG_MAP,
     AsyncQpsLimiter,
     YonSuiteTokenManager,
+    YsMirrorSyncRunner,
+    is_slice_capable_domain,
     redact_sensitive,
     request_with_retry,
     utc_now_naive,
@@ -40,7 +43,30 @@ logger = logging.getLogger(__name__)
 _SAMPLE_LIMIT = 20
 _ACTIVE_RECONCILE_TASKS: set[asyncio.Task[Any]] = set()
 _REMOTE_KEY_CACHE: dict[str, tuple[float, set[str]]] = {}
+_UNIVERSAL_REMOTE_CACHE: dict[str, tuple[float, set[str], set[str]]] = {}
 _REMOTE_KEY_CACHE_TTL_SECONDS = 300.0
+_MAX_UNIVERSAL_REMOTE_PAGES = 2000
+_WIDE_TABLE_UPSTREAM_UNITS = frozenset(
+    {
+        "sales_order",
+        "sales_delivery",
+        "sales_out",
+        "sales_invoice",
+        "scm_purchase_order",
+        "scm_pur_in",
+        "scm_material_out",
+        "scm_product_in",
+        "scm_pur_invoice",
+        "mfg_bom",
+        "mfg_production_order",
+        "mfg_subcontract_order",
+        "fin_ar_event",
+        "fin_collection",
+        "fin_gl_voucher",
+        "master_project",
+        "master_customer",
+    }
+)
 
 
 def _terminal_matcher(meta: TableSyncMeta):
@@ -140,6 +166,8 @@ async def _classify_unit_rows(
     unit_key: str,
     *,
     remote_keys: set[str] | None,
+    remote_row_uids: set[str] | None = None,
+    checked_product_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     meta = get_table_meta(unit_key)
     if not meta.reconcile.enabled:
@@ -154,6 +182,7 @@ async def _classify_unit_rows(
     terminal_keys: set[str] = anchor_ctx["terminal_keys"]
     has_freeze = meta.freeze_condition is not None
 
+    # [YS_MIRROR_RECONCILE_V1_5_1] 包含已冻结活跃行进行孤单与历史重复去重（清理 mfg_bom 等存量冻结重复行）
     rows = (
         await db.execute(
             text(
@@ -166,7 +195,6 @@ async def _classify_unit_rows(
                   AND is_mock = false
                   AND COALESCE(status, '') <> 'DELETED'
                   AND COALESCE(sync_status, 'active') = 'active'
-                  AND is_frozen = false
                 """
             ),
             {"unit_key": unit_key},
@@ -192,31 +220,40 @@ async def _classify_unit_rows(
         and bool(meta.upstream_anchor_table)
         and len(anchor_keys) > 0
     )
+    has_remote_check = (
+        remote_keys is not None or remote_row_uids is not None
+    ) and "deleted_remote" in (meta.reconcile.categories or [])
 
     require_cost_posted = unit_key in {"scm_material_out", "scm_pur_in", "sales_out"}
     for row in rows:
         anchor_key = str(row["anchor_key"] or "")
-        unposted_zero_cost = (
-            require_cost_posted
-            and float(row["qty"] or 0.0) > 0.0
-            and abs(float(row["amount"] or 0.0)) < 1e-6
-        )
-        if has_freeze and anchor_key and anchor_key in terminal_keys and not unposted_zero_cost:
-            would_freeze_ids.append(str(row["id"]))
-            continue
         if check_orphan and (not anchor_key or anchor_key not in anchor_keys):
             categories["orphan"].append(_row_sample(row))
             category_ids["orphan"].append(str(row["id"]))
             continue
-        if remote_keys is not None and "deleted_remote" in (meta.reconcile.categories or []):
-            biz_key = str(row["biz_key"] or "")
-            if not biz_key or biz_key not in remote_keys:
-                categories["deleted_remote"].append(_row_sample(row))
-                category_ids["deleted_remote"].append(str(row["id"]))
-                continue
+        if has_remote_check:
+            in_remote_scope = True
+            if checked_product_ids is not None:
+                pid = anchor_key.split("|", 1)[0].strip() if anchor_key else ""
+                in_remote_scope = bool(pid and pid in checked_product_ids) and not bool(
+                    row["is_frozen"]
+                )
+            if in_remote_scope:
+                row_uid_val = str(row["row_uid"] or "").strip()
+                biz_key_val = str(row["biz_key"] or "").strip()
+                matched_uid = bool(
+                    remote_row_uids is not None and row_uid_val and row_uid_val in remote_row_uids
+                )
+                matched_biz = bool(
+                    remote_keys is not None and biz_key_val and biz_key_val in remote_keys
+                )
+                if not (matched_uid or matched_biz):
+                    categories["deleted_remote"].append(_row_sample(row))
+                    category_ids["deleted_remote"].append(str(row["id"]))
+                    continue
         remaining.append(row)
 
-    # 历史重复：按业务唯一键（未配置提取规则时回退 row_uid）分组，保留最新 pubts/synced_at/id 的一行
+    # 历史重复：按业务唯一键（未配置提取规则时回退 row_uid）分组，严格保留最新 pubts/synced_at/id 的 1 行
     grouped: dict[str, list[Any]] = defaultdict(list)
     for row in remaining:
         biz_key = str(row["biz_key"] or "").strip()
@@ -229,8 +266,6 @@ async def _classify_unit_rows(
             continue
         grouped[biz_key].append(row)
     for group_rows in grouped.values():
-        if len(group_rows) <= 1:
-            continue
         ordered = sorted(
             group_rows,
             key=lambda r: (
@@ -240,6 +275,21 @@ async def _classify_unit_rows(
             ),
             reverse=True,
         )
+        keeper = ordered[0]
+        keeper_anchor = str(keeper["anchor_key"] or "")
+        unposted_zero_cost = (
+            require_cost_posted
+            and float(keeper["qty"] or 0.0) > 0.0
+            and abs(float(keeper["amount"] or 0.0)) < 1e-6
+        )
+        if (
+            not bool(keeper["is_frozen"])
+            and has_freeze
+            and keeper_anchor
+            and keeper_anchor in terminal_keys
+            and not unposted_zero_cost
+        ):
+            would_freeze_ids.append(str(keeper["id"]))
         for dup in ordered[1:]:
             categories["duplicate"].append(_row_sample(dup))
             category_ids["duplicate"].append(str(dup["id"]))
@@ -405,11 +455,119 @@ async def _remote_check_product_ids(
     return sorted(product_ids)
 
 
+async def _fetch_remote_keys_universal(
+    db: AsyncSession,
+    unit_key: str,
+    meta: TableSyncMeta,
+    *,
+    progress_cb: Any = None,
+) -> tuple[str, set[str] | None, set[str] | None]:
+    """[YS_MIRROR_RECONCILE_V1_5_1] 通用远端全量主键差集扫描（含完整性闸门，防半截数据误删全量底账）。"""
+    api_cfg = UNIT_API_CONFIG_MAP.get(unit_key)
+    if not api_cfg:
+        return "skipped_unsupported", None, None
+    if (settings.YS_SYNC_MODE or "mock").lower() != "live":
+        return "skipped_non_live", None, None
+    api_style = str(api_cfg.get("style") or "")
+    # 按期间查询或依赖上游推导的表禁止全表差集判删，保护 >24h 历史切片不丢失
+    if (
+        api_style in ("voucher_pager", "inventory_cost_upstream", "dedicated_audit_ods")
+        or is_slice_capable_domain(unit_key)
+    ):
+        return "skipped_period_scoped", None, None
+
+    now_mono = time.monotonic()
+    cached = _UNIVERSAL_REMOTE_CACHE.get(unit_key)
+    if cached is not None and (now_mono - cached[0]) < _REMOTE_KEY_CACHE_TTL_SECONDS:
+        return "completed", cached[1], cached[2]
+
+    qps = max(1, min(5, int(settings.YS_SYNC_QPS_LIMIT or 2)))
+    runner = YsMirrorSyncRunner(qps_limit=qps)
+    remote_uids: set[str] = set()
+    remote_biz_keys: set[str] = set()
+    page = 1
+    page_size = 100
+    completed_cleanly = False
+    reported_total: int | None = None
+
+    async with httpx.AsyncClient(timeout=settings.YS_TIMEOUT_SECONDS, trust_env=False) as client:
+        while page <= _MAX_UNIVERSAL_REMOTE_PAGES:
+            page_data = await runner.fetch_page(
+                client,
+                unit_key,
+                page,
+                page_size=page_size,
+                db=db,
+            )
+            records = page_data.get("records") or []
+            if reported_total is None and page_data.get("remote_total") is not None:
+                reported_total = int(page_data["remote_total"])
+            total_pages_est = page_data.get("page_count")
+            for rec in records:
+                uid = str(rec.get("row_uid") or "").strip()
+                if uid:
+                    remote_uids.add(uid)
+                bk = rec.get("biz_key")
+                if not bk and meta.business_key_extract is not None:
+                    parsed = parse_json_payload(rec.get("raw_payload"))
+                    bk, _ = compute_record_keys(unit_key, parsed)
+                if bk:
+                    remote_biz_keys.add(str(bk).strip())
+
+            if progress_cb is not None and (page == 1 or page % 3 == 0):
+                if total_pages_est and int(total_pages_est) > 0:
+                    pct = min(85, 25 + int((page / max(1, int(total_pages_est))) * 60))
+                    stage = f"远端主键扫描第 {page}/{total_pages_est} 页（已核对 {len(remote_uids)} 条）..."
+                else:
+                    pct = min(85, 25 + min(60, page))
+                    stage = f"远端主键扫描第 {page} 页（已核对 {len(remote_uids)} 条）..."
+                await progress_cb(pct, stage)
+
+            if not bool(page_data.get("has_more")) or not records:
+                completed_cleanly = True
+                break
+            page += 1
+
+    # 完整性闸门：未翻完所有页、或远端标称有数据但本轮返回 0 条时，拒绝启用判删保护全量底账
+    if not completed_cleanly:
+        return "skipped_incomplete_scan", None, None
+    if reported_total is not None and reported_total > 0 and len(remote_uids) == 0:
+        return "skipped_empty_guard", None, None
+
+    _UNIVERSAL_REMOTE_CACHE[unit_key] = (time.monotonic(), remote_biz_keys, remote_uids)
+    return "completed", remote_biz_keys, remote_uids
+
+
+async def _resolve_remote_verification(
+    db: AsyncSession,
+    unit_key: str,
+    meta: TableSyncMeta,
+    anchor_ctx: dict[str, Any],
+    *,
+    progress_cb: Any = None,
+) -> tuple[str, set[str] | None, set[str] | None, list[str]]:
+    """统一路由远端已删单复核：BOM 走锚点产品批次查询，其余非按期表走通用全量主键差集扫描。"""
+    if meta.anchor_key_extract is not None and meta.upstream_anchor_table:
+        remote_product_ids = await _remote_check_product_ids(db, unit_key, meta, anchor_ctx)
+        if (settings.YS_SYNC_MODE or "mock").lower() != "live":
+            return "skipped_non_live", None, None, remote_product_ids
+        if not remote_product_ids:
+            return "skipped_no_anchor", None, None, remote_product_ids
+        r_keys = await _fetch_remote_keys_for_anchors(unit_key, meta, remote_product_ids)
+        return "completed", r_keys, None, remote_product_ids
+
+    status_code, r_biz, r_uids = await _fetch_remote_keys_universal(
+        db, unit_key, meta, progress_cb=progress_cb
+    )
+    return status_code, r_biz, r_uids, []
+
+
 async def preview_reconcile(
     db: AsyncSession,
     unit_key: str,
     *,
     remote_verify: bool = True,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
     meta = get_table_meta(unit_key)
     if not meta.reconcile.enabled:
@@ -423,20 +581,32 @@ async def preview_reconcile(
     anchor_ctx = await _load_anchor_context(db, meta)
     remote_status = "skipped"
     remote_keys: set[str] | None = None
+    remote_row_uids: set[str] | None = None
     remote_product_ids: list[str] = []
+    checked_pids: set[str] | None = None
     if remote_verify and meta.reconcile.enabled:
-        remote_product_ids = await _remote_check_product_ids(db, unit_key, meta, anchor_ctx)
-        if (settings.YS_SYNC_MODE or "mock").lower() != "live":
-            remote_status = "skipped_non_live"
-        elif not remote_product_ids:
-            remote_status = "skipped_no_anchor"
-        else:
-            remote_keys = await _fetch_remote_keys_for_anchors(
-                unit_key, meta, remote_product_ids
-            )
-            remote_status = "completed"
+        (
+            remote_status,
+            remote_keys,
+            remote_row_uids,
+            remote_product_ids,
+        ) = await _resolve_remote_verification(
+            db, unit_key, meta, anchor_ctx, progress_cb=progress_cb
+        )
+        if (
+            meta.anchor_key_extract is not None
+            and meta.upstream_anchor_table
+            and remote_status == "completed"
+        ):
+            checked_pids = set(remote_product_ids)
 
-    classified = await _classify_unit_rows(db, unit_key, remote_keys=remote_keys)
+    classified = await _classify_unit_rows(
+        db,
+        unit_key,
+        remote_keys=remote_keys,
+        remote_row_uids=remote_row_uids,
+        checked_product_ids=checked_pids,
+    )
     categories_payload: dict[str, Any] = {}
     for cat in ("orphan", "deleted_remote", "duplicate"):
         samples = classified["categories"][cat]
@@ -454,12 +624,15 @@ async def preview_reconcile(
                     SELECT
                         COUNT(*) AS soft_deleted_total,
                         COUNT(*) FILTER (
-                            WHERE last_reconciled_at IS NOT NULL
-                              AND last_reconciled_at <= :cutoff
+                            WHERE COALESCE(last_reconciled_at, synced_at) <= :cutoff
                         ) AS purgeable_now
                     FROM sync_ys_records
                     WHERE unit_key = :unit_key
-                      AND sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                      AND is_mock = false
+                      AND (
+                        status = 'DELETED'
+                        OR sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                      )
                     """
                 ),
                 {"unit_key": unit_key, "cutoff": purge_cutoff},
@@ -470,6 +643,11 @@ async def preview_reconcile(
     )
     soft_deleted_total = int(soft_pool["soft_deleted_total"] or 0)
     purgeable_now = int(soft_pool["purgeable_now"] or 0)
+    eff_remote_cnt = (
+        len(remote_row_uids)
+        if remote_row_uids is not None
+        else (len(remote_keys) if remote_keys is not None else None)
+    )
 
     return {
         "unit_key": unit_key,
@@ -485,7 +663,7 @@ async def preview_reconcile(
         "purgeable_now": purgeable_now,
         "remote_check": {
             "status": remote_status,
-            "remote_key_count": len(remote_keys) if remote_keys is not None else None,
+            "remote_key_count": eff_remote_cnt,
             "anchor_product_count": len(remote_product_ids),
         },
         "message": (
@@ -635,6 +813,7 @@ async def execute_reconcile(
     ids: list[str] | None = None,
     remote_verify: bool = True,
     operator_id: str | None = None,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
     meta = get_table_meta(unit_key)
     if not meta.reconcile.enabled:
@@ -659,20 +838,32 @@ async def execute_reconcile(
 
     remote_status = "skipped"
     remote_keys: set[str] | None = None
+    remote_row_uids: set[str] | None = None
+    checked_pids: set[str] | None = None
     if remote_verify and "deleted_remote" in requested_categories:
         anchor_ctx = await _load_anchor_context(db, meta)
-        remote_product_ids = await _remote_check_product_ids(db, unit_key, meta, anchor_ctx)
-        if (settings.YS_SYNC_MODE or "mock").lower() != "live":
-            remote_status = "skipped_non_live"
-        elif not remote_product_ids:
-            remote_status = "skipped_no_anchor"
-        else:
-            remote_keys = await _fetch_remote_keys_for_anchors(
-                unit_key, meta, remote_product_ids
-            )
-            remote_status = "completed"
+        (
+            remote_status,
+            remote_keys,
+            remote_row_uids,
+            remote_product_ids,
+        ) = await _resolve_remote_verification(
+            db, unit_key, meta, anchor_ctx, progress_cb=progress_cb
+        )
+        if (
+            meta.anchor_key_extract is not None
+            and meta.upstream_anchor_table
+            and remote_status == "completed"
+        ):
+            checked_pids = set(remote_product_ids)
 
-    classified = await _classify_unit_rows(db, unit_key, remote_keys=remote_keys)
+    classified = await _classify_unit_rows(
+        db,
+        unit_key,
+        remote_keys=remote_keys,
+        remote_row_uids=remote_row_uids,
+        checked_product_ids=checked_pids,
+    )
     now = utc_now_naive()
     category_ids = classified["category_ids"]
     counts: dict[str, int] = {}
@@ -680,8 +871,27 @@ async def execute_reconcile(
     sampled_rows: list[dict[str, Any]] = []
 
     if mode == "soft":
+        # 全量底账熔断护栏：若单表远端判删一次性超过活跃行 50% 且 >1000 条（未显式指定 ids），拒绝批量误删
+        del_remote_ids = category_ids.get("deleted_remote") or []
+        total_cand = max(1, int(classified["total_candidates"]))
+        if (
+            "deleted_remote" in requested_categories
+            and not ids
+            and len(del_remote_ids) > 1000
+            and (len(del_remote_ids) / total_cand) > 0.50
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"全量底账保护熔断：{unit_key} 本次远端判删达 {len(del_remote_ids)} 条"
+                    f"（占比 {len(del_remote_ids) / total_cand:.1%} > 50%），疑似接口返回局部切片，已拒绝自动整批软删。"
+                ),
+            )
         for cat in requested_categories:
             cat_ids = category_ids.get(cat) or []
+            if ids:
+                allowed_id_set = {str(i).strip() for i in ids if str(i).strip()}
+                cat_ids = [cid for cid in cat_ids if cid in allowed_id_set]
             if not cat_ids:
                 counts[cat] = 0
                 continue
@@ -690,11 +900,12 @@ async def execute_reconcile(
                     """
                     UPDATE sync_ys_records
                     SET sync_status = :cat,
+                        is_frozen = false,
+                        frozen_at = NULL,
                         last_reconciled_at = :now
                     WHERE unit_key = :unit_key
                       AND id = ANY(:ids)
                       AND COALESCE(sync_status, 'active') = 'active'
-                      AND is_frozen = false
                     """
                 ),
                 {"cat": cat, "now": now, "unit_key": unit_key, "ids": cat_ids},
@@ -724,7 +935,8 @@ async def execute_reconcile(
                     WHERE unit_key = :unit_key
                       AND id = ANY(:ids)
                       AND (
-                        sync_status = ANY(:statuses)
+                        status = 'DELETED'
+                        OR sync_status = ANY(:statuses)
                         OR id = ANY(:classified_ids)
                       )
                     """
@@ -740,7 +952,7 @@ async def execute_reconcile(
             sql_summary = (
                 f"DELETE FROM sync_ys_records WHERE unit_key='{unit_key}' "
                 f"AND id = ANY({len(clean_ids)} ids) "
-                "AND (sync_status IN ('orphan','deleted_remote','duplicate') "
+                "AND (status='DELETED' OR sync_status IN ('orphan','deleted_remote','duplicate') "
                 "OR id IN 本次预演异常集合)"
             )
         else:
@@ -751,9 +963,9 @@ async def execute_reconcile(
                     """
                     DELETE FROM sync_ys_records
                     WHERE unit_key = :unit_key
-                      AND sync_status = ANY(:statuses)
-                      AND last_reconciled_at IS NOT NULL
-                      AND last_reconciled_at <= :cutoff
+                      AND is_mock = false
+                      AND (status = 'DELETED' OR sync_status = ANY(:statuses))
+                      AND COALESCE(last_reconciled_at, synced_at) <= :cutoff
                     """
                 ),
                 {
@@ -765,8 +977,8 @@ async def execute_reconcile(
             purged_rows = int(res.rowcount or 0)
             sql_summary = (
                 f"DELETE FROM sync_ys_records WHERE unit_key='{unit_key}' "
-                f"AND sync_status IN ('orphan','deleted_remote','duplicate') "
-                f"AND last_reconciled_at <= NOW() - INTERVAL '{days} days'"
+                f"AND (status='DELETED' OR sync_status IN ('orphan','deleted_remote','duplicate')) "
+                f"AND COALESCE(last_reconciled_at, synced_at) <= NOW() - INTERVAL '{days} days'"
             )
         affected_rows = purged_rows
 
@@ -831,6 +1043,21 @@ async def execute_reconcile(
     from app.services.sync_service import invalidate_watermark_stats_cache
 
     invalidate_watermark_stats_cache()
+
+    # [YS_MIRROR_RECONCILE_V1_5_1] 软删隔离生效后立即重算经营统计宽表，确保被软删数据 0 秒退出所有看板统计
+    if mode == "soft" and affected_rows > 0 and unit_key in _WIDE_TABLE_UPSTREAM_UNITS:
+        try:
+            from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+            await refresh_all_wide_tables(db)
+        except Exception:
+            logger.warning("软删隔离后联动刷新宽表失败（不影响已隔离底账）", exc_info=True)
+
+    eff_remote_cnt = (
+        len(remote_row_uids)
+        if remote_row_uids is not None
+        else (len(remote_keys) if remote_keys is not None else None)
+    )
     return {
         "unit_key": unit_key,
         "action": action,
@@ -842,7 +1069,7 @@ async def execute_reconcile(
         "would_freeze_count": len(classified["would_freeze_ids"]),
         "remote_check": {
             "status": remote_status,
-            "remote_key_count": len(remote_keys) if remote_keys is not None else None,
+            "remote_key_count": eff_remote_cnt,
         },
         "audit_id": audit_id,
         "message": message,
@@ -1217,16 +1444,39 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
     auto_purge_24h = 0
     manual_review_alerts: list[str] = []
     nightly_reconcile_ran = False
+    last_nightly_at: str | None = None
+    last_nightly_summary: str | None = None
     for r in rec_rows:
         act = str(r["action"] or "")
         if str(r["operator_id"] or "") == "auto_nightly":
             nightly_reconcile_ran = True
+            if last_nightly_at is None and r["created_at"] is not None:
+                last_nightly_at = r["created_at"].isoformat()
+                last_nightly_summary = str(r["sql_summary"] or "")[:160]
         if act == "soft_delete":
             auto_soft_24h += int(r["affected_rows"] or 0)
         elif act in ("purge", "auto_purge"):
             auto_purge_24h += int(r["purged_rows"] or 0)
         elif act == "manual_review_required":
             manual_review_alerts.append(f"{title_map.get(str(r['unit_key']), r['unit_key'])}：{r['sql_summary']}")
+
+    if last_nightly_at is None:
+        latest_nightly = (
+            await db.execute(
+                text(
+                    """
+                    SELECT created_at, sql_summary
+                    FROM sync_ys_reconcile_logs
+                    WHERE operator_id = 'auto_nightly'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """
+                )
+            )
+        ).mappings().first()
+        if latest_nightly and latest_nightly["created_at"] is not None:
+            last_nightly_at = latest_nightly["created_at"].isoformat()
+            last_nightly_summary = str(latest_nightly["sql_summary"] or "")[:160]
 
     pool_row = (
         await db.execute(
@@ -1235,11 +1485,14 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
                 SELECT
                     COUNT(*) AS soft_pool_total,
                     COUNT(*) FILTER (
-                        WHERE last_reconciled_at IS NOT NULL
-                          AND last_reconciled_at <= :cutoff_7d
+                        WHERE COALESCE(last_reconciled_at, synced_at) <= :cutoff_7d
                     ) AS purgeable_7d
                 FROM sync_ys_records
-                WHERE sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                WHERE is_mock = false
+                  AND (
+                    status = 'DELETED'
+                    OR sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                  )
                 """
             ),
             {"cutoff_7d": now_utc - timedelta(days=7)},
@@ -1278,6 +1531,9 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
         },
         "reconcile_24h": {
             "nightly_reconcile_ran": nightly_reconcile_ran,
+            "last_nightly_at": last_nightly_at,
+            "last_nightly_summary": last_nightly_summary,
+            "auto_purge_grace_days": 7,
             "soft_deleted_rows": auto_soft_24h,
             "purged_rows": auto_purge_24h,
             "soft_pool_total": int(pool_row["soft_pool_total"] or 0),
@@ -1387,11 +1643,19 @@ async def _run_reconcile_job_bg(
                 progress_stage="正在回填业务键并加载锚点上下文...",
                 started_at=utc_now_naive(),
             )
+            async def _job_progress_cb(pct: int, stage_msg: str) -> None:
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    progress_pct=pct,
+                    progress_stage=stage_msg,
+                )
+
             if job_type == "preview":
                 await _update_reconcile_job_progress(
                     db,
                     job_id,
-                    progress_pct=45,
+                    progress_pct=25,
                     progress_stage=(
                         "正在调用远端 API 复核并分类本地镜像..."
                         if remote_verify
@@ -1399,15 +1663,18 @@ async def _run_reconcile_job_bg(
                     ),
                 )
                 result = await preview_reconcile(
-                    db, unit_key, remote_verify=remote_verify
+                    db,
+                    unit_key,
+                    remote_verify=remote_verify,
+                    progress_cb=_job_progress_cb,
                 )
             else:
                 await _update_reconcile_job_progress(
                     db,
                     job_id,
-                    progress_pct=45,
+                    progress_pct=30,
                     progress_stage=(
-                        "正在执行安全软删隔离并写入审计日志..."
+                        "正在执行安全软删隔离并联动刷新统计宽表..."
                         if job_type == "soft"
                         else "正在执行手动物理清理并写入审计日志..."
                     ),
@@ -1421,6 +1688,7 @@ async def _run_reconcile_job_bg(
                     ids=ids,
                     remote_verify=remote_verify,
                     operator_id=operator_id,
+                    progress_cb=_job_progress_cb,
                 )
                 invalidate_watermark_stats_cache()
             await _update_reconcile_job_progress(

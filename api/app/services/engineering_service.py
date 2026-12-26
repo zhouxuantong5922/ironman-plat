@@ -671,7 +671,9 @@ async def query_ys_material_stock_readonly(
                            MAX(synced_at) AS last_synced
                     FROM sync_ys_records
                     WHERE unit_key = 'scm_current_stock'
+                      AND is_mock = false
                       AND COALESCE(status, '') NOT IN ('DELETED', 'DISABLED', 'STOPPED')
+                      AND COALESCE(sync_status, 'active') = 'active'
                       AND material_code = ANY(:codes)
                     GROUP BY material_code
                     """
@@ -687,6 +689,8 @@ async def query_ys_material_stock_readonly(
                     SELECT material_code, status
                     FROM sync_ys_records
                     WHERE unit_key = 'master_material'
+                      AND is_mock = false
+                      AND COALESCE(sync_status, 'active') = 'active'
                       AND material_code = ANY(:codes)
                     """
                 ),
@@ -703,7 +707,9 @@ async def query_ys_material_stock_readonly(
                            CASE WHEN qty > 0 THEN ROUND(amount / qty, 2) ELSE NULL END AS unit_price
                     FROM sync_ys_records
                     WHERE unit_key = 'scm_purchase_order'
+                      AND is_mock = false
                       AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
                       AND qty > 0 AND amount > 0
                       AND material_code = ANY(:codes)
                     ORDER BY material_code, doc_date DESC, synced_at DESC

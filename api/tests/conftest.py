@@ -2,9 +2,10 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import text
 
 from app.core.config import settings
-from app.db.database import main_engine, ys_mirror_engine
+from app.db.database import MainSessionLocal, main_engine, ys_mirror_engine
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +13,106 @@ def _default_test_auth_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
     """保证业务模块单测不受本地 .env 中 AUTH_DEV_BYPASS=false 影响；鉴权专项单测在用例内显式覆盖。"""
     monkeypatch.setattr(settings, "NODE_ENV", "development")
     monkeypatch.setattr(settings, "AUTH_DEV_BYPASS", True)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _preserve_auth_directory_tables(request: pytest.FixtureRequest):
+    """在执行 test_auth.py / test_rbac.py 前完整备份并在收尾原样还原用户与通讯录表，保护本地 admin 密码与钉钉账号不被单测清空。"""
+    file_name = Path(str(request.node.fspath)).name
+    if file_name not in {"test_auth.py", "test_rbac.py"}:
+        yield
+        return
+
+    await main_engine.dispose()
+    async with MainSessionLocal() as db:
+        dept_rows = [
+            dict(r)
+            for r in (
+                await db.execute(text("SELECT * FROM sys_departments ORDER BY id ASC"))
+            )
+            .mappings()
+            .all()
+        ]
+        user_rows = [
+            dict(r)
+            for r in (
+                await db.execute(text("SELECT * FROM sys_users ORDER BY id ASC"))
+            )
+            .mappings()
+            .all()
+        ]
+        role_rows = [
+            dict(r)
+            for r in (
+                await db.execute(text("SELECT * FROM sys_user_roles ORDER BY id ASC"))
+            )
+            .mappings()
+            .all()
+        ]
+
+    try:
+        yield
+    finally:
+        await main_engine.dispose()
+        async with MainSessionLocal() as db:
+            await db.execute(text("DELETE FROM sys_user_roles"))
+            await db.execute(text("DELETE FROM sys_users"))
+            await db.execute(text("DELETE FROM sys_departments"))
+
+            if dept_rows:
+                dept_no_parent = [{**r, "parent_id": None} for r in dept_rows]
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sys_departments (
+                            id, dingtalk_dept_id, parent_id, name, dept_path, is_active, synced_at
+                        ) VALUES (
+                            :id, :dingtalk_dept_id, :parent_id, :name, :dept_path, :is_active, :synced_at
+                        )
+                        """
+                    ),
+                    dept_no_parent,
+                )
+                dept_with_parent = [
+                    {"id": r["id"], "parent_id": r["parent_id"]}
+                    for r in dept_rows
+                    if r.get("parent_id") is not None
+                ]
+                if dept_with_parent:
+                    await db.execute(
+                        text("UPDATE sys_departments SET parent_id = :parent_id WHERE id = :id"),
+                        dept_with_parent,
+                    )
+
+            if user_rows:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sys_users (
+                            id, auth_type, username, password_hash, union_id, dingtalk_userid,
+                            name, job_number, mobile, primary_dept_id, title, is_active,
+                            must_change_password, last_login_at, synced_at
+                        ) VALUES (
+                            :id, :auth_type, :username, :password_hash, :union_id, :dingtalk_userid,
+                            :name, :job_number, :mobile, :primary_dept_id, :title, :is_active,
+                            :must_change_password, :last_login_at, :synced_at
+                        )
+                        """
+                    ),
+                    user_rows,
+                )
+
+            if role_rows:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sys_user_roles (id, user_id, role_code)
+                        VALUES (:id, :user_id, :role_code)
+                        """
+                    ),
+                    role_rows,
+                )
+            await db.commit()
 
 
 @pytest_asyncio.fixture(autouse=True)

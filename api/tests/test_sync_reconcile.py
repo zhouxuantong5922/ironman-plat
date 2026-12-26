@@ -475,7 +475,6 @@ async def test_sync_anchor_filter_and_frozen_skip() -> None:
             result = await runner.run_unit_sync(db, domain=unit, sync_strategy="incremental")
             assert result["status"] == "succeeded"
             assert "跳过无有效锚点 1 条" in result["message"]
-            assert "跳过已冻结 1 条" in result["message"]
             rows = {
                 str(r["row_uid"]): (str(r["sync_status"]), bool(r["is_frozen"]), float(r["qty"]))
                 for r in (
@@ -491,7 +490,8 @@ async def test_sync_anchor_filter_and_frozen_skip() -> None:
             }
             assert set(rows) == {"new::L1", "frozen::L1"}
             assert rows["new::L1"][0] == "active"
-            assert rows["frozen::L1"] == ("active", True, 1.0)
+            # [YS_MIRROR_RECONCILE_V1_4_0] 命中远端变更时自动解冻并直接覆盖最新值
+            assert rows["frozen::L1"] == ("active", False, 99.0)
             await _cleanup(db, unit, anchor_unit)
     finally:
         settings.YS_SYNC_ENABLED = old_enabled
@@ -507,4 +507,113 @@ async def test_sync_anchor_filter_and_frozen_skip() -> None:
             table_registry._OVERRIDES[anchor_unit] = old_anchor_override
         else:
             table_registry._OVERRIDES.pop(anchor_unit, None)
+        await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_frozen_duplicate_cleanup_restore_and_period_guard() -> None:
+    """验证 v1.5.1：已冻结重复行可去重、误软删可原地恢复、期间接口锁定禁止跨期判删。"""
+    from app.services import sync_service
+    from app.sync.ys_sync import is_slice_capable_domain
+
+    assert is_slice_capable_domain("fin_gl_voucher") is True
+
+    unit = "pytest_v151_frozen_dup"
+    old_mode = settings.YS_SYNC_MODE
+    ys_sync.UNIT_API_CONFIG_MAP[unit] = {"path": "/tmp", "style": "paged"}
+    table_registry._OVERRIDES[unit] = TableSyncMeta(
+        unit_key=unit,
+        sync_category="master_data",
+        business_key_extract=KeyExtractRule(fields=["code"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["duplicate", "deleted_remote"],
+            allow_purge=True,
+            purge_days_default=7,
+        ),
+    )
+    settings.YS_SYNC_MODE = "live"
+    try:
+        await main_engine.dispose()
+        async with MainSessionLocal() as db:
+            await _cleanup(db, unit)
+            now = utc_now_naive()
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_watermarks (
+                        id, domain, domain_title, sync_mode, status, record_count, created_at, updated_at
+                    ) VALUES (:id, :u, '测试冻结去重', 'live', 'succeeded', 2, :now, :now)
+                    """
+                ),
+                {"id": f"wm-{unit}", "u": unit, "now": now},
+            )
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_records (
+                        id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                        pubts, status, qty, amount, is_mock, raw_payload, synced_at,
+                        sync_status, is_frozen, biz_key
+                    ) VALUES
+                    (:id1, 'master', :u, 'dup::old', 'd1', '1', 'P001', '2026-01-01 00:00:00', '1', 1, 10, false, '{"code":"P001"}', :now, 'active', true, 'P001'),
+                    (:id2, 'master', :u, 'dup::new', 'd2', '1', 'P001', '2026-02-01 00:00:00', '1', 1, 10, false, '{"code":"P001"}', :now, 'active', true, 'P001')
+                    """
+                ),
+                {
+                    "id1": f"ysr-{unit}-old",
+                    "id2": f"ysr-{unit}-new",
+                    "u": unit,
+                    "now": now,
+                },
+            )
+            await db.commit()
+
+            # 1) 已冻结重复行能够被识别并软删旧副本、保留最新 1 行
+            prev = await reconcile_service.preview_reconcile(db, unit, remote_verify=False)
+            assert prev["categories"]["duplicate"]["count"] == 1
+            exec_res = await reconcile_service.execute_reconcile(
+                db, unit, mode="soft", remote_verify=False, operator_id="tester"
+            )
+            assert exec_res["affected_rows"] == 1
+
+            # 活跃统计只剩最新 1 行，被软删记录彻底不参与统计
+            active_cnt = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT COUNT(*) FROM sync_ys_records
+                        WHERE unit_key = :u AND is_mock = false
+                          AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(sync_status, 'active') = 'active'
+                        """
+                    ),
+                    {"u": unit},
+                )
+            ).scalar()
+            assert active_cnt == 1
+
+            # 2) 二次确认预览精确统计分表待删行数
+            p_prev = await sync_service.preview_purge_deleted_sync_records(db, unit_key=unit)
+            assert p_prev["total_rows"] == 1
+            assert p_prev["units"][0]["unit_key"] == unit
+            assert p_prev["units"][0]["duplicate_rows"] == 1
+
+            # 3) 误软删一键原地恢复
+            restored = await sync_service.restore_deleted_sync_records(
+                db, unit_key=unit, operator_id="tester"
+            )
+            assert restored["restored_count"] == 1
+
+            # 4) 按期间查询接口锁定跳过跨期全表远端判删
+            gl_prev = await reconcile_service.preview_reconcile(
+                db, "fin_gl_voucher", remote_verify=True
+            )
+            assert gl_prev["remote_check"]["status"] == "skipped_period_scoped"
+
+            await _cleanup(db, unit)
+    finally:
+        settings.YS_SYNC_MODE = old_mode
+        ys_sync.UNIT_API_CONFIG_MAP.pop(unit, None)
+        table_registry._OVERRIDES.pop(unit, None)
         await main_engine.dispose()

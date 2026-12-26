@@ -441,6 +441,46 @@ class SyncDeletedRecordsPurgeResponse(SyncBaseModel):
     message: str
 
 
+class SyncDeletedRecordsPurgePreviewRequest(SyncBaseModel):
+    ids: list[str] | None = Field(default=None, description="指定待物理删除的记录 ID 列表")
+    unit_key: str | None = Field(default=None, description="按业务单元统计待物理删除记录")
+    purge_all: bool = Field(default=False, description="是否统计全库待物理删除记录")
+    min_age_days: int | None = Field(
+        default=None,
+        ge=0,
+        le=365,
+        description="可选：仅统计软删已满 N 天的记录（对账弹窗按天数物理清理预览）",
+    )
+
+
+class SyncDeletedRecordsPurgePreviewUnitItem(SyncBaseModel):
+    unit_key: str
+    domain_title: str
+    total_rows: int
+    orphan_rows: int = 0
+    deleted_remote_rows: int = 0
+    duplicate_rows: int = 0
+    status_deleted_rows: int = 0
+
+
+class SyncDeletedRecordsPurgePreviewResponse(SyncBaseModel):
+    total_rows: int
+    units: list[SyncDeletedRecordsPurgePreviewUnitItem] = Field(default_factory=list)
+    warning_message: str
+
+
+class SyncDeletedRecordsRestoreRequest(SyncBaseModel):
+    ids: list[str] | None = Field(default=None, description="指定要恢复为正常有效的记录 ID 列表")
+    unit_key: str | None = Field(default=None, description="按业务单元恢复全部已软删记录")
+    restore_all: bool = Field(default=False, description="是否恢复全库全部已软删记录")
+
+
+class SyncDeletedRecordsRestoreResponse(SyncBaseModel):
+    restored_count: int
+    affected_units: list[str] = Field(default_factory=list)
+    message: str
+
+
 class SyncRecordPageResponse(SyncBaseModel):
     data: list[SyncRecordItem]
     meta: PageMeta

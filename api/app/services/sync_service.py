@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import time
@@ -1318,6 +1319,199 @@ async def list_deleted_sync_records(
         for r in rows
     ]
     return items, _page_meta(page, page_size, total)
+
+
+async def preview_purge_deleted_sync_records(
+    db: AsyncSession,
+    *,
+    ids: list[str] | None = None,
+    unit_key: str | None = None,
+    purge_all: bool = False,
+    min_age_days: int | None = None,
+) -> dict[str, Any]:
+    """物理删除前按表精确统计待删行数（仅限已软删/隔离池记录，绝不触碰有效数据）。"""
+    clauses = [
+        "(r.status = 'DELETED' OR COALESCE(r.sync_status, 'active') <> 'active')",
+        "r.is_mock = false",
+    ]
+    params: dict[str, Any] = {}
+    if ids:
+        clean_ids = [str(i).strip() for i in ids if str(i).strip()]
+        if not clean_ids:
+            return {
+                "total_rows": 0,
+                "units": [],
+                "warning_message": "本地为镜像库，物理清理后不可恢复，但源端 YonSuite 保留完整底账。",
+            }
+        clauses.append("r.id = ANY(:ids)")
+        params["ids"] = clean_ids
+    elif unit_key and unit_key != "all":
+        clauses.append("r.unit_key = :unit_key")
+        params["unit_key"] = unit_key
+    elif not purge_all:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请指定要预览物理删除的记录 IDs、业务单元 unit_key 或 purge_all=true",
+        )
+
+    if min_age_days is not None and min_age_days > 0:
+        params["cutoff"] = utc_now_naive() - timedelta(days=int(min_age_days))
+        clauses.append("COALESCE(r.last_reconciled_at, r.synced_at) <= :cutoff")
+
+    where_sql = " AND ".join(clauses)
+    rows = (
+        await db.execute(
+            text(
+                f"""
+                SELECT
+                    r.unit_key,
+                    COALESCE(MAX(w.domain_title), r.unit_key) AS domain_title,
+                    COUNT(*) AS total_rows,
+                    COUNT(*) FILTER (WHERE r.sync_status = 'orphan') AS orphan_rows,
+                    COUNT(*) FILTER (WHERE r.sync_status = 'deleted_remote') AS deleted_remote_rows,
+                    COUNT(*) FILTER (WHERE r.sync_status = 'duplicate') AS duplicate_rows,
+                    COUNT(*) FILTER (
+                        WHERE r.status = 'DELETED' AND COALESCE(r.sync_status, 'active') = 'active'
+                    ) AS status_deleted_rows
+                FROM sync_ys_records r
+                LEFT JOIN sync_ys_watermarks w ON w.domain = r.unit_key
+                WHERE {where_sql}
+                GROUP BY r.unit_key
+                ORDER BY COUNT(*) DESC, r.unit_key ASC
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+
+    units = [
+        {
+            "unit_key": str(row["unit_key"]),
+            "domain_title": str(row["domain_title"] or row["unit_key"]),
+            "total_rows": int(row["total_rows"] or 0),
+            "orphan_rows": int(row["orphan_rows"] or 0),
+            "deleted_remote_rows": int(row["deleted_remote_rows"] or 0),
+            "duplicate_rows": int(row["duplicate_rows"] or 0),
+            "status_deleted_rows": int(row["status_deleted_rows"] or 0),
+        }
+        for row in rows
+    ]
+    total_rows = sum(u["total_rows"] for u in units)
+    return {
+        "total_rows": total_rows,
+        "units": units,
+        "warning_message": "本地为镜像库，物理清理后不可恢复，但源端 YonSuite 保留完整底账。",
+    }
+
+
+async def restore_deleted_sync_records(
+    db: AsyncSession,
+    *,
+    ids: list[str] | None = None,
+    unit_key: str | None = None,
+    restore_all: bool = False,
+    operator_id: str | None = None,
+) -> dict[str, Any]:
+    """将误软删/已隔离的本地镜像记录原地恢复为 active，并联动刷新水位与统计宽表。"""
+    soft_cond = "(status = 'DELETED' OR COALESCE(sync_status, 'active') <> 'active') AND is_mock = false"
+    params: dict[str, Any] = {}
+    if ids:
+        clean_ids = [str(i).strip() for i in ids if str(i).strip()]
+        if not clean_ids:
+            return {"restored_count": 0, "affected_units": [], "message": "未选择待恢复记录。"}
+        scope_cond = f"{soft_cond} AND id = ANY(:ids)"
+        params["ids"] = clean_ids
+    elif unit_key and unit_key != "all":
+        scope_cond = f"{soft_cond} AND unit_key = :unit_key"
+        params["unit_key"] = unit_key
+    elif restore_all:
+        scope_cond = soft_cond
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请指定要恢复的记录 IDs、业务单元 unit_key 或 restore_all=true",
+        )
+
+    res = await db.execute(
+        text(
+            f"""
+            UPDATE sync_ys_records
+            SET status = CASE WHEN status = 'DELETED' THEN NULL ELSE status END,
+                sync_status = 'active',
+                last_reconciled_at = NULL
+            WHERE {scope_cond}
+            RETURNING unit_key
+            """
+        ),
+        params,
+    )
+    returned_units = [str(r[0]) for r in res.fetchall()]
+    restored_count = len(returned_units)
+    affected_units = sorted(set(returned_units))
+    now = utc_now_naive()
+
+    unit_counts: dict[str, int] = {}
+    for uk in returned_units:
+        unit_counts[uk] = unit_counts.get(uk, 0) + 1
+
+    for uk in affected_units:
+        await db.execute(
+            text(
+                """
+                UPDATE sync_ys_watermarks
+                SET record_count = (
+                        SELECT COUNT(*) FROM sync_ys_records
+                        WHERE unit_key = :uk AND is_mock = false
+                          AND COALESCE(status, '') <> 'DELETED'
+                          AND COALESCE(sync_status, 'active') = 'active'
+                    ),
+                    updated_at = :now
+                WHERE domain = :uk
+                """
+            ),
+            {"uk": uk, "now": now},
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO sync_ys_reconcile_logs (
+                    id, unit_key, action, category_counts, affected_rows, purged_rows,
+                    sampled_rows, sql_summary, operator_id, created_at
+                ) VALUES (
+                    :id, :uk, 'restore', CAST(:counts AS jsonb), :cnt, 0,
+                    '[]'::jsonb, :summary, :op, :now
+                )
+                """
+            ),
+            {
+                "id": f"rec-{uuid.uuid4().hex[:24]}",
+                "uk": uk,
+                "counts": json.dumps({"restored": unit_counts[uk]}, ensure_ascii=False),
+                "cnt": unit_counts[uk],
+                "summary": f"管理员手动将 {unit_counts[uk]} 条软删隔离记录原地恢复为 active",
+                "op": operator_id,
+                "now": now,
+            },
+        )
+
+    await db.commit()
+    invalidate_watermark_stats_cache()
+
+    if restored_count > 0:
+        try:
+            from app.services.reconcile_service import _WIDE_TABLE_UPSTREAM_UNITS
+            from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+            if set(affected_units) & _WIDE_TABLE_UPSTREAM_UNITS:
+                await refresh_all_wide_tables(db)
+        except Exception:
+            logger.warning("恢复软删记录后刷新宽表失败（不影响已恢复底账）", exc_info=True)
+
+    return {
+        "restored_count": restored_count,
+        "affected_units": affected_units,
+        "message": f"已将 {restored_count} 条软删记录恢复为正常有效状态（涉及 {len(affected_units)} 张表）。",
+    }
 
 
 async def purge_deleted_sync_records(

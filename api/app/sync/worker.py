@@ -389,6 +389,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                 logger.exception("Failed to record worker error for unit %s", unit_key)
             processed.append({"domain": unit_key, "status": "failed", "message": err_msg})
 
+    nightly_soft_deleted = 0
     if active_channel == "night_accel" and not _STOP_EVENT.is_set():
         try:
             from app.services.reconcile_service import run_nightly_auto_reconcile
@@ -396,16 +397,17 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
             async with MainSessionLocal() as db:
                 rec_res = await run_nightly_auto_reconcile(db, purge_days=7)
                 if not rec_res.get("skipped"):
+                    nightly_soft_deleted = int(rec_res.get("total_soft_deleted") or 0)
                     logger.info(
                         "Nightly auto-reconcile done: soft=%s purged=%s review=%s",
-                        rec_res.get("total_soft_deleted", 0),
+                        nightly_soft_deleted,
                         rec_res.get("total_purged", 0),
                         rec_res.get("manual_review_units", []),
                     )
         except Exception:
             logger.exception("Nightly auto-reconcile encountered an error")
 
-        if processed:
+        if processed or nightly_soft_deleted > 0:
             try:
                 from app.services.wide_table_refresh_service import refresh_all_wide_tables
 

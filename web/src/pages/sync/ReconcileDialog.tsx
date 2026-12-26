@@ -11,6 +11,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createUnitReconcileJobApi,
   fetchReconcileJobApi,
+  previewPurgeDeletedSyncRecordsApi,
+  type SyncDeletedRecordsPurgePreviewResponse,
   type SyncReconcileExecuteResponse,
   type SyncReconcileJobItem,
   type SyncReconcilePreviewData,
@@ -58,6 +60,9 @@ export function ReconcileDialog({
   const [activeJob, setActiveJob] = useState<SyncReconcileJobItem | null>(null);
   const [purgeDays, setPurgeDays] = useState(String(purgeDaysDefault));
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [purgePreview, setPurgePreview] =
+    useState<SyncDeletedRecordsPurgePreviewResponse | null>(null);
+  const [purgePreviewBusy, setPurgePreviewBusy] = useState(false);
 
   // [YS_MIRROR_RECONCILE_V1_4_0] 异步轮询辅助：提交后台任务后每 1.2s 轮询进度，彻底告别 HTTP 超时
   const pollReconcileJob = useCallback(async (jobId: string): Promise<SyncReconcileJobItem> => {
@@ -106,6 +111,7 @@ export function ReconcileDialog({
     if (!open) return;
     setPurgeDays(String(purgeDaysDefault));
     setRemoteVerify(false);
+    setPurgePreview(null);
     void runPreview(false);
   }, [open, purgeDaysDefault, runPreview]);
 
@@ -172,8 +178,58 @@ export function ReconcileDialog({
     }
   };
 
+  const requestPurgeConfirm = async () => {
+    if (!preview || executing || purgePreviewBusy) return;
+    setExecuteError(null);
+    if (selectedIds.size > 0) {
+      setPurgePreview({
+        total_rows: selectedIds.size,
+        units: [
+          {
+            unit_key: unitKey,
+            domain_title: unitTitle,
+            total_rows: selectedIds.size,
+            orphan_rows: 0,
+            deleted_remote_rows: 0,
+            duplicate_rows: 0,
+            status_deleted_rows: 0,
+          },
+        ],
+        warning_message:
+          "本地为镜像库，物理清理后不可恢复，但源端 YonSuite 保留完整底账。",
+      });
+      return;
+    }
+    const days = Number(purgeDays);
+    if (!Number.isFinite(days) || days < 0) {
+      setExecuteError("请输入有效的清理天数（≥0）");
+      return;
+    }
+    setPurgePreviewBusy(true);
+    try {
+      const p = await previewPurgeDeletedSyncRecordsApi({
+        unit_key: unitKey,
+        min_age_days: Math.max(0, days),
+      });
+      if (p.total_rows === 0) {
+        setExecuteError(
+          `当前表【${unitTitle}】没有已软删满 ${days} 天的记录可物理删除（请先点「确认软删隔离」，或将天数设为 0）。`,
+        );
+        return;
+      }
+      setPurgePreview(p);
+    } catch (err) {
+      setExecuteError(
+        err instanceof Error ? err.message : "物理清理预览统计失败",
+      );
+    } finally {
+      setPurgePreviewBusy(false);
+    }
+  };
+
   const handleExecute = async (mode: "soft" | "purge") => {
     if (!preview || executing) return;
+    setPurgePreview(null);
     if (mode === "purge" && selectedIds.size === 0) {
       const days = Number(purgeDays);
       if (!Number.isFinite(days) || days < 0) {
@@ -202,6 +258,7 @@ export function ReconcileDialog({
       setResult((done.result_payload as unknown as SyncReconcileExecuteResponse) ?? null);
       setSelectedIds(new Set());
       onChanged();
+      void runPreview(remoteVerify);
     } catch (err) {
       setExecuteError(
         err instanceof Error ? err.message : "对账清理执行失败",
@@ -374,7 +431,16 @@ export function ReconcileDialog({
                             className="px-3 py-4 text-center text-muted-foreground"
                           >
                             {/* [YS_SYNC_V126_EMPTY_GUIDE] */}
-                            {preview?.remote_check?.status === "skipped" ? (
+                            {preview?.remote_check?.status === "skipped_period_scoped" ? (
+                              <div className="space-y-1">
+                                <div className="font-medium text-foreground">
+                                  全量底账切片保护已生效（未发现本地重复行）
+                                </div>
+                                <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                  该表属于按月/按会计期间查询接口，系统已锁定禁止跨期全表判删，确保 24h 前历史月份底账绝不丢失。
+                                </div>
+                              </div>
+                            ) : preview?.remote_check?.status === "skipped" ? (
                               <div className="space-y-1">
                                 <div className="font-medium text-foreground">
                                   本地未发现无锚点孤单或历史重复行（当前未勾选远端 API 复核）
@@ -382,7 +448,7 @@ export function ReconcileDialog({
                                 <div className="text-[11px] text-amber-700 dark:text-amber-400">
                                   若列表显示「待对账 / 本地多 N 行」，通常是「用友远端已删单」。请勾选上方
                                   <strong>「调用远端 API 复核『远端已删单』」</strong>
-                                  后点击<strong>「重新预演」</strong>即可揪出并软删隔离；也可等待每晚 20:00 自动对账与满 7 天自动物理清理。
+                                  后点击<strong>「重新预演」</strong>即可按完整性闸门安全核对并软删隔离。
                                 </div>
                               </div>
                             ) : (
@@ -431,6 +497,38 @@ export function ReconcileDialog({
                 </div>
               </div>
 
+              {purgePreview && (
+                <div className="space-y-2 rounded-lg border border-rose-400 bg-rose-50/90 px-3 py-2.5 text-rose-950 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-100">
+                  <div className="flex items-center gap-1.5 font-semibold text-rose-700 dark:text-rose-300">
+                    <AlertTriangle className="size-4 shrink-0" />
+                    <span>
+                      二次确认：即将物理彻底删除【{unitTitle} ({unitKey})】共{" "}
+                      {purgePreview.total_rows.toLocaleString("zh-CN")} 行记录
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-rose-800 dark:text-rose-300">
+                    ⚠️ 本地为镜像库，物理清理后不可恢复，但源端 YonSuite 保留完整底账（仅清理已软删/勾选异常行，不影响有效统计数据）。
+                  </p>
+                  <div className="flex items-center justify-end gap-2">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={executing !== null}
+                      onClick={() => setPurgePreview(null)}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      disabled={executing !== null}
+                      onClick={() => void handleExecute("purge")}
+                    >
+                      确认执行物理删除 ({purgePreview.total_rows.toLocaleString("zh-CN")} 行)
+                    </Button>
+                  </div>
+                </div>
+              )}
               {result && (
                 <div className="rounded-lg border border-emerald-300 bg-emerald-50/70 px-3 py-2 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
                   <div className="flex items-center gap-1.5 font-medium">
@@ -475,15 +573,15 @@ export function ReconcileDialog({
             <Button
               size="sm"
               variant="outline"
-              disabled={!preview || previewLoading || executing !== null || (selectedIds.size === 0 && (preview.soft_deleted_total ?? 0) === 0 && totalAnomalies === 0)}
-              onClick={() => void handleExecute("purge")}
+              disabled={!preview || previewLoading || executing !== null || purgePreviewBusy || (selectedIds.size === 0 && (preview.soft_deleted_total ?? 0) === 0)}
+              onClick={() => void requestPurgeConfirm()}
               title={
                 selectedIds.size > 0
                   ? `物理清理已勾选的 ${selectedIds.size} 条异常记录`
-                  : `物理清理已软删超过 ${purgeDays} 天的异常记录`
+                  : `物理清理已软删超过 ${purgeDays} 天的隔离池记录（弹出精确行数二次确认）`
               }
             >
-              {executing === "purge" ? (
+              {executing === "purge" || purgePreviewBusy ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <Trash2 className="size-3.5" />
