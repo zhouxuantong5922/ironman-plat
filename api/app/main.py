@@ -14,6 +14,7 @@ from app.routers import (
     auth,
     cockpit,
     engineering,
+    engineering_materials,
     fde,
     gross_margin,
     health,
@@ -94,3 +95,4 @@ app.include_router(roadmap.router)
 app.include_router(ai_hub.router)
 app.include_router(mrp_audit_router)
 app.include_router(engineering.router)
+app.include_router(engineering_materials.router)

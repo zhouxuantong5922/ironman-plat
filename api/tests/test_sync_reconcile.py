@@ -617,3 +617,221 @@ async def test_frozen_duplicate_cleanup_restore_and_period_guard() -> None:
         ys_sync.UNIT_API_CONFIG_MAP.pop(unit, None)
         table_registry._OVERRIDES.pop(unit, None)
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v160_nightly_sync_one_reconcile_one_and_batch_purge() -> None:
+    """验证 v1.6.0：
+    1) 全量 34 张非遗留业务表（含 scm_current_stock / scm_material_out）均已开启 deleted_remote + duplicate 对账；
+    2) 夜间 run_unit_nightly_auto_reconcile 自动开启远端 API 复核并当场物理清理（purge_days=0，免人工确认）；
+    3) 白天 create_batch_reconcile_job 支持跨多表异步预演与一键软删并物理清理。
+    """
+    import asyncio
+
+    non_audit_business_units = [
+        k
+        for k in ys_sync.UNIT_API_CONFIG_MAP
+        if not k.startswith("audit_") and get_table_meta(k).sync_category != "legacy"
+    ]
+    assert len(non_audit_business_units) == 34
+    for uk in ("scm_current_stock", "scm_material_out", "mfg_bom", "sales_order"):
+        m = get_table_meta(uk)
+        assert m.reconcile.enabled is True
+        assert "deleted_remote" in m.reconcile.categories
+        assert "duplicate" in m.reconcile.categories
+
+    u1 = "pytest_v160_night_u1"
+    u2 = "pytest_v160_batch_u2"
+    old_mode = settings.YS_SYNC_MODE
+    old_fetch_univ = reconcile_service._fetch_remote_keys_universal
+    ys_sync.UNIT_API_CONFIG_MAP[u1] = {"path": "/tmp/u1", "style": "paged"}
+    ys_sync.UNIT_API_CONFIG_MAP[u2] = {"path": "/tmp/u2", "style": "paged"}
+    for uk in (u1, u2):
+        table_registry._OVERRIDES[uk] = TableSyncMeta(
+            unit_key=uk,
+            title=f"测试表_{uk}",
+            sync_category="master_data",
+            business_key_extract=KeyExtractRule(fields=["code"]),
+            reconcile=ReconcileRule(
+                enabled=True,
+                categories=["deleted_remote", "duplicate"],
+                allow_purge=True,
+                purge_days_default=7,
+            ),
+        )
+    settings.YS_SYNC_MODE = "live"
+
+    async def fake_universal(db_arg, unit_key_arg, meta_arg, **kwargs):
+        if unit_key_arg == u1:
+            return "completed", {"KEEP1"}, {"keep1::1"}
+        if unit_key_arg == u2:
+            return "completed", {"KEEP2"}, {"keep2::1"}
+        return "skipped", None, None
+
+    reconcile_service._fetch_remote_keys_universal = fake_universal  # type: ignore[assignment]
+    try:
+        await main_engine.dispose()
+        async with MainSessionLocal() as db:
+            await _cleanup(db, u1, u2)
+            await db.execute(
+                text("DELETE FROM sync_ys_reconcile_jobs WHERE unit_key = '_batch'")
+            )
+            now = utc_now_naive()
+            for uk in (u1, u2):
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sync_ys_unit_configs (
+                            id, auto_sync_enabled, interval_minutes, backfill_next_page,
+                            backfill_done, remote_total, updated_at
+                        ) VALUES (:u, true, 60, 1, true, 1, :now)
+                        """
+                    ),
+                    {"u": uk, "now": now},
+                )
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sync_ys_watermarks (
+                            id, domain, domain_title, sync_mode, status,
+                            record_count, created_at, updated_at
+                        ) VALUES (:id, :u, :t, 'live', 'succeeded', 3, :now, :now)
+                        """
+                    ),
+                    {"id": f"wm-{uk}", "u": uk, "t": f"测试_{uk}", "now": now},
+                )
+
+            # u1: 1 条保留最新行 + 1 条已冻结旧重复行 + 1 条远端已删行 + 1 条历史已软删池记录
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_records (
+                        id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                        pubts, status, qty, amount, is_mock, raw_payload, synced_at,
+                        sync_status, is_frozen, biz_key
+                    ) VALUES
+                    (:i1, 'master', :u, 'keep1::1', 'd1', '1', 'KEEP1', '2026-03-01 00:00:00', '1', 1, 10, false, '{"code":"KEEP1"}', :now, 'active', false, 'KEEP1'),
+                    (:i2, 'master', :u, 'keep1::old', 'd0', '1', 'KEEP1', '2026-01-01 00:00:00', '1', 1, 10, false, '{"code":"KEEP1"}', :now, 'active', true, 'KEEP1'),
+                    (:i3, 'master', :u, 'gone1::1', 'd2', '1', 'GONE1', '2026-02-01 00:00:00', '1', 1, 10, false, '{"code":"GONE1"}', :now, 'active', false, 'GONE1'),
+                    (:i4, 'master', :u, 'pool1::1', 'd3', '1', 'POOL1', '2026-01-01 00:00:00', '1', 1, 10, false, '{"code":"POOL1"}', :now, 'orphan', false, 'POOL1')
+                    """
+                ),
+                {
+                    "i1": f"ysr-{u1}-1",
+                    "i2": f"ysr-{u1}-2",
+                    "i3": f"ysr-{u1}-3",
+                    "i4": f"ysr-{u1}-4",
+                    "u": u1,
+                    "now": now,
+                },
+            )
+            # u2: 1 条保留最新行 + 1 条远端已删行（供白天一键批量对账清理验证）
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_records (
+                        id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                        pubts, status, qty, amount, is_mock, raw_payload, synced_at,
+                        sync_status, is_frozen, biz_key
+                    ) VALUES
+                    (:i1, 'master', :u, 'keep2::1', 'd1', '1', 'KEEP2', '2026-03-01 00:00:00', '1', 1, 10, false, '{"code":"KEEP2"}', :now, 'active', false, 'KEEP2'),
+                    (:i2, 'master', :u, 'gone2::1', 'd2', '1', 'GONE2', '2026-02-01 00:00:00', '1', 1, 10, false, '{"code":"GONE2"}', :now, 'active', false, 'GONE2')
+                    """
+                ),
+                {
+                    "i1": f"ysr-{u2}-1",
+                    "i2": f"ysr-{u2}-2",
+                    "u": u2,
+                    "now": now,
+                },
+            )
+            await db.commit()
+
+            # A. 夜间单表同步完成后紧接着自动 API 对账并当场物理清理（无需人工确认）
+            night_res = await reconcile_service.run_unit_nightly_auto_reconcile(db, u1)
+            assert night_res["skipped"] is False
+            assert night_res["remote_status"] == "completed"
+            assert night_res["category_counts"] == {"deleted_remote": 1, "duplicate": 1}
+            assert night_res["soft_deleted"] == 2
+            # 新增 2 条异常 + 原隔离池 1 条 = 当场物理删除 3 条，池内 0 残留
+            assert night_res["purged"] == 3
+            u1_rows = (
+                (
+                    await db.execute(
+                        text("SELECT row_uid, sync_status FROM sync_ys_records WHERE unit_key = :u"),
+                        {"u": u1},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            assert [(r["row_uid"], r["sync_status"]) for r in u1_rows] == [("keep1::1", "active")]
+
+            # B. 白天一键批量对账预演（验证 diff_only SQL + selected 异步预演） -> 一键软删并物理清理
+            diff_targets = await reconcile_service._resolve_batch_target_units(
+                db, scope="diff_only", unit_keys=None
+            )
+            diff_target_keys = {m.unit_key for m in diff_targets}
+            assert u2 in diff_target_keys
+            assert u1 not in diff_target_keys
+
+            p_job = await reconcile_service.create_batch_reconcile_job(
+                db,
+                scope="selected",
+                unit_keys=[u1, u2],
+                job_type="preview",
+                remote_verify=True,
+                operator_id="admin",
+            )
+            for _ in range(50):
+                cur = await reconcile_service.get_reconcile_job(db, p_job["id"])
+                if cur["status"] in ("succeeded", "failed"):
+                    break
+                await asyncio.sleep(0.05)
+            assert cur["status"] == "succeeded"
+            assert cur["result_payload"]["total_units"] == 2
+            assert cur["result_payload"]["anomaly_units_count"] == 1
+            assert cur["result_payload"]["totals"]["deleted_remote"] == 1
+
+            c_job = await reconcile_service.create_batch_reconcile_job(
+                db,
+                scope="selected",
+                unit_keys=[u2],
+                job_type="purge",
+                remote_verify=True,
+                purge_days=0,
+                operator_id="admin",
+            )
+            for _ in range(50):
+                cur2 = await reconcile_service.get_reconcile_job(db, c_job["id"])
+                if cur2["status"] in ("succeeded", "failed"):
+                    break
+                await asyncio.sleep(0.05)
+            assert cur2["status"] == "succeeded"
+            assert cur2["result_payload"]["totals"]["affected_rows"] == 1
+            assert cur2["result_payload"]["totals"]["purged_rows"] == 1
+            u2_rows = (
+                (
+                    await db.execute(
+                        text("SELECT row_uid, sync_status FROM sync_ys_records WHERE unit_key = :u"),
+                        {"u": u2},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            assert [(r["row_uid"], r["sync_status"]) for r in u2_rows] == [("keep2::1", "active")]
+
+            await db.execute(
+                text("DELETE FROM sync_ys_reconcile_jobs WHERE id IN (:id1, :id2)"),
+                {"id1": p_job["id"], "id2": c_job["id"]},
+            )
+            await _cleanup(db, u1, u2)
+    finally:
+        reconcile_service._fetch_remote_keys_universal = old_fetch_univ  # type: ignore[assignment]
+        settings.YS_SYNC_MODE = old_mode
+        ys_sync.UNIT_API_CONFIG_MAP.pop(u1, None)
+        ys_sync.UNIT_API_CONFIG_MAP.pop(u2, None)
+        table_registry._OVERRIDES.pop(u1, None)
+        table_registry._OVERRIDES.pop(u2, None)
+        await main_engine.dispose()

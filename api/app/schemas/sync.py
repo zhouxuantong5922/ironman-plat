@@ -940,6 +940,23 @@ class SyncReconcileJobCreateRequest(SyncBaseModel):
     ids: list[str] | None = None
 
 
+class SyncBatchReconcileJobCreateRequest(SyncBaseModel):
+    scope: Literal["diff_only", "all", "selected"] = Field(
+        default="diff_only",
+        description="批量对账范围：diff_only(仅差异/待清理表，白天推荐) | all(全库34业务表) | selected(指定unit_keys)",
+    )
+    unit_keys: list[str] | None = Field(default=None, description="当 scope=selected 或指定子集执行时的表编码列表")
+    job_type: Literal["preview", "soft", "purge"] = Field(
+        default="preview",
+        description="preview(批量预演) | soft(批量软删隔离) | purge(一键软删并立即物理清理)",
+    )
+    remote_verify: bool = Field(
+        default=True,
+        description="是否调用远端 OpenAPI 复核远端已删单（按期凭证表自动受切片禁删护栏保护）",
+    )
+    purge_days: int = Field(default=0, ge=0, le=365, description="物理清理保留天数，默认 0 即刻物理清理")
+
+
 class SyncReconcileJobItem(SyncBaseModel):
     id: str
     unit_key: str

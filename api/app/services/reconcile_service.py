@@ -65,8 +65,17 @@ _WIDE_TABLE_UPSTREAM_UNITS = frozenset(
         "fin_gl_voucher",
         "master_project",
         "master_customer",
+        "master_material",
+        "scm_current_stock",
     }
 )
+_CATEGORY_RECONCILE_ORDER: dict[str, int] = {
+    "master_data": 0,
+    "anchor": 1,
+    "anchor_driven": 2,
+    "ledger": 3,
+    "legacy": 9,
+}
 
 
 def _terminal_matcher(meta: TableSyncMeta):
@@ -814,6 +823,7 @@ async def execute_reconcile(
     remote_verify: bool = True,
     operator_id: str | None = None,
     progress_cb: Any = None,
+    refresh_wide_tables: bool = True,
 ) -> dict[str, Any]:
     meta = get_table_meta(unit_key)
     if not meta.reconcile.enabled:
@@ -1045,7 +1055,12 @@ async def execute_reconcile(
     invalidate_watermark_stats_cache()
 
     # [YS_MIRROR_RECONCILE_V1_5_1] 软删隔离生效后立即重算经营统计宽表，确保被软删数据 0 秒退出所有看板统计
-    if mode == "soft" and affected_rows > 0 and unit_key in _WIDE_TABLE_UPSTREAM_UNITS:
+    if (
+        refresh_wide_tables
+        and mode == "soft"
+        and affected_rows > 0
+        and unit_key in _WIDE_TABLE_UPSTREAM_UNITS
+    ):
         try:
             from app.services.wide_table_refresh_service import refresh_all_wide_tables
 
@@ -1118,177 +1133,353 @@ async def list_reconcile_logs(
     return out
 
 
+def _nightly_cycle_start_utc(now_utc: Any) -> Any | None:
+    """计算夜间自动治理窗口（CST 18:00 - 次日 08:00）的起始 UTC 时间；非夜间窗口返回 None。"""
+    now_cst = now_utc + timedelta(hours=8)
+    if 8 <= now_cst.hour < 18:
+        return None
+    cycle_start_cst = (
+        now_cst.replace(hour=18, minute=0, second=0, microsecond=0)
+        if now_cst.hour >= 18
+        else (now_cst - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
+    )
+    return cycle_start_cst - timedelta(hours=8)
+
+
+async def run_unit_nightly_auto_reconcile(
+    db: AsyncSession,
+    unit_key: str,
+    *,
+    grace_days: int | None = None,
+    force_remote: bool = False,
+) -> dict[str, Any]:
+    """[YS_MIRROR_RECONCILE_V1_6_0] 夜间「同步一表 -> 紧接着自动 API 对账并物理清理一表」：
+    1) 终态锚点记录自动冻结；
+    2) 自动开启远端 API 主键差集复核（按期间查询表自动受切片禁删锁保护，接口异常自动降级本地对账）；
+    3) 发现孤单 / 历史重复 / 远端已删立即软删隔离并当场物理 DELETE（purge_days=0），无需人工确认；
+    4) 唯一安全熔断：仅当单表 deleted_remote >1000 条且占比 >50%（疑似半截窗口）时跳过 deleted_remote，
+       但同表的 orphan / duplicate 与历史隔离池仍照常自动物理清理。
+    """
+    meta = get_table_meta(unit_key)
+    frozen_count = await apply_freeze_rules(db, unit_key, commit=False, grace_days=grace_days)
+    if not meta.reconcile.enabled:
+        await db.commit()
+        return {
+            "skipped": True,
+            "reason": "reconcile_disabled",
+            "unit_key": unit_key,
+            "frozen_count": frozen_count,
+            "soft_deleted": 0,
+            "purged": 0,
+        }
+
+    await ensure_keys_backfilled(db, unit_key)
+    if meta.upstream_anchor_table:
+        await ensure_keys_backfilled(db, meta.upstream_anchor_table)
+
+    remote_status = "skipped"
+    remote_keys: set[str] | None = None
+    remote_row_uids: set[str] | None = None
+    checked_pids: set[str] | None = None
+    allow_remote = force_remote or (settings.YS_SYNC_MODE or "mock").lower() == "live"
+    if allow_remote and "deleted_remote" in (meta.reconcile.categories or []):
+        try:
+            anchor_ctx = await _load_anchor_context(db, meta)
+            (
+                remote_status,
+                remote_keys,
+                remote_row_uids,
+                remote_product_ids,
+            ) = await _resolve_remote_verification(db, unit_key, meta, anchor_ctx)
+            if (
+                meta.anchor_key_extract is not None
+                and meta.upstream_anchor_table
+                and remote_status == "completed"
+            ):
+                checked_pids = set(remote_product_ids)
+        except Exception:
+            logger.warning(
+                "Nightly unit remote API verify failed for %s, degrading to local reconcile",
+                unit_key,
+                exc_info=True,
+            )
+            remote_status = "degraded_local_only"
+            remote_keys = None
+            remote_row_uids = None
+            checked_pids = None
+
+    classified = await _classify_unit_rows(
+        db,
+        unit_key,
+        remote_keys=remote_keys,
+        remote_row_uids=remote_row_uids,
+        checked_product_ids=checked_pids,
+    )
+    now = utc_now_naive()
+    category_ids = classified["category_ids"]
+    total_cand = max(1, int(classified["total_candidates"]))
+    counts: dict[str, int] = {}
+    soft_deleted = 0
+    sampled_rows: list[dict[str, Any]] = []
+    partial_window_tripped = False
+
+    for cat in meta.reconcile.categories:
+        cat_ids = category_ids.get(cat) or []
+        if not cat_ids:
+            counts[cat] = 0
+            continue
+        if (
+            cat == "deleted_remote"
+            and len(cat_ids) > 1000
+            and (len(cat_ids) / total_cand) > 0.50
+        ):
+            partial_window_tripped = True
+            counts[cat] = 0
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_reconcile_logs (
+                        id, unit_key, action, category_counts, affected_rows, purged_rows,
+                        sampled_rows, sql_summary, operator_id, created_at
+                    ) VALUES (
+                        :id, :unit_key, 'manual_review_required', CAST(:counts AS jsonb),
+                        :affected, 0, '[]'::jsonb, :summary, 'auto_nightly', :now
+                    )
+                    """
+                ),
+                {
+                    "id": f"rec-{uuid.uuid4().hex[:24]}",
+                    "unit_key": unit_key,
+                    "counts": json.dumps({"deleted_remote": len(cat_ids)}, ensure_ascii=False),
+                    "affected": len(cat_ids),
+                    "summary": (
+                        f"全量底账切片保护：远端判删 {len(cat_ids)} 条（占比 {len(cat_ids) / total_cand:.1%} > 50%），"
+                        "疑似接口仅返回局部时间窗，已保护历史底账并跳过远端判删"
+                    ),
+                    "now": now,
+                },
+            )
+            continue
+
+        upd = await db.execute(
+            text(
+                """
+                UPDATE sync_ys_records
+                SET sync_status = :cat,
+                    is_frozen = false,
+                    frozen_at = NULL,
+                    last_reconciled_at = :now
+                WHERE unit_key = :unit_key
+                  AND id = ANY(:ids)
+                  AND COALESCE(sync_status, 'active') = 'active'
+                """
+            ),
+            {"cat": cat, "now": now, "unit_key": unit_key, "ids": cat_ids},
+        )
+        cnt = int(upd.rowcount or 0)
+        counts[cat] = cnt
+        soft_deleted += cnt
+        for sample in classified["categories"][cat][:_SAMPLE_LIMIT]:
+            s_copy = dict(sample)
+            s_copy["sync_status"] = cat
+            sampled_rows.append(s_copy)
+
+    # 夜间自动对账全部当场物理清理（purge_days=0，无需人工确认，源端保留底账）
+    del_res = await db.execute(
+        text(
+            """
+            DELETE FROM sync_ys_records
+            WHERE unit_key = :unit_key
+              AND is_mock = false
+              AND (
+                status = 'DELETED'
+                OR sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+              )
+            """
+        ),
+        {"unit_key": unit_key},
+    )
+    purged = int(del_res.rowcount or 0)
+
+    await db.execute(
+        text(
+            """
+            UPDATE sync_ys_watermarks
+            SET record_count = (
+                    SELECT COUNT(*) FROM sync_ys_records
+                    WHERE unit_key = :unit_key AND is_mock = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                ),
+                updated_at = :now
+            WHERE domain = :unit_key
+            """
+        ),
+        {"unit_key": unit_key, "now": now},
+    )
+
+    log_action = "auto_purge" if (purged > 0 or soft_deleted > 0) else "auto_clean_ok"
+    summary_parts = [f"冻结 {frozen_count} 条", f"远端复核={remote_status}"]
+    if soft_deleted > 0 or purged > 0:
+        cat_desc = "，".join(f"{k}:{v}" for k, v in counts.items() if v > 0) or "历史隔离池"
+        summary_parts.append(f"自动隔离 {soft_deleted} 条（{cat_desc}）并当场物理清理 {purged} 条")
+    else:
+        summary_parts.append("全表一致无异常")
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_reconcile_logs (
+                id, unit_key, action, category_counts, affected_rows, purged_rows,
+                sampled_rows, sql_summary, operator_id, created_at
+            ) VALUES (
+                :id, :unit_key, :action, CAST(:counts AS jsonb),
+                :affected, :purged, CAST(:samples AS jsonb),
+                :summary, 'auto_nightly', :now
+            )
+            """
+        ),
+        {
+            "id": f"rec-{uuid.uuid4().hex[:24]}",
+            "unit_key": unit_key,
+            "action": log_action,
+            "counts": json.dumps(counts, ensure_ascii=False),
+            "affected": soft_deleted,
+            "purged": purged,
+            "samples": json.dumps(sampled_rows[:60], ensure_ascii=False, default=str),
+            "summary": f"夜间同步后自动 API 对账清理：{'；'.join(summary_parts)}",
+            "now": now,
+        },
+    )
+    await db.commit()
+
+    from app.services.sync_service import invalidate_watermark_stats_cache
+
+    invalidate_watermark_stats_cache()
+    return {
+        "skipped": False,
+        "unit_key": unit_key,
+        "frozen_count": frozen_count,
+        "remote_status": remote_status,
+        "category_counts": counts,
+        "soft_deleted": soft_deleted,
+        "purged": purged,
+        "partial_window_tripped": partial_window_tripped,
+    }
+
+
 async def run_nightly_auto_reconcile(
     db: AsyncSession,
     *,
-    purge_days: int = 7,
-    max_auto_soft_delete_ratio: float = 0.30,
-    max_auto_soft_delete_rows: int = 500,
+    purge_days: int = 0,
+    max_auto_soft_delete_ratio: float = 0.50,
+    max_auto_soft_delete_rows: int = 1000000,
 ) -> dict[str, Any]:
-    """每晚 20:00 (CST) 后由 Worker 自动执行 1 次：
-    1) 对启用对账且规则完备的活表执行安全软删（超过熔断阈值则跳过并标记需人工复核）；
-    2) 自动物理清理所有已软删满 purge_days 天（默认 7 天）的记录；
-    3) 写入 sync_ys_reconcile_logs（operator_id='auto_nightly'）供次日晨报汇总。
+    """夜间（CST 18:00-08:00）全库收尾兜底对账：
+    对本夜尚未通过「同步一表 -> 对账一表」执行过的启用表按拓扑序补齐 API 对账与当场物理清理（purge_days=0），
+    并写入 '_nightly_summary' 完成哨兵供次日晨报展示。
     """
-    # table_registry via UNIT_API_CONFIG_MAP
-
+    _ = (purge_days, max_auto_soft_delete_ratio, max_auto_soft_delete_rows)
     now_utc = utc_now_naive()
-    now_cst = now_utc + timedelta(hours=8)
-    # 仅在北京时间 20:00-23:59 或次日 00:00-07:59 执行，且每个夜间周期仅跑一次
-    if 8 <= now_cst.hour < 20:
+    cycle_start_utc = _nightly_cycle_start_utc(now_utc)
+    if cycle_start_utc is None:
         return {"skipped": True, "reason": "outside_nightly_reconcile_window"}
 
-    cycle_start_cst = (
-        now_cst.replace(hour=20, minute=0, second=0, microsecond=0)
-        if now_cst.hour >= 20
-        else (now_cst - timedelta(days=1)).replace(hour=20, minute=0, second=0, microsecond=0)
-    )
-    cycle_start_utc = cycle_start_cst - timedelta(hours=8)
-
-    already_ran = (
-        await db.execute(
-            text(
-                """
-                SELECT COUNT(*)
-                FROM sync_ys_reconcile_logs
-                WHERE operator_id = 'auto_nightly'
-                  AND created_at >= :cycle_start
-                """
-            ),
-            {"cycle_start": cycle_start_utc},
+    done_keys = set(
+        (
+            await db.execute(
+                text(
+                    """
+                    SELECT DISTINCT unit_key
+                    FROM sync_ys_reconcile_logs
+                    WHERE operator_id = 'auto_nightly'
+                      AND created_at >= :cycle_start
+                    """
+                ),
+                {"cycle_start": cycle_start_utc},
+            )
         )
-    ).scalar() or 0
-    if int(already_ran) > 0:
+        .scalars()
+        .all()
+    )
+    if "_nightly_summary" in done_keys:
         return {"skipped": True, "reason": "already_ran_tonight"}
 
-    metas = [get_table_meta(k) for k in UNIT_API_CONFIG_MAP if get_table_meta(k).reconcile.enabled]
+    metas = sorted(
+        [get_table_meta(k) for k in UNIT_API_CONFIG_MAP if get_table_meta(k).reconcile.enabled],
+        key=lambda m: (_CATEGORY_RECONCILE_ORDER.get(m.sync_category, 5), m.unit_key),
+    )
     total_soft = 0
     total_purged = 0
     manual_review_units: list[str] = []
 
     for meta in metas:
         uk = meta.unit_key
+        if uk in done_keys:
+            continue
         try:
-            classified = await _classify_unit_rows(db, uk, remote_keys=None)
-            total_cand = max(0, int(classified["total_candidates"]))
-            anomalies = sum(len(classified["category_ids"][c]) for c in meta.reconcile.categories)
-            if anomalies > 0:
-                ratio = (anomalies / total_cand) if total_cand > 0 else 1.0
-                if anomalies > max_auto_soft_delete_rows or ratio > max_auto_soft_delete_ratio:
-                    manual_review_units.append(f"{meta.title}({uk}: {anomalies}条)")
-                    await db.execute(
-                        text(
-                            """
-                            INSERT INTO sync_ys_reconcile_logs (
-                                id, unit_key, action, category_counts, affected_rows, purged_rows,
-                                sampled_rows, sql_summary, operator_id, created_at
-                            ) VALUES (
-                                :id, :unit_key, 'manual_review_required', CAST(:counts AS jsonb),
-                                :affected, 0, '[]'::jsonb, :summary, 'auto_nightly', :now
-                            )
-                            """
-                        ),
-                        {
-                            "id": f"rec-{uuid.uuid4().hex[:24]}",
-                            "unit_key": uk,
-                            "counts": json.dumps(
-                                {c: len(classified["category_ids"][c]) for c in meta.reconcile.categories},
-                                ensure_ascii=False,
-                            ),
-                            "affected": anomalies,
-                            "summary": (
-                                f"安全熔断：待软删 {anomalies} 条（占比 {ratio:.1%}）超自动阈值，"
-                                "已跳过自动软删，请次日人工复核"
-                            ),
-                            "now": utc_now_naive(),
-                        },
-                    )
-                    await db.commit()
-                else:
-                    res_soft = await execute_reconcile(
-                        db,
-                        uk,
-                        mode="soft",
-                        categories=list(meta.reconcile.categories),
-                        remote_verify=False,
-                        operator_id="auto_nightly",
-                    )
-                    total_soft += int(res_soft.get("affected_rows") or 0)
-
-            # 无论是否有新异常，都检查并物理清理已软删满 purge_days 天的历史隔离记录
-            eff_days = max(1, int(meta.reconcile.purge_days_default or purge_days))
-            cutoff = utc_now_naive() - timedelta(days=eff_days)
-            del_res = await db.execute(
-                text(
-                    """
-                    DELETE FROM sync_ys_records
-                    WHERE unit_key = :unit_key
-                      AND (
-                        (
-                          sync_status IN ('orphan', 'deleted_remote', 'duplicate')
-                          AND last_reconciled_at IS NOT NULL
-                          AND last_reconciled_at <= :cutoff
-                        )
-                        OR (
-                          status = 'DELETED'
-                          AND synced_at <= :cutoff
-                        )
-                      )
-                    """
-                ),
-                {"unit_key": uk, "cutoff": cutoff},
-            )
-            purged = int(del_res.rowcount or 0)
-            if purged > 0:
-                total_purged += purged
-                await db.execute(
-                    text(
-                        """
-                        INSERT INTO sync_ys_reconcile_logs (
-                            id, unit_key, action, category_counts, affected_rows, purged_rows,
-                            sampled_rows, sql_summary, operator_id, created_at
-                        ) VALUES (
-                            :id, :unit_key, 'auto_purge', '{}'::jsonb,
-                            :purged, :purged, '[]'::jsonb, :summary, 'auto_nightly', :now
-                        )
-                        """
-                    ),
-                    {
-                        "id": f"rec-{uuid.uuid4().hex[:24]}",
-                        "unit_key": uk,
-                        "purged": purged,
-                        "summary": f"夜间自动物理清理：已软删满 {eff_days} 天记录 {purged} 条",
-                        "now": utc_now_naive(),
-                    },
-                )
-            await db.commit()
+            res = await run_unit_nightly_auto_reconcile(db, uk)
+            total_soft += int(res.get("soft_deleted") or 0)
+            total_purged += int(res.get("purged") or 0)
+            if res.get("partial_window_tripped"):
+                manual_review_units.append(f"{meta.title}({uk})")
         except Exception:
-            logger.warning("Nightly auto-reconcile failed for unit=%s", uk, exc_info=True)
+            logger.warning("Nightly sweep auto-reconcile failed for unit=%s", uk, exc_info=True)
             await db.rollback()
 
-    # 即使今晚 0 异常 0 清理，也写一条哨兵审计日志防止本夜重复扫描
-    if total_soft == 0 and total_purged == 0 and not manual_review_units:
-        await db.execute(
-            text(
-                """
-                INSERT INTO sync_ys_reconcile_logs (
-                    id, unit_key, action, category_counts, affected_rows, purged_rows,
-                    sampled_rows, sql_summary, operator_id, created_at
-                ) VALUES (
-                    :id, '_nightly_summary', 'auto_clean_ok', '{}'::jsonb,
-                    0, 0, '[]'::jsonb, '夜间 20:00 自动对账与 7 天清理巡检完成：全表健康，无需人工操作',
-                    'auto_nightly', :now
-                )
-                """
-            ),
-            {"id": f"rec-{uuid.uuid4().hex[:24]}", "now": utc_now_naive()},
+    # 汇总今夜全部单表 + 兜底自动对账战果，写入收尾哨兵防止本夜重复兜底扫描
+    agg = (
+        (
+            await db.execute(
+                text(
+                    """
+                    SELECT
+                        COALESCE(SUM(affected_rows), 0) AS soft_sum,
+                        COALESCE(SUM(purged_rows), 0) AS purged_sum,
+                        COUNT(DISTINCT unit_key) FILTER (WHERE unit_key <> '_nightly_summary') AS unit_cnt
+                    FROM sync_ys_reconcile_logs
+                    WHERE operator_id = 'auto_nightly'
+                      AND created_at >= :cycle_start
+                    """
+                ),
+                {"cycle_start": cycle_start_utc},
+            )
         )
-        await db.commit()
+        .mappings()
+        .one()
+    )
+    night_units = int(agg["unit_cnt"] or 0)
+    night_soft = int(agg["soft_sum"] or 0)
+    night_purged = int(agg["purged_sum"] or 0)
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_reconcile_logs (
+                id, unit_key, action, category_counts, affected_rows, purged_rows,
+                sampled_rows, sql_summary, operator_id, created_at
+            ) VALUES (
+                :id, '_nightly_summary', 'auto_clean_ok', '{}'::jsonb,
+                0, 0, '[]'::jsonb, :summary, 'auto_nightly', :now
+            )
+            """
+        ),
+        {
+            "id": f"rec-{uuid.uuid4().hex[:24]}",
+            "summary": (
+                f"夜间 18:00-08:00 逐表 API 自动对账清理收口：已核对 {night_units} 张表，"
+                f"自动隔离 {night_soft} 条、当场物理清理 {night_purged} 条（无需人工确认）"
+            ),
+            "now": utc_now_naive(),
+        },
+    )
+    await db.commit()
 
     return {
         "skipped": False,
         "total_soft_deleted": total_soft,
         "total_purged": total_purged,
+        "night_total_soft_deleted": night_soft,
+        "night_total_purged": night_purged,
         "manual_review_units": manual_review_units,
     }
 
@@ -1457,6 +1648,8 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
             auto_soft_24h += int(r["affected_rows"] or 0)
         elif act in ("purge", "auto_purge"):
             auto_purge_24h += int(r["purged_rows"] or 0)
+            if act == "auto_purge":
+                auto_soft_24h += int(r["affected_rows"] or 0)
         elif act == "manual_review_required":
             manual_review_alerts.append(f"{title_map.get(str(r['unit_key']), r['unit_key'])}：{r['sql_summary']}")
 
@@ -1533,7 +1726,7 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
             "nightly_reconcile_ran": nightly_reconcile_ran,
             "last_nightly_at": last_nightly_at,
             "last_nightly_summary": last_nightly_summary,
-            "auto_purge_grace_days": 7,
+            "auto_purge_grace_days": 0,
             "soft_deleted_rows": auto_soft_24h,
             "purged_rows": auto_purge_24h,
             "soft_pool_total": int(pool_row["soft_pool_total"] or 0),
@@ -1828,3 +2021,484 @@ async def list_reconcile_jobs(
         )
     ).mappings().all()
     return [_serialize_reconcile_job(r) for r in rows]
+
+
+# [YS_MIRROR_RECONCILE_V1_6_0] 白天差异一键批量对账清理工作台（避免逐表 34 次手工点击）
+async def _resolve_batch_target_units(
+    db: AsyncSession,
+    *,
+    scope: str,
+    unit_keys: list[str] | None,
+) -> list[TableSyncMeta]:
+    enabled_metas = {
+        k: get_table_meta(k)
+        for k in UNIT_API_CONFIG_MAP
+        if get_table_meta(k).reconcile.enabled
+    }
+    if scope == "selected":
+        wanted = [k for k in (unit_keys or []) if k in enabled_metas]
+        target_metas = [enabled_metas[k] for k in dict.fromkeys(wanted)]
+    elif scope == "all":
+        target_metas = list(enabled_metas.values())
+    else:
+        # scope == "diff_only"（白天默认）：仅挑选存在本地/远端行数差异、历史重复键或软删隔离待清的表
+        wm_diff_keys = set(
+            (
+                await db.execute(
+                    text(
+                        """
+                        SELECT w.domain
+                        FROM sync_ys_watermarks w
+                        LEFT JOIN sync_ys_unit_configs uc ON uc.id = w.domain
+                        WHERE uc.remote_total IS NOT NULL
+                          AND uc.remote_total <> w.record_count
+                        """
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        soft_pool_keys = set(
+            (
+                await db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT unit_key
+                        FROM sync_ys_records
+                        WHERE is_mock = false
+                          AND (
+                            status = 'DELETED'
+                            OR sync_status IN ('orphan', 'deleted_remote', 'duplicate')
+                          )
+                        """
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        dup_keys = set(
+            (
+                await db.execute(
+                    text(
+                        """
+                        SELECT unit_key
+                        FROM (
+                            SELECT unit_key, biz_key
+                            FROM sync_ys_records
+                            WHERE is_mock = false
+                              AND COALESCE(status, '') <> 'DELETED'
+                              AND COALESCE(sync_status, 'active') = 'active'
+                              AND biz_key IS NOT NULL
+                              AND biz_key <> ''
+                            GROUP BY unit_key, biz_key
+                            HAVING COUNT(*) > 1
+                        ) d
+                        GROUP BY unit_key
+                        """
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        cand_keys = (wm_diff_keys | soft_pool_keys | dup_keys) & set(enabled_metas)
+        target_metas = [enabled_metas[k] for k in cand_keys]
+
+    return sorted(
+        target_metas,
+        key=lambda m: (_CATEGORY_RECONCILE_ORDER.get(m.sync_category, 5), m.unit_key),
+    )
+
+
+async def _run_batch_reconcile_job_bg(
+    job_id: str,
+    *,
+    scope: str,
+    target_units: list[str],
+    job_type: str,
+    remote_verify: bool,
+    purge_days: int,
+    operator_id: str | None,
+) -> None:
+    from app.db.database import MainSessionLocal
+    from app.services.sync_service import invalidate_watermark_stats_cache
+    from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+    async with MainSessionLocal() as db:
+        try:
+            total = len(target_units)
+            if total == 0:
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    status_val="succeeded",
+                    progress_pct=100,
+                    progress_stage="当前无可对账差异表，全库口径一致",
+                    result_payload={
+                        "batch": True,
+                        "scope": scope,
+                        "job_type": job_type,
+                        "remote_verify": remote_verify,
+                        "total_units": 0,
+                        "anomaly_units_count": 0,
+                        "totals": {
+                            "orphan": 0,
+                            "deleted_remote": 0,
+                            "duplicate": 0,
+                            "total_anomalies": 0,
+                            "soft_deleted_total": 0,
+                            "would_freeze_count": 0,
+                            "affected_rows": 0,
+                            "purged_rows": 0,
+                        },
+                        "units": [],
+                        "message": "当前范围内所有表均无差异或待清理记录，无需操作。",
+                    },
+                    started_at=utc_now_naive(),
+                    finished_at=utc_now_naive(),
+                )
+                return
+
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="running",
+                progress_pct=8,
+                progress_stage=f"准备按拓扑序批量处理 {total} 张业务表...",
+                started_at=utc_now_naive(),
+            )
+
+            unit_items: list[dict[str, Any]] = []
+            tot_orphan = 0
+            tot_del_remote = 0
+            tot_dup = 0
+            tot_soft_pool = 0
+            tot_would_freeze = 0
+            tot_affected = 0
+            tot_purged = 0
+            anomaly_units_count = 0
+            any_mutated = False
+
+            for idx, uk in enumerate(target_units, start=1):
+                meta = get_table_meta(uk)
+                title = (meta.title or "").strip() or uk
+                base_pct = 8 + int(((idx - 1) / max(1, total)) * 84)
+                action_verb = (
+                    "预演扫描"
+                    if job_type == "preview"
+                    else ("软删隔离" if job_type == "soft" else "软删并物理清理")
+                )
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    progress_pct=base_pct,
+                    progress_stage=f"[{idx}/{total}] 正在{action_verb}：{title} ({uk})...",
+                )
+                try:
+                    if job_type == "preview":
+                        prev = await preview_reconcile(db, uk, remote_verify=remote_verify)
+                        c_orphan = int(prev["categories"]["orphan"]["count"] or 0)
+                        c_remote = int(prev["categories"]["deleted_remote"]["count"] or 0)
+                        c_dup = int(prev["categories"]["duplicate"]["count"] or 0)
+                        c_total = c_orphan + c_remote + c_dup
+                        c_pool = int(prev.get("soft_deleted_total") or 0)
+                        c_freeze = int(prev.get("would_freeze_count") or 0)
+                        tot_orphan += c_orphan
+                        tot_del_remote += c_remote
+                        tot_dup += c_dup
+                        tot_soft_pool += c_pool
+                        tot_would_freeze += c_freeze
+                        if c_total > 0 or c_pool > 0:
+                            anomaly_units_count += 1
+                        unit_items.append(
+                            {
+                                "unit_key": uk,
+                                "title": title,
+                                "sync_category": meta.sync_category,
+                                "active_rows": int(prev.get("total_active_rows") or 0),
+                                "orphan_count": c_orphan,
+                                "deleted_remote_count": c_remote,
+                                "duplicate_count": c_dup,
+                                "total_anomalies": c_total,
+                                "soft_deleted_total": c_pool,
+                                "would_freeze_count": c_freeze,
+                                "affected_rows": 0,
+                                "purged_rows": 0,
+                                "remote_status": str(
+                                    (prev.get("remote_check") or {}).get("status") or "skipped"
+                                ),
+                                "error": None,
+                            }
+                        )
+                    elif job_type == "soft":
+                        res_soft = await execute_reconcile(
+                            db,
+                            uk,
+                            mode="soft",
+                            remote_verify=remote_verify,
+                            operator_id=operator_id,
+                            refresh_wide_tables=False,
+                        )
+                        cc = res_soft.get("category_counts") or {}
+                        c_orphan = int(cc.get("orphan") or 0)
+                        c_remote = int(cc.get("deleted_remote") or 0)
+                        c_dup = int(cc.get("duplicate") or 0)
+                        aff = int(res_soft.get("affected_rows") or 0)
+                        tot_orphan += c_orphan
+                        tot_del_remote += c_remote
+                        tot_dup += c_dup
+                        tot_affected += aff
+                        if aff > 0:
+                            anomaly_units_count += 1
+                            any_mutated = True
+                        unit_items.append(
+                            {
+                                "unit_key": uk,
+                                "title": title,
+                                "sync_category": meta.sync_category,
+                                "active_rows": 0,
+                                "orphan_count": c_orphan,
+                                "deleted_remote_count": c_remote,
+                                "duplicate_count": c_dup,
+                                "total_anomalies": c_orphan + c_remote + c_dup,
+                                "soft_deleted_total": aff,
+                                "would_freeze_count": int(res_soft.get("frozen_count") or 0),
+                                "affected_rows": aff,
+                                "purged_rows": 0,
+                                "remote_status": str(
+                                    (res_soft.get("remote_check") or {}).get("status") or "skipped"
+                                ),
+                                "error": None,
+                            }
+                        )
+                    else:
+                        # job_type == "purge": 一键先软删隔离新异常、再立即按 purge_days(默认 0) 物理清理
+                        res_soft = await execute_reconcile(
+                            db,
+                            uk,
+                            mode="soft",
+                            remote_verify=remote_verify,
+                            operator_id=operator_id,
+                            refresh_wide_tables=False,
+                        )
+                        res_purge = await execute_reconcile(
+                            db,
+                            uk,
+                            mode="purge",
+                            purge_days=max(0, purge_days),
+                            remote_verify=False,
+                            operator_id=operator_id,
+                            refresh_wide_tables=False,
+                        )
+                        cc = res_soft.get("category_counts") or {}
+                        c_orphan = int(cc.get("orphan") or 0)
+                        c_remote = int(cc.get("deleted_remote") or 0)
+                        c_dup = int(cc.get("duplicate") or 0)
+                        aff = int(res_soft.get("affected_rows") or 0)
+                        prg = int(res_purge.get("purged_rows") or 0)
+                        tot_orphan += c_orphan
+                        tot_del_remote += c_remote
+                        tot_dup += c_dup
+                        tot_affected += aff
+                        tot_purged += prg
+                        if aff > 0 or prg > 0:
+                            anomaly_units_count += 1
+                            any_mutated = True
+                        unit_items.append(
+                            {
+                                "unit_key": uk,
+                                "title": title,
+                                "sync_category": meta.sync_category,
+                                "active_rows": 0,
+                                "orphan_count": c_orphan,
+                                "deleted_remote_count": c_remote,
+                                "duplicate_count": c_dup,
+                                "total_anomalies": c_orphan + c_remote + c_dup,
+                                "soft_deleted_total": 0,
+                                "would_freeze_count": int(res_soft.get("frozen_count") or 0),
+                                "affected_rows": aff,
+                                "purged_rows": prg,
+                                "remote_status": str(
+                                    (res_soft.get("remote_check") or {}).get("status") or "skipped"
+                                ),
+                                "error": None,
+                            }
+                        )
+                except Exception as unit_exc:
+                    await db.rollback()
+                    err_text = str(getattr(unit_exc, "detail", None) or unit_exc)[:300]
+                    logger.warning(
+                        "Batch reconcile unit %s failed: %s", uk, err_text, exc_info=True
+                    )
+                    unit_items.append(
+                        {
+                            "unit_key": uk,
+                            "title": title,
+                            "sync_category": meta.sync_category,
+                            "active_rows": 0,
+                            "orphan_count": 0,
+                            "deleted_remote_count": 0,
+                            "duplicate_count": 0,
+                            "total_anomalies": 0,
+                            "soft_deleted_total": 0,
+                            "would_freeze_count": 0,
+                            "affected_rows": 0,
+                            "purged_rows": 0,
+                            "remote_status": "error",
+                            "error": err_text,
+                        }
+                    )
+
+            if any_mutated:
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    progress_pct=95,
+                    progress_stage="正在统一刷新 4 张经营与物料统计宽表...",
+                )
+                try:
+                    await refresh_all_wide_tables(db)
+                except Exception:
+                    logger.warning("批量对账后联动刷新统计宽表失败", exc_info=True)
+                invalidate_watermark_stats_cache()
+
+            tot_anomalies = tot_orphan + tot_del_remote + tot_dup
+            if job_type == "preview":
+                msg = (
+                    f"批量预演完成：共扫描 {total} 张表，其中 {anomaly_units_count} 张表检出待处理项"
+                    f"（新增异常 {tot_anomalies} 条 + 已在隔离池 {tot_soft_pool} 条）。"
+                )
+            elif job_type == "soft":
+                msg = (
+                    f"批量软删隔离完成：共处理 {total} 张表，新增软删隔离 {tot_affected} 条，"
+                    "已 0 秒退出所有业务看板与统计宽表。"
+                )
+            else:
+                msg = (
+                    f"批量对账物理清理完成：共处理 {total} 张表，本次软删隔离 {tot_affected} 条、"
+                    f"彻底物理删除 {tot_purged} 条，统计宽表与水位计数已全部对齐。"
+                )
+
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="succeeded",
+                progress_pct=100,
+                progress_stage="批量执行完成",
+                result_payload={
+                    "batch": True,
+                    "scope": scope,
+                    "job_type": job_type,
+                    "remote_verify": remote_verify,
+                    "total_units": total,
+                    "anomaly_units_count": anomaly_units_count,
+                    "totals": {
+                        "orphan": tot_orphan,
+                        "deleted_remote": tot_del_remote,
+                        "duplicate": tot_dup,
+                        "total_anomalies": tot_anomalies,
+                        "soft_deleted_total": tot_soft_pool,
+                        "would_freeze_count": tot_would_freeze,
+                        "affected_rows": tot_affected,
+                        "purged_rows": tot_purged,
+                    },
+                    "units": unit_items,
+                    "message": msg,
+                },
+                finished_at=utc_now_naive(),
+            )
+        except Exception as exc:
+            logger.warning("Async batch reconcile job %s failed", job_id, exc_info=True)
+            await db.rollback()
+            err_msg = getattr(exc, "detail", None) or str(exc) or "批量异步对账任务执行失败"
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="failed",
+                progress_pct=100,
+                progress_stage="执行失败",
+                error_message=str(err_msg),
+                finished_at=utc_now_naive(),
+            )
+
+
+async def create_batch_reconcile_job(
+    db: AsyncSession,
+    *,
+    scope: str = "diff_only",
+    unit_keys: list[str] | None = None,
+    job_type: str = "preview",
+    remote_verify: bool = True,
+    purge_days: int = 0,
+    operator_id: str | None = None,
+) -> dict[str, Any]:
+    if scope not in ("diff_only", "all", "selected"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的批量对账范围: {scope}",
+        )
+    if job_type not in ("preview", "soft", "purge"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的批量对账类型: {job_type}",
+        )
+    if scope == "selected" and not unit_keys:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="选择『按勾选表对账』时请至少勾选 1 张业务表",
+        )
+
+    target_metas = await _resolve_batch_target_units(
+        db, scope=scope, unit_keys=unit_keys
+    )
+    target_keys = [m.unit_key for m in target_metas]
+
+    job_id = f"rjob-{uuid.uuid4().hex[:24]}"
+    now = utc_now_naive()
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_reconcile_jobs (
+                id, unit_key, job_type, status, remote_verify, purge_days,
+                operator_id, progress_pct, progress_stage, created_at
+            ) VALUES (
+                :id, '_batch', :job_type, 'queued', :remote_verify, :purge_days,
+                :operator_id, 5, :stage, :now
+            )
+            """
+        ),
+        {
+            "id": job_id,
+            "job_type": job_type,
+            "remote_verify": bool(remote_verify),
+            "purge_days": max(0, int(purge_days)),
+            "operator_id": operator_id,
+            "stage": f"已提交批量对账队列（共 {len(target_keys)} 张表）...",
+            "now": now,
+        },
+    )
+    await db.commit()
+
+    task = asyncio.create_task(
+        _run_batch_reconcile_job_bg(
+            job_id,
+            scope=scope,
+            target_units=target_keys,
+            job_type=job_type,
+            remote_verify=bool(remote_verify),
+            purge_days=max(0, int(purge_days)),
+            operator_id=operator_id,
+        )
+    )
+    _ACTIVE_RECONCILE_TASKS.add(task)
+    task.add_done_callback(_ACTIVE_RECONCILE_TASKS.discard)
+
+    row = (
+        await db.execute(
+            text("SELECT * FROM sync_ys_reconcile_jobs WHERE id = :id"),
+            {"id": job_id},
+        )
+    ).mappings().one()
+    return _serialize_reconcile_job(row)

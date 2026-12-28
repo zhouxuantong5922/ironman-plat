@@ -35,6 +35,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "#components/ui/card";
 import { Input } from "#components/ui/input";
 import { Skeleton } from "#components/ui/skeleton";
 import { StatusToneBadge } from "../gross-margin/StatusToneBadge";
+import { BatchReconcileDialog } from "./BatchReconcileDialog";
 import { DeletedRecordsDrawer } from "./DeletedRecordsDrawer";
 import { ReconcileDialog } from "./ReconcileDialog";
 
@@ -94,7 +95,7 @@ const CATEGORY_TOOLTIPS: Record<string, string> = {
   anchor:
     "【核心锚点表】顶层源头单据（如销售订单、采购订单、请购单）。\n校验：本地有效行数应与用友远端总数基本一致。\n处理：缺行时点「触发同步」或「切片补采」；本地多行（待对账）时点「一键对账清理」并勾选「调用远端API复核」。",
   anchor_driven:
-    "【锚点驱动表】依赖上游核心锚点（如 BOM 依赖销售订单）。\n校验：有效行 + 已隔离行 ≈ 远端全库总数即属健康。\n处理：系统会自动隔离无锚点历史孤单，无需反复全拉；若需清理隔离池，满 7 天每晚 20:00 自动物理清理。",
+    "【锚点驱动表】依赖上游核心锚点（如 BOM 依赖销售订单）。\n校验：有效行 + 已隔离行 ≈ 远端全库总数即属健康。\n处理：夜间 18:00–08:00 按『同步一表→对账清理一表』全自动 API 对账并当场物理清理（无需人工确认）；白天有差异可点顶部「一键批量对账」。",
   master_data:
     "【基础主数据】组织/物料/客户/供应商/仓库等字典表。\n校验：看最近同步时间是否在 24h 内。\n处理：超 24h 时点顶部「补同步超24h」或行内「触发同步」刷新全量快照。",
   ledger:
@@ -110,7 +111,7 @@ function buildDiffBadgeTooltip(wm: SyncWatermarkItem, diffState: string): string
       "【待对账：本地行数多于用友远端】",
       "原因：用友端已删除/作废部分单据，或存在历史重复行。",
       "如何校验：点击右侧「一键对账清理」，若本地无孤单/重复行，请务必勾选弹窗左上角「调用远端 API 复核『远端已删单』」后点「重新预演」。",
-      "如何处理：预演揪出异常后点「确认软删隔离」（或等待每晚 20:00 自动对账，软删满 7 天自动物理清理）。",
+      "如何处理：夜间 18:00–08:00 已开启『同步一表→自动 API 对账并当场物理清理一表』（免确认）；白天需立即排查时点击顶部「一键批量对账」即可跨表一键处理。",
     ].join("\n");
   }
   if (diffState === "missing") {
@@ -248,6 +249,7 @@ export function SyncWatermarksTab({
     title: string;
     purgeDaysDefault: number;
   } | null>(null);
+  const [batchReconcileOpen, setBatchReconcileOpen] = useState(false);
 
   const triggerMutation = useTriggerSyncMutation();
   const overnightQuery = useOvernightReportQuery();
@@ -312,6 +314,17 @@ export function SyncWatermarksTab({
   const totalDeletedCount = useMemo(
     () => allItems.reduce((acc, item) => acc + (item.deleted_count ?? 0), 0),
     [allItems],
+  );
+  const reconcilableCount = useMemo(
+    () => allItems.filter((item) => item.reconcile_enabled).length,
+    [allItems],
+  );
+  const selectedReconcilableDomains = useMemo(
+    () =>
+      Array.from(selectedDomains).filter((d) =>
+        allItems.some((item) => item.domain === d && item.reconcile_enabled),
+      ),
+    [allItems, selectedDomains],
   );
 
   const filtered = useMemo(() => {
@@ -934,7 +947,7 @@ export function SyncWatermarksTab({
                   {overnightReport.overnight.rows_written.toLocaleString("zh-CN")} 行
                   {overnightReport.reconcile_24h.last_nightly_summary
                     ? ` · 夜间巡检：${overnightReport.reconcile_24h.last_nightly_summary}`
-                    : " · 夜间自动对账：每晚 20:00 后自动运行（软删隔离立即退出统计，满 7 天自动物理清理）"}
+                    : " · 夜间自动对账：18:00-08:00 按『同步一表→自动 API 对账并当场物理清理一表』免人工确认运行"}
                 </div>
                 {overnightReport.freshness.stale_over_24h.length > 0 && (
                   <div>
@@ -997,8 +1010,8 @@ export function SyncWatermarksTab({
                 锚点驱动表（如 BOM）看「有效行 + 隔离行 ≈ 远端」即正常过滤；核心锚点表点「触发同步」或「切片补采」，扫全仍有口径差可点「确认首同步」。
               </div>
               <div>
-                <strong className="text-foreground">2. 待对账（点开无记录）：</strong>
-                顶层表多出行属「用友远端已删单」，勾选弹窗左上角<strong>「调用远端 API 复核」</strong>后点「重新预演」即可软删隔离，或等晚 20:00 自动对账。
+                <strong className="text-foreground">2. 待对账（夜间自动 / 白天批量）：</strong>
+                夜间 18:00–08:00 按「同步一表 → 自动 API 对账并物理清理一表」全自动闭环；白天出现差异请直接点击右侧工具栏<strong>「一键批量对账」</strong>一次扫描并清理多张表，无需逐表点击。
               </div>
               <div>
                 <strong className="text-foreground">3. 存货结存 [999] 无量有额：</strong>
@@ -1302,6 +1315,19 @@ export function SyncWatermarksTab({
             >
               <Layers className="size-3.5" />
               一键全同步 ({allItems.length})
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="border-amber-500 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-600 dark:bg-amber-950/40 dark:text-amber-200"
+              disabled={isBatchActive || reconcilableCount === 0}
+              title="白天差异一键批量对账与物理清理（夜间 18:00-08:00 已自动按『同步一表→对账清理一表』免确认闭环）"
+              onClick={() => setBatchReconcileOpen(true)}
+            >
+              <ShieldAlert className="size-3.5" />
+              {selectedReconcilableDomains.length > 0
+                ? `批量对账勾选 (${selectedReconcilableDomains.length})`
+                : "一键批量对账"}
             </Button>
             <Button
               size="sm"
@@ -1885,6 +1911,16 @@ export function SyncWatermarksTab({
         watermarks={allItems}
         initialUnitKey={deletedDrawerUnit}
         onClose={() => setDeletedDrawerOpen(false)}
+      />
+      <BatchReconcileDialog
+        open={batchReconcileOpen}
+        selectedDomains={selectedReconcilableDomains}
+        diffCount={diffCount}
+        reconcilableCount={reconcilableCount}
+        onClose={() => setBatchReconcileOpen(false)}
+        onChanged={() => {
+          void queryClient.invalidateQueries({ queryKey: ["sync"] });
+        }}
       />
       {reconcileTarget && (
         <ReconcileDialog
