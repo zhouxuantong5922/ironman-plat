@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.security import decode_access_token
 from app.db.database import get_main_db
+from app.services.rbac_menu_service import resolve_user_menu_access
 
 security = HTTPBearer(auto_error=False)
 
@@ -27,10 +28,12 @@ async def fetch_active_user_context(
                        u.username,
                        u.name,
                        u.job_number,
+                       u.primary_dept_id,
                        u.title,
                        u.is_active,
                        u.must_change_password,
-                       d.name AS dept_name
+                       d.name AS dept_name,
+                       d.dept_path
                 FROM sys_users u
                 LEFT JOIN sys_departments d ON d.id = u.primary_dept_id
                 WHERE u.id = :user_id
@@ -66,6 +69,21 @@ async def fetch_active_user_context(
 
     is_admin = any(r.lower() == "admin" for r in roles)
     auth_type = str(row["auth_type"])
+    primary_dept_id = str(row["primary_dept_id"]) if row["primary_dept_id"] else None
+    dept_path = str(row["dept_path"]) if row["dept_path"] else None
+    title = str(row["title"]) if row["title"] else None
+
+    allowed_menu_ids, effective_role_codes, has_custom_menu_override = (
+        await resolve_user_menu_access(
+            db,
+            user_id=str(row["id"]),
+            roles=roles,
+            primary_dept_id=primary_dept_id,
+            dept_path=dept_path,
+            title=title,
+            is_admin=is_admin,
+        )
+    )
 
     return {
         "id": str(row["id"]),
@@ -74,9 +92,14 @@ async def fetch_active_user_context(
         "auth_mode": auth_type,
         "username": str(row["username"]) if row["username"] else None,
         "name": str(row["name"]),
+        "primary_dept_id": primary_dept_id,
         "dept_name": str(row["dept_name"]) if row["dept_name"] else None,
-        "title": str(row["title"]) if row["title"] else None,
+        "dept_path": dept_path,
+        "title": title,
         "roles": roles,
+        "effective_role_codes": effective_role_codes,
+        "allowed_menu_ids": allowed_menu_ids,
+        "has_custom_menu_override": has_custom_menu_override,
         "is_admin": is_admin,
         "must_change_password": bool(row["must_change_password"]),
     }
@@ -110,8 +133,12 @@ async def get_current_user(
             "username": "dev-admin",
             "name": "Dev Admin",
             "dept_name": "数字化部（开发免登）",
+            "dept_path": "/企业根部门/行政人事部/数字化部",
             "title": "开发管理员",
             "roles": ["admin"],
+            "effective_role_codes": ["it_admin"],
+            "allowed_menu_ids": None,
+            "has_custom_menu_override": False,
             "is_admin": True,
             "must_change_password": False,
         }

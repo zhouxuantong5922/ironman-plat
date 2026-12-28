@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import {
   createContext,
   type ReactNode,
@@ -6,6 +7,7 @@ import {
   useMemo,
   useState,
 } from "react";
+import { fetchMenuPermissionsOverview } from "../api/rbac";
 import {
   type MenuItemSpec,
   ROLE_META,
@@ -45,13 +47,20 @@ const BACKEND_ROLE_TO_PERSPECTIVE: Readonly<
   it_admin: "it_admin",
   exec: "exec",
   executive: "exec",
-  purchase: "purchase",
   sales: "sales",
+  cs: "cs",
   project: "project",
-  mfg_qa: "mfg_qa",
+  eng_tech: "eng_tech",
+  rd_center: "rd_center",
+  purchase: "purchase",
+  warehouse: "warehouse",
+  mfg: "mfg",
+  qa: "qa",
   finance: "finance",
-  rd_eng: "rd_eng",
-  engineering: "rd_eng",
+  hr_admin: "hr_admin",
+  mfg_qa: "mfg",
+  rd_eng: "eng_tech",
+  engineering: "eng_tech",
 };
 
 function mapUserRolesToPerspectives(
@@ -117,14 +126,43 @@ export function PortalViewProvider({
   }, [user]);
 
   const assignedPerspectives = useMemo(
-    () => mapUserRolesToPerspectives(user?.roles),
-    [user?.roles],
+    () =>
+      mapUserRolesToPerspectives(
+        user?.effective_role_codes && user.effective_role_codes.length > 0
+          ? user.effective_role_codes
+          : user?.roles,
+      ),
+    [user?.effective_role_codes, user?.roles],
   );
 
-  // 管理员以当前选中的预览视角为准；普通员工取其被赋予的第 1 个业务角色作为主视角标签，同时合并全部被赋予角色的菜单可见权
+  const menuPermsQuery = useQuery({
+    queryKey: ["rbac", "menu-permissions"],
+    queryFn: fetchMenuPermissionsOverview,
+    enabled: Boolean(user),
+    staleTime: 30_000,
+  });
+
+  const liveRoleMenuSets = useMemo(() => {
+    const raw = menuPermsQuery.data?.role_menus;
+    if (!raw) return null;
+    const out: Partial<Record<RolePerspectiveKey, ReadonlySet<string>>> = {};
+    for (const [rk, list] of Object.entries(raw)) {
+      if (rk in ROLE_META && Array.isArray(list)) {
+        out[rk as RolePerspectiveKey] = new Set(list);
+      }
+    }
+    return out;
+  }, [menuPermsQuery.data]);
+
+  const userAllowedMenuSet = useMemo(() => {
+    if (!Array.isArray(user?.allowed_menu_ids)) return null;
+    return new Set(user.allowed_menu_ids);
+  }, [user?.allowed_menu_ids]);
+
+  // 管理员以当前选中的预览视角为准；普通员工取其被赋予（或按钉钉部门自动推断）的第 1 个业务角色作为工作台主标签
   const activeRole: RolePerspectiveKey = canSwitchRolePerspective
     ? previewRole
-    : (assignedPerspectives[0] ?? "rd_eng");
+    : (assignedPerspectives[0] ?? "hr_admin");
 
   const effectiveRoleKeys = useMemo<readonly RolePerspectiveKey[]>(() => {
     if (canSwitchRolePerspective) {
@@ -154,20 +192,28 @@ export function PortalViewProvider({
   const isItemVisible = useCallback(
     (item: MenuItemSpec): boolean => {
       if (canSwitchRolePerspective) {
-        if (!item.roles.includes(previewRole)) return false;
+        const dynamicSet = liveRoleMenuSets?.[previewRole];
+        if (dynamicSet) {
+          if (!dynamicSet.has(item.id)) return false;
+        } else if (!item.roles.includes(previewRole)) {
+          return false;
+        }
+      } else if (userAllowedMenuSet) {
+        // 后端已按「所属钉钉部门专属菜单 / 角色默认菜单 + 个人特批增减」计算好最终菜单集
+        if (!userAllowedMenuSet.has(item.id)) return false;
       } else if (assignedPerspectives.length === 0) {
-        // 仅拥有初始默认 member 角色、尚未分配具体业务域角色的新员工，仅开放门户首页与总图
-        if (item.route !== "/" && item.route !== "/blueprint") {
+        if (item.route !== "/") {
           return false;
         }
       } else {
-        const hasAnyRole = assignedPerspectives.some((rk) =>
-          item.roles.includes(rk),
-        );
+        const hasAnyRole = assignedPerspectives.some((rk) => {
+          const dynamicSet = liveRoleMenuSets?.[rk];
+          return dynamicSet ? dynamicSet.has(item.id) : item.roles.includes(rk);
+        });
         if (!hasAnyRole) return false;
       }
 
-      if (entryMode === "IM" && !item.imVisible && item.id !== "blueprint") {
+      if (entryMode === "IM" && !item.imVisible && item.id !== "role_home") {
         return false;
       }
       if (statusFilter === "P0") return item.priority === "P0";
@@ -181,7 +227,9 @@ export function PortalViewProvider({
     },
     [
       canSwitchRolePerspective,
+      liveRoleMenuSets,
       previewRole,
+      userAllowedMenuSet,
       assignedPerspectives,
       entryMode,
       statusFilter,

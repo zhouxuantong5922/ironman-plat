@@ -378,8 +378,8 @@ export const LIFECYCLE_STAGES: readonly LifecycleStageSpec[] = [
 export const ROLE_GUIDES: readonly RoleGuideSpec[] = [
   {
     id: "sales",
-    roleKeys: ["sales"],
-    name: "销售 / 项目经理",
+    roleKeys: ["sales", "cs"],
+    name: "销售 / 外贸 / 客服",
     dept: "营销中心",
     mission: "管好商机报价、合同立项、交付节点与里程碑回款，是项目唯一编号（Project_ID）的发起人。",
     upstream: "客户招标需求 + 财务回款/历史均价 + 历史中标方案库",
@@ -405,8 +405,8 @@ export const ROLE_GUIDES: readonly RoleGuideSpec[] = [
   },
   {
     id: "eng",
-    roleKeys: ["rd_eng"],
-    name: "技术 / 设计工程师",
+    roleKeys: ["eng_tech", "rd_center"],
+    name: "工程技术 / 研发工程师",
     dept: "工程技术中心",
     mission: "负责非标消防成套深化设计、标准出图、BOM 准确性把关与 ECN 变更受控发布。",
     upstream: "销售立项技术协议 + 用友物料主档/实时库存 + 3C 规范库",
@@ -436,8 +436,8 @@ export const ROLE_GUIDES: readonly RoleGuideSpec[] = [
   },
   {
     id: "pmc_purchase",
-    roleKeys: ["purchase"],
-    name: "计划员 (PMC) & 采购员",
+    roleKeys: ["purchase", "warehouse"],
+    name: "采购与仓储管理",
     dept: "计划物控 / 采购部",
     mission: "统筹预采冲抵、分层齐套监控、专料锁库采购与毛利红线管控，及时响应 ECN 变更止损。",
     upstream: "工程受控 BOM / ECN + 用友实时库存与历史成交价",
@@ -463,7 +463,7 @@ export const ROLE_GUIDES: readonly RoleGuideSpec[] = [
   },
   {
     id: "mfg_qa",
-    roleKeys: ["mfg_qa"],
+    roleKeys: ["mfg", "qa"],
     name: "成套车间 / 质检员",
     dept: "生产制造与质量管理部",
     mission: "严格按最新受控水印图纸组装、执行水压/双电源调试，守住 3C 证书与型检报告出厂 0 漏带底线。",
@@ -517,8 +517,8 @@ export const ROLE_GUIDES: readonly RoleGuideSpec[] = [
   },
   {
     id: "fin_exec",
-    roleKeys: ["finance", "exec", "it_admin"],
-    name: "财务 / 公司管理层 / IT",
+    roleKeys: ["finance", "exec", "it_admin", "hr_admin"],
+    name: "财务 / 公司管理层 / 综合职能",
     dept: "财务部 & 经营班子 & 数字化部",
     mission: "财务确保法定账务与中台项目毛利口径一致；管理层通过三张行动看板每日 5 分钟拍板纠偏；IT 保障底座稳定。",
     upstream: "用友法定账务 + 中台实时汇总的采购/补料/差旅/回款全量数据",

@@ -47,6 +47,8 @@ export default function HomePage() {
   const plannedRoleItems = roleItems.filter(
     (it) => it.status === "PLANNED" || it.status === "SANDBOX",
   );
+  const blueprintItem = ALL_MENU_ITEMS.find((it) => it.id === "blueprint");
+  const canSeeBlueprint = blueprintItem ? isItemVisible(blueprintItem) : false;
 
   return (
     <div className="flex flex-col gap-5">
@@ -56,20 +58,25 @@ export default function HomePage() {
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
               <UserCheck className="size-3.5" />
-              当前角色工作台：{roleMeta.label}（{roleMeta.count}）
+              当前钉钉部门工作台：{roleMeta.label}（{roleMeta.count}）
             </span>
             <Badge variant="secondary" data-size="sm">
-              已就绪 {liveRoleItems.length} 项 · 待建设(置灰){" "}
-              {plannedRoleItems.length} 项
+              已开放菜单 {liveRoleItems.length} 项
+              {plannedRoleItems.length > 0
+                ? ` · 待建设(置灰) ${plannedRoleItems.length} 项`
+                : ""}
             </Badge>
           </div>
           <h1 className="text-xl font-bold tracking-tight">
             {uiMode === "SIMPLE"
-              ? "今天我要干什么（本岗位快捷工作台）"
-              : "按用友 YS 业务域与部门角色赋权工作台"}
+              ? "今天我要干什么（本部门快捷工作台）"
+              : `${roleMeta.label} · 极简业务工作台`}
           </h1>
           <p className="text-[13px] leading-relaxed text-muted-foreground">
-            本岗位职责聚焦：{roleMeta.focus}。彩色卡片可直接进入业务工作台，灰色虚线卡片为已锁定菜单位置的待建设模块。
+            本部门职责聚焦：{roleMeta.focus}。
+            {plannedRoleItems.length > 0
+              ? "彩色卡片可直接进入业务工作台，灰色虚线卡片为待建设规划模块。"
+              : "仅展示与本部门职责直接对应的已上线核心菜单，保持清爽无干扰。"}
           </p>
         </div>
 
@@ -77,10 +84,12 @@ export default function HomePage() {
           <Button size="sm" variant="outline" render={<Link to="/help" />}>
             界面使用帮助
           </Button>
-          <Button size="sm" variant="outline" render={<Link to="/blueprint" />}>
-            <GitMerge className="size-3.5" />
-            协同中枢全景蓝图
-          </Button>
+          {canSeeBlueprint && (
+            <Button size="sm" variant="outline" render={<Link to="/blueprint" />}>
+              <GitMerge className="size-3.5" />
+              协同中枢全景蓝图
+            </Button>
+          )}
         </div>
 
         {/* 本岗位上下游协作与新人快速定位条 */}
