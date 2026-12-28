@@ -35,6 +35,7 @@ import EngineeringCadWorkbenchPage from "./pages/engineering/CadWorkbenchPage";
 import EngineeringIntakePage from "./pages/engineering/IntakePage";
 import EngineeringSelectionPocPage from "./pages/engineering/SelectionPocPage";
 import EngineeringSopItpPage from "./pages/engineering/SopItpPage";
+import EngineeringMaterialsPage from "./pages/engineering/MaterialsGovernancePage";
 import EngineeringStandardsPage from "./pages/engineering/StandardsPage";
 
 function RedirectPreservingSearch({ to }: { readonly to: string }) {
@@ -106,6 +107,7 @@ export default function App() {
                 <Route path="engineering/selection-poc" element={<EngineeringSelectionPocPage />} />
                 <Route path="engineering/cad" element={<EngineeringCadWorkbenchPage />} />
                 <Route path="engineering/bom-ecn" element={<MrpAuditPage />} />
+                <Route path="engineering/materials" element={<EngineeringMaterialsPage />} />
                 <Route path="engineering/sop-itp" element={<EngineeringSopItpPage />} />
                 <Route path="engineering/standards" element={<EngineeringStandardsPage />} />
 

@@ -49,12 +49,34 @@ async def _preserve_auth_directory_tables(request: pytest.FixtureRequest):
             .mappings()
             .all()
         ]
+        dept_menu_rows = [
+            dict(r)
+            for r in (
+                await db.execute(
+                    text("SELECT scope_key, scope_type, scope_label, menu_ids::text AS menu_ids_json, updated_by, updated_at FROM sys_dept_menu_configs ORDER BY scope_key ASC")
+                )
+            )
+            .mappings()
+            .all()
+        ]
+        user_menu_rows = [
+            dict(r)
+            for r in (
+                await db.execute(
+                    text("SELECT user_id, grant_menu_ids::text AS grant_json, revoke_menu_ids::text AS revoke_json, remark, updated_by, updated_at FROM sys_user_menu_overrides ORDER BY user_id ASC")
+                )
+            )
+            .mappings()
+            .all()
+        ]
 
     try:
         yield
     finally:
         await main_engine.dispose()
         async with MainSessionLocal() as db:
+            await db.execute(text("DELETE FROM sys_user_menu_overrides"))
+            await db.execute(text("DELETE FROM sys_dept_menu_configs"))
             await db.execute(text("DELETE FROM sys_user_roles"))
             await db.execute(text("DELETE FROM sys_users"))
             await db.execute(text("DELETE FROM sys_departments"))
@@ -111,6 +133,32 @@ async def _preserve_auth_directory_tables(request: pytest.FixtureRequest):
                         """
                     ),
                     role_rows,
+                )
+            if dept_menu_rows:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sys_dept_menu_configs (
+                            scope_key, scope_type, scope_label, menu_ids, updated_by, updated_at
+                        ) VALUES (
+                            :scope_key, :scope_type, :scope_label, CAST(:menu_ids_json AS jsonb), :updated_by, :updated_at
+                        )
+                        """
+                    ),
+                    dept_menu_rows,
+                )
+            if user_menu_rows:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sys_user_menu_overrides (
+                            user_id, grant_menu_ids, revoke_menu_ids, remark, updated_by, updated_at
+                        ) VALUES (
+                            :user_id, CAST(:grant_json AS jsonb), CAST(:revoke_json AS jsonb), :remark, :updated_by, :updated_at
+                        )
+                        """
+                    ),
+                    user_menu_rows,
                 )
             await db.commit()
 

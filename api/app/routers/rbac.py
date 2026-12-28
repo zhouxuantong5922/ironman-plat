@@ -12,136 +12,56 @@ from app.schemas.rbac import (
     BatchAssignRolesRequest,
     BatchAssignRolesResponse,
     DepartmentTreeItem,
+    MenuPermissionsOverviewResponse,
     RbacDepartmentsResponse,
     RbacSummaryStats,
     RbacUserItem,
     RbacUserListResponse,
     RoleCatalogResponse,
     RoleDefinitionItem,
+    UpdateScopeMenuPermissionsRequest,
+    UpdateScopeMenuPermissionsResponse,
+    UpdateUserMenuOverrideRequest,
     UpdateUserRolesRequest,
     UpdateUserRolesResponse,
     UpdateUserStatusRequest,
     UpdateUserStatusResponse,
+    UserMenuOverrideDetailResponse,
+)
+from app.services.rbac_menu_service import (
+    ALLOWED_ROLE_CODES,
+    CANONICAL_ROLE_CODES,
+    ROLE_DEFINITIONS,
+    ROLE_SORT_ORDER,
+    _parse_json_str_list,
+    get_menu_permissions_overview,
+    get_user_menu_override_detail,
+    infer_role_from_dept_and_title,
+    normalize_role_code,
+    reset_dept_menu_permissions,
+    reset_role_menu_permissions,
+    reset_user_menu_override,
+    upsert_dept_menu_permissions,
+    upsert_role_menu_permissions,
+    upsert_user_menu_override,
 )
 
 router = APIRouter(prefix="/api/auth/rbac", tags=["auth-rbac"])
-
-ROLE_DEFINITIONS: tuple[dict[str, Any], ...] = (
-    {
-        "code": "admin",
-        "name": "平台超级管理员",
-        "category": "system",
-        "sensitive_price_access": True,
-        "description": "最高管理权限：可管理钉钉通讯录同步、人员角色赋权、用友同步配置及全量 8 大业务域",
-    },
-    {
-        "code": "it_admin",
-        "name": "数字化部 / IT 架构师",
-        "category": "business",
-        "sensitive_price_access": True,
-        "description": "全域业务菜单可见：应用平台治理、同步监控、BOM 防呆规则、权限矩阵与 FDE 实验室",
-    },
-    {
-        "code": "exec",
-        "name": "董事办 / 总经办（管理层）",
-        "category": "business",
-        "sensitive_price_access": True,
-        "description": "跨部门经营驾驶舱、销售订单与回款、采购订单毛利、财务综合经营分析与异常穿透",
-    },
-    {
-        "code": "purchase",
-        "name": "采购部（含成本控制 & 仓储）",
-        "category": "business",
-        "sensitive_price_access": True,
-        "description": "MRP 净需求与项目毛利、订单毛利分析、BOM 数据门禁巡检与供应商比价协同",
-    },
-    {
-        "code": "finance",
-        "name": "财务部（含摩世勒财务）",
-        "category": "business",
-        "sensitive_price_access": True,
-        "description": "财务综合经营分析、订单毛利核算、销售订单回款与应收账款账龄催收协同",
-    },
-    {
-        "code": "sales",
-        "name": "营销 / 外贸 / 客服 / 摩世勒",
-        "category": "business",
-        "sensitive_price_access": False,
-        "description": "销售订单与回款看板、应收催收跟进与多渠道催款话术（自动隔离采购底价）",
-    },
-    {
-        "code": "project",
-        "name": "项目部 / 现场项目部",
-        "category": "business",
-        "sensitive_price_access": False,
-        "description": "项目进度跟踪、交付卡点预警与现场工程协同（自动隔离采购敏感底价）",
-    },
-    {
-        "code": "mfg_qa",
-        "name": "生产车间 / 质量管理部 QA+QC",
-        "category": "business",
-        "sensitive_price_access": False,
-        "description": "生产排程工单、缺料齐套、BOM 数据门禁防呆与 QA/QC 质量检验闭环",
-    },
-    {
-        "code": "rd_eng",
-        "name": "工程技术中心 / 研发中心",
-        "category": "business",
-        "sensitive_price_access": False,
-        "description": "BOM 数据门禁差异整改、工程图纸文控与技术知识库（自动隔离采购底价）",
-    },
-    {
-        "code": "member",
-        "name": "基础员工（默认待分配）",
-        "category": "system",
-        "sensitive_price_access": False,
-        "description": "钉钉新同步员工初始默认角色，仅可见门户公共首页，需按部门或个人分配业务角色",
-    },
-)
-
-ALLOWED_ROLE_CODES: frozenset[str] = frozenset(str(r["code"]) for r in ROLE_DEFINITIONS)
-ROLE_SORT_ORDER: dict[str, int] = {str(r["code"]): idx for idx, r in enumerate(ROLE_DEFINITIONS)}
-
-
-def infer_role_from_dept_and_title(dept_path: str | None, title: str | None = None) -> str | None:
-    """根据钉钉部门全路径与岗位名称智能推断推荐的业务域角色（不自动授予超级管理员 admin）。"""
-    path = (dept_path or "").strip()
-    job_title = (title or "").strip()
-    combined = f"{path} {job_title}"
-
-    if any(k in path for k in ("董事办", "总经办")) or any(
-        k in job_title for k in ("董事长", "总经理")
-    ):
-        return "exec"
-    if "数字化" in combined or "IT" in combined.upper().split():
-        return "it_admin"
-    if "财务" in combined or any(k in job_title for k in ("会计", "出纳")):
-        return "finance"
-    if any(k in path for k in ("采购", "仓储", "仓库")) or "采购" in job_title:
-        return "purchase"
-    if any(k in path for k in ("现场项目", "项目部")):
-        return "project"
-    if any(k in path for k in ("质量", "QA", "QC", "生产", "车间")):
-        return "mfg_qa"
-    if any(k in path for k in ("工程技术", "研发", "储能", "EPC", "工艺", "调试")):
-        return "rd_eng"
-    if any(k in path for k in ("营销", "销售", "外贸", "客服", "摩世勒")):
-        return "sales"
-    return None
 
 
 def _validate_and_normalize_roles(raw_roles: list[str]) -> list[str]:
     cleaned: list[str] = []
     seen: set[str] = set()
     for r in raw_roles:
-        code = str(r).strip().lower()
-        if not code:
+        raw_code = str(r).strip().lower()
+        if not raw_code:
             continue
-        if code not in ALLOWED_ROLE_CODES:
+        if raw_code not in ALLOWED_ROLE_CODES:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"不支持的角色编码 '{code}'，可选值：{', '.join(sorted(ALLOWED_ROLE_CODES))}",
+                detail=f"不支持的角色编码 '{raw_code}'，可选值：{', '.join(sorted(CANONICAL_ROLE_CODES))}",
             )
+        code = normalize_role_code(raw_code)
         if code not in seen:
             seen.add(code)
             cleaned.append(code)
@@ -150,7 +70,6 @@ def _validate_and_normalize_roles(raw_roles: list[str]) -> list[str]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="至少需要保留 1 个有效角色",
         )
-    # 若已分配具体业务/管理角色且同时带有初始占位 member，可保留用户显式选择或按标准顺序输出
     cleaned.sort(key=lambda c: ROLE_SORT_ORDER.get(c, 999))
     return cleaned
 
@@ -267,11 +186,29 @@ async def list_rbac_departments(
         )
     ).scalar_one()
 
-    # 计算包含子部门的累计在职人数（基于 dept_path 前缀）
+    # 计算包含子部门的累计在职人数（基于 dept_path 前缀）+ 钉钉部门专属菜单状态
+    dept_cfg_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT scope_key, menu_ids
+                FROM sys_dept_menu_configs
+                WHERE scope_type = 'dept'
+                """
+            )
+        )
+    ).mappings().all()
+    dept_cfg_map = {
+        str(r["scope_key"]).split("dept:", 1)[1]: len(_parse_json_str_list(r["menu_ids"]))
+        for r in dept_cfg_rows
+        if str(r["scope_key"]).startswith("dept:")
+    }
+
     raw_depts = [dict(r) for r in dept_rows]
     max_dept_sync = None
     items: list[DepartmentTreeItem] = []
     for d in raw_depts:
+        did = str(d["id"])
         path = str(d["dept_path"] or f"/{d['name']}")
         prefix = f"{path}/"
         total_active = int(d["direct_active_users"] or 0) + sum(
@@ -286,7 +223,7 @@ async def list_rbac_departments(
 
         items.append(
             DepartmentTreeItem(
-                id=str(d["id"]),
+                id=did,
                 dingtalk_dept_id=int(d["dingtalk_dept_id"]),
                 parent_id=str(d["parent_id"]) if d["parent_id"] else None,
                 name=str(d["name"]),
@@ -296,6 +233,8 @@ async def list_rbac_departments(
                 direct_active_users=int(d["direct_active_users"] or 0),
                 total_active_users=total_active,
                 inferred_role_code=infer_role_from_dept_and_title(path),
+                has_custom_menus=(did in dept_cfg_map),
+                custom_menu_count=dept_cfg_map.get(did),
                 synced_at=synced_iso,
             )
         )
@@ -466,6 +405,7 @@ async def list_rbac_users(
 
     user_ids = [str(r["id"]) for r in user_rows]
     roles_by_user: dict[str, list[str]] = {uid: [] for uid in user_ids}
+    overrides_by_user: dict[str, tuple[int, int]] = {}
     if user_ids:
         role_rows = (
             await db.execute(
@@ -482,15 +422,36 @@ async def list_rbac_users(
         for rr in role_rows:
             uid = str(rr["user_id"])
             if uid in roles_by_user:
-                roles_by_user[uid].append(str(rr["role_code"]))
+                roles_by_user[uid].append(normalize_role_code(str(rr["role_code"])))
+
+        ov_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT user_id, grant_menu_ids, revoke_menu_ids
+                    FROM sys_user_menu_overrides
+                    WHERE user_id = ANY(:user_ids)
+                    """
+                ),
+                {"user_ids": user_ids},
+            )
+        ).mappings().all()
+        for ov in ov_rows:
+            g_cnt = len(_parse_json_str_list(ov["grant_menu_ids"]))
+            r_cnt = len(_parse_json_str_list(ov["revoke_menu_ids"]))
+            if g_cnt > 0 or r_cnt > 0:
+                overrides_by_user[str(ov["user_id"])] = (g_cnt, r_cnt)
 
     items: list[RbacUserItem] = []
     for r in user_rows:
         uid = str(r["id"])
         u_roles = sorted(
-            roles_by_user.get(uid) or ["member"],
+            dict.fromkeys(roles_by_user.get(uid) or ["member"]),
             key=lambda c: ROLE_SORT_ORDER.get(c, 999),
         )
+        g_cnt, r_cnt = overrides_by_user.get(uid, (0, 0))
+        d_path = str(r["dept_path"]) if r["dept_path"] else None
+        u_title = str(r["title"]) if r["title"] else None
         items.append(
             RbacUserItem(
                 id=uid,
@@ -503,10 +464,14 @@ async def list_rbac_users(
                 mobile_masked=_mask_mobile(str(r["mobile"]) if r["mobile"] else None),
                 primary_dept_id=str(r["primary_dept_id"]) if r["primary_dept_id"] else None,
                 dept_name=str(r["dept_name"]) if r["dept_name"] else None,
-                dept_path=str(r["dept_path"]) if r["dept_path"] else None,
-                title=str(r["title"]) if r["title"] else None,
+                dept_path=d_path,
+                title=u_title,
                 is_active=bool(r["is_active"]),
                 roles=u_roles,
+                inferred_role_code=infer_role_from_dept_and_title(d_path, u_title),
+                has_menu_override=(g_cnt > 0 or r_cnt > 0),
+                grant_menu_count=g_cnt,
+                revoke_menu_count=r_cnt,
                 is_admin=("admin" in u_roles),
                 last_login_at=r["last_login_at"].isoformat() if r["last_login_at"] else None,
                 synced_at=r["synced_at"].isoformat() if r["synced_at"] else None,
@@ -808,3 +773,134 @@ async def update_user_active_status(
         is_active=payload.is_active,
         message=f"账号「{target['name']}」{state_label}",
     )
+
+
+@router.get(
+    "/menu-permissions",
+    response_model=MenuPermissionsOverviewResponse,
+    summary="获取 12+1 钉钉部门角色当前可见菜单与部门专属菜单覆盖配置",
+)
+async def get_rbac_menu_permissions(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> MenuPermissionsOverviewResponse:
+    overview = await get_menu_permissions_overview(db)
+    return MenuPermissionsOverviewResponse(**overview)
+
+
+@router.put(
+    "/menu-permissions/roles/{role_code}",
+    response_model=UpdateScopeMenuPermissionsResponse,
+    summary="保存指定钉钉部门角色的默认可见菜单集合（落库实时生效）",
+)
+async def save_role_menu_permissions(
+    role_code: str,
+    payload: UpdateScopeMenuPermissionsRequest,
+    operator: dict[str, Any] = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UpdateScopeMenuPermissionsResponse:
+    res = await upsert_role_menu_permissions(
+        db,
+        role_code=role_code,
+        menu_ids=payload.menu_ids,
+        operator_id=str(operator.get("sub") or "admin"),
+    )
+    return UpdateScopeMenuPermissionsResponse(**res)
+
+
+@router.delete(
+    "/menu-permissions/roles/{role_code}",
+    response_model=UpdateScopeMenuPermissionsResponse,
+    summary="将指定部门角色恢复为极简默认菜单基线",
+)
+async def delete_role_menu_permissions(
+    role_code: str,
+    _operator: dict[str, Any] = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UpdateScopeMenuPermissionsResponse:
+    res = await reset_role_menu_permissions(db, role_code=role_code)
+    return UpdateScopeMenuPermissionsResponse(**res)
+
+
+@router.put(
+    "/menu-permissions/departments/{dept_id}",
+    response_model=UpdateScopeMenuPermissionsResponse,
+    summary="按具体钉钉部门（含二级/三级子部门）单独配置默认可见菜单集合",
+)
+async def save_department_menu_permissions(
+    dept_id: str,
+    payload: UpdateScopeMenuPermissionsRequest,
+    operator: dict[str, Any] = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UpdateScopeMenuPermissionsResponse:
+    res = await upsert_dept_menu_permissions(
+        db,
+        dept_id=dept_id,
+        menu_ids=payload.menu_ids,
+        operator_id=str(operator.get("sub") or "admin"),
+    )
+    return UpdateScopeMenuPermissionsResponse(**res)
+
+
+@router.delete(
+    "/menu-permissions/departments/{dept_id}",
+    response_model=UpdateScopeMenuPermissionsResponse,
+    summary="清除具体钉钉部门的单独菜单配置，恢复继承部门角色默认菜单",
+)
+async def delete_department_menu_permissions(
+    dept_id: str,
+    _operator: dict[str, Any] = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UpdateScopeMenuPermissionsResponse:
+    res = await reset_dept_menu_permissions(db, dept_id=dept_id)
+    return UpdateScopeMenuPermissionsResponse(**res)
+
+
+@router.get(
+    "/users/{user_id}/menu-override",
+    response_model=UserMenuOverrideDetailResponse,
+    summary="查询指定员工的部门继承菜单与个人菜单特批明细",
+)
+async def get_single_user_menu_override(
+    user_id: str,
+    _operator: dict[str, Any] = Depends(require_roles("admin", "it_admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UserMenuOverrideDetailResponse:
+    detail = await get_user_menu_override_detail(db, user_id=user_id)
+    return UserMenuOverrideDetailResponse(**detail)
+
+
+@router.put(
+    "/users/{user_id}/menu-override",
+    response_model=UserMenuOverrideDetailResponse,
+    summary="为指定员工单独扩展或屏蔽菜单权限（不影响同部门其他人员，实时生效）",
+)
+async def save_single_user_menu_override(
+    user_id: str,
+    payload: UpdateUserMenuOverrideRequest,
+    operator: dict[str, Any] = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UserMenuOverrideDetailResponse:
+    detail = await upsert_user_menu_override(
+        db,
+        user_id=user_id,
+        grant_menu_ids=payload.grant_menu_ids,
+        revoke_menu_ids=payload.revoke_menu_ids,
+        remark=payload.remark,
+        operator_id=str(operator.get("sub") or "admin"),
+    )
+    return UserMenuOverrideDetailResponse(**detail)
+
+
+@router.delete(
+    "/users/{user_id}/menu-override",
+    response_model=UserMenuOverrideDetailResponse,
+    summary="清除指定员工的个人菜单特批，恢复纯部门默认菜单",
+)
+async def delete_single_user_menu_override(
+    user_id: str,
+    _operator: dict[str, Any] = Depends(require_roles("admin")),
+    db: AsyncSession = Depends(get_main_db),
+) -> UserMenuOverrideDetailResponse:
+    detail = await reset_user_menu_override(db, user_id=user_id)
+    return UserMenuOverrideDetailResponse(**detail)

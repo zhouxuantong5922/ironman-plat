@@ -34,6 +34,7 @@ from app.schemas.sync import (
     SyncBackfillJobListResponse,
     SyncBackfillJobResponse,
     SyncBackfillStartRequest,
+    SyncBatchReconcileJobCreateRequest,
     SyncConfirmBackfillResponse,
     SyncDeletedRecordsPurgePreviewRequest,
     SyncDeletedRecordsPurgePreviewResponse,
@@ -937,6 +938,28 @@ async def create_unit_reconcile_job(
     return SyncReconcileJobResponse(data=SyncReconcileJobItem(**item))
 
 
+@router.post(
+    "/reconcile/batch-jobs",
+    response_model=SyncReconcileJobResponse,
+    summary="[YS_MIRROR_RECONCILE_V1_6_0] 创建批量异步对账清理任务（白天差异表快速对账 / 全库一键对账清理）",
+)
+async def create_batch_reconcile_job_endpoint(
+    payload: SyncBatchReconcileJobCreateRequest,
+    db: AsyncSession = Depends(get_main_db),
+    user: dict = Depends(require_roles("admin")),
+) -> SyncReconcileJobResponse:
+    item = await reconcile_service.create_batch_reconcile_job(
+        db,
+        scope=payload.scope,
+        unit_keys=payload.unit_keys,
+        job_type=payload.job_type,
+        remote_verify=payload.remote_verify,
+        purge_days=payload.purge_days,
+        operator_id=str(user.get("sub") or "unknown"),
+    )
+    return SyncReconcileJobResponse(data=SyncReconcileJobItem(**item))
+
+
 @router.get(
     "/reconcile/jobs/{job_id}",
     response_model=SyncReconcileJobResponse,
@@ -1372,3 +1395,16 @@ async def trigger_audit_mirror_sync_endpoint(
         "running": True,
         "message": "已启动后台审计域同步（含现存量快照、远端已删脏数据清理、自动勾稽与 24h 新鲜度巡检），预计 1~3 分钟完成。",
     }
+
+
+@router.get(
+    "/capability-catalog",
+    summary="查询已实施模块数据收集程度与全部已开通 YonSuite API 能力对接台账",
+)
+async def get_capability_catalog_endpoint(
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> dict:
+    from app.services.sync_capability_catalog import get_capability_catalog
+
+    return await get_capability_catalog(db)

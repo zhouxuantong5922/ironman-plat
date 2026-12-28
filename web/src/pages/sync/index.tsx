@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   GitFork,
   History,
+  Layers,
   ListChecks,
   PauseCircle,
   PlayCircle,
@@ -43,9 +44,10 @@ import { SyncLogsTab } from "./SyncLogsTab";
 import { SyncRecordsTab } from "./SyncRecordsTab";
 import { SyncTopologyView } from "./SyncTopologyView";
 import { SyncAuditMirrorTab } from "./SyncAuditMirrorTab";
+import { SyncCapabilityCatalogTab } from "./SyncCapabilityCatalogTab";
 import { SyncWatermarksTab } from "./SyncWatermarksTab";
 
-type SyncTabKey = "overview" | "governance" | "records" | "strategy";
+type SyncTabKey = "overview" | "capabilities" | "governance" | "records" | "strategy";
 type GovernanceSubTab = "anomalies" | "audit_rules" | "topology";
 type StrategySubTab = "config" | "backfill" | "logs";
 
@@ -54,6 +56,10 @@ function parseTab(raw: string | null): SyncTabKey {
     case "overview":
     case "watermarks":
       return "overview";
+    case "capabilities":
+    case "modules":
+    case "apis":
+      return "capabilities";
     case "audit":
       return "governance";
     case "governance":
@@ -360,44 +366,76 @@ export default function SyncPage() {
         </Alert>
       )}
 
-      {/* 精简为 4 个职责清晰的顶层视图 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-        <div className="flex flex-wrap gap-1.5">
+      {/* 升级版高对比一级主导航栏（分段轨道 + 独立胶囊 + 计数徽章） */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-slate-100/90 p-1.5 shadow-xs">
+        <div
+          role="tablist"
+          aria-label="数据同步中心主导航"
+          className="flex flex-wrap items-center gap-1.5"
+        >
           {(
             [
               {
                 key: "overview",
-                label: `同步总览与血缘调度 (${statusData?.summary.unit_configs_count ?? 41})`,
+                label: "同步总览与血缘调度",
+                badge: String(statusData?.summary.unit_configs_count ?? 41),
                 icon: ListChecks,
               },
               {
+                key: "capabilities",
+                label: "模块覆盖与 API 能力",
+                badge: "17模块·45API",
+                icon: Layers,
+              },
+              {
                 key: "governance",
-                label: `异常、对账与拓扑 (${statusData?.summary.open_anomalies_count ?? 0})`,
+                label: "异常、对账与拓扑",
+                badge: String(statusData?.summary.open_anomalies_count ?? 0),
                 icon: GitFork,
               },
               {
                 key: "records",
-                label: `单据镜像与导出 (${(statusData?.summary.records_count ?? 0).toLocaleString("zh-CN")})`,
+                label: "单据镜像与导出",
+                badge: (statusData?.summary.records_count ?? 0).toLocaleString("zh-CN"),
                 icon: Database,
               },
               {
                 key: "strategy",
                 label: "双时段策略、回补与日志",
+                badge: null,
                 icon: Settings2,
               },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
+            const isActive = activeTab === tab.key;
             return (
-              <Button
+              <button
                 key={tab.key}
-                size="sm"
-                variant={activeTab === tab.key ? "default" : "ghost"}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
                 onClick={() => setTab(tab.key)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs transition-all ${
+                  isActive
+                    ? "bg-primary font-semibold text-primary-foreground shadow-sm ring-1 ring-primary/20"
+                    : "border border-slate-200/80 bg-white/90 font-medium text-slate-700 hover:border-primary/40 hover:bg-white hover:text-primary"
+                }`}
               >
-                <Icon className="size-3.5" aria-hidden />
-                {tab.label}
-              </Button>
+                <Icon className="size-3.5 shrink-0" aria-hidden />
+                <span>{tab.label}</span>
+                {tab.badge !== null && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                      isActive
+                        ? "bg-white/20 text-white"
+                        : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
             );
           })}
         </div>
@@ -430,31 +468,58 @@ export default function SyncPage() {
         />
       )}
 
+      {/* 视图 1.5：已实施模块覆盖度与全部已开通 API 能力 */}
+      {activeTab === "capabilities" && (
+        <SyncCapabilityCatalogTab
+          onOpenUnitRecords={(unitKey) => setTab("records", { unit: unitKey })}
+        />
+      )}
+
       {/* 视图 2：异常、对账与拓扑 */}
       {activeTab === "governance" && (
         <div className="space-y-3">
-          <div className="flex flex-wrap gap-1.5">
-            <Button
-              size="xs"
-              variant={govSubTab === "anomalies" ? "secondary" : "ghost"}
-              onClick={() => setGovSubTab("anomalies")}
-            >
-              异常台账与闭环 ({statusData?.summary.open_anomalies_count ?? 0})
-            </Button>
-            <Button
-              size="xs"
-              variant={govSubTab === "audit_rules" ? "secondary" : "ghost"}
-              onClick={() => setGovSubTab("audit_rules")}
-            >
-              业财自动勾稽 (ads_audit)
-            </Button>
-            <Button
-              size="xs"
-              variant={govSubTab === "topology" ? "secondary" : "ghost"}
-              onClick={() => setGovSubTab("topology")}
-            >
-              业财血缘拓扑视图
-            </Button>
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-blue-200/80 bg-blue-50/50 px-3 py-2">
+            <span className="text-[11px] font-semibold text-blue-800">
+              子视图切换：
+            </span>
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-md border border-slate-200 bg-slate-100/90 p-1">
+              <button
+                type="button"
+                onClick={() => setGovSubTab("anomalies")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs transition-all ${
+                  govSubTab === "anomalies"
+                    ? "bg-white font-semibold text-primary shadow-xs ring-1 ring-primary/25"
+                    : "font-medium text-slate-600 hover:bg-white/70 hover:text-slate-900"
+                }`}
+              >
+                <ShieldAlert className="size-3.5" />
+                异常台账与闭环 ({statusData?.summary.open_anomalies_count ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setGovSubTab("audit_rules")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs transition-all ${
+                  govSubTab === "audit_rules"
+                    ? "bg-white font-semibold text-primary shadow-xs ring-1 ring-primary/25"
+                    : "font-medium text-slate-600 hover:bg-white/70 hover:text-slate-900"
+                }`}
+              >
+                <ShieldCheck className="size-3.5" />
+                业财自动勾稽 (ads_audit)
+              </button>
+              <button
+                type="button"
+                onClick={() => setGovSubTab("topology")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs transition-all ${
+                  govSubTab === "topology"
+                    ? "bg-white font-semibold text-primary shadow-xs ring-1 ring-primary/25"
+                    : "font-medium text-slate-600 hover:bg-white/70 hover:text-slate-900"
+                }`}
+              >
+                <GitFork className="size-3.5" />
+                业财血缘拓扑视图
+              </button>
+            </div>
           </div>
           {govSubTab === "anomalies" ? (
             <SyncAnomaliesTab
@@ -494,31 +559,48 @@ export default function SyncPage() {
       {/* 视图 4：双时段策略、回补与日志 */}
       {activeTab === "strategy" && (
         <div className="space-y-3">
-          <div className="flex flex-wrap gap-1.5">
-            <Button
-              size="xs"
-              variant={strategySubTab === "config" ? "secondary" : "ghost"}
-              onClick={() => setStrategySubTab("config")}
-            >
-              <Settings2 className="size-3" />
-              双时段与单元配置
-            </Button>
-            <Button
-              size="xs"
-              variant={strategySubTab === "backfill" ? "secondary" : "ghost"}
-              onClick={() => setStrategySubTab("backfill")}
-            >
-              <History className="size-3" />
-              历史区间回补 ({statusData?.summary.backfill_jobs_count ?? 0})
-            </Button>
-            <Button
-              size="xs"
-              variant={strategySubTab === "logs" ? "secondary" : "ghost"}
-              onClick={() => setStrategySubTab("logs")}
-            >
-              <ScrollText className="size-3" />
-              同步运行日志
-            </Button>
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-blue-200/80 bg-blue-50/50 px-3 py-2">
+            <span className="text-[11px] font-semibold text-blue-800">
+              子视图切换：
+            </span>
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-md border border-slate-200 bg-slate-100/90 p-1">
+              <button
+                type="button"
+                onClick={() => setStrategySubTab("config")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs transition-all ${
+                  strategySubTab === "config"
+                    ? "bg-white font-semibold text-primary shadow-xs ring-1 ring-primary/25"
+                    : "font-medium text-slate-600 hover:bg-white/70 hover:text-slate-900"
+                }`}
+              >
+                <Settings2 className="size-3.5" />
+                双时段与单元配置
+              </button>
+              <button
+                type="button"
+                onClick={() => setStrategySubTab("backfill")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs transition-all ${
+                  strategySubTab === "backfill"
+                    ? "bg-white font-semibold text-primary shadow-xs ring-1 ring-primary/25"
+                    : "font-medium text-slate-600 hover:bg-white/70 hover:text-slate-900"
+                }`}
+              >
+                <History className="size-3.5" />
+                历史区间回补 ({statusData?.summary.backfill_jobs_count ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStrategySubTab("logs")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs transition-all ${
+                  strategySubTab === "logs"
+                    ? "bg-white font-semibold text-primary shadow-xs ring-1 ring-primary/25"
+                    : "font-medium text-slate-600 hover:bg-white/70 hover:text-slate-900"
+                }`}
+              >
+                <ScrollText className="size-3.5" />
+                同步运行日志
+              </button>
+            </div>
           </div>
           {strategySubTab === "config" && <SyncConfigTab />}
           {strategySubTab === "backfill" && <SyncBackfillTab statusData={statusData} />}

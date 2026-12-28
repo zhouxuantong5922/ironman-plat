@@ -8,6 +8,7 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   UserCheck,
   UserCog,
@@ -20,6 +21,7 @@ import {
   autoMapDepartmentRoles,
   batchAssignUserRoles,
   type DepartmentTreeItem,
+  fetchMenuPermissionsOverview,
   fetchRbacDepartments,
   fetchRbacRoles,
   fetchRbacUsers,
@@ -34,7 +36,9 @@ import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "#components/ui/card";
 import { Input } from "#components/ui/input";
+import { DeptMenuConfigDialog } from "./DeptMenuConfigDialog";
 import { RoleAssignDialog } from "./RoleAssignDialog";
+import { UserMenuOverrideDialog } from "./UserMenuOverrideDialog";
 
 function formatCstTime(iso: string | null): string {
   if (!iso) return "尚未同步";
@@ -85,6 +89,17 @@ export function DingTalkDirectoryTab() {
   >(null);
   const [dialogSubmitting, setDialogSubmitting] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
+  const [userMenuTarget, setUserMenuTarget] = useState<{
+    readonly id: string;
+    readonly name: string;
+  } | null>(null);
+  const [deptMenuTarget, setDeptMenuTarget] =
+    useState<DepartmentTreeItem | null>(null);
+
+  const menuPermsQuery = useQuery({
+    queryKey: ["rbac", "menu-permissions"],
+    queryFn: fetchMenuPermissionsOverview,
+  });
 
   const rolesQuery = useQuery({
     queryKey: ["rbac", "roles"],
@@ -154,11 +169,11 @@ export function DingTalkDirectoryTab() {
     }
   };
 
-  const handleAutoMapDeptRoles = async () => {
+  const handleAutoMapDeptRoles = async (onlyUnassigned = true) => {
     setAutoMapping(true);
     setActionBanner(null);
     try {
-      const res = await autoMapDepartmentRoles(true);
+      const res = await autoMapDepartmentRoles(onlyUnassigned);
       await invalidateRbacQueries();
       setActionBanner({
         tone: "success",
@@ -369,15 +384,24 @@ export function DingTalkDirectoryTab() {
                 size="xs"
                 variant="outline"
                 disabled={!canWrite || autoMapping}
-                onClick={() => void handleAutoMapDeptRoles()}
-                title="按钉钉部门名称自动为尚未分配业务角色的新员工绑定默认岗位角色（不覆盖已单独修改的人员）"
+                onClick={() => void handleAutoMapDeptRoles(true)}
+                title="按钉钉实际部门路径自动为尚未分配业务角色的新员工绑定 12 部门角色（不覆盖已单独修改的人员）"
               >
                 {autoMapping ? (
                   <Loader2 className="size-3.5 animate-spin" />
                 ) : (
                   <Sparkles className="size-3.5 text-amber-600" />
                 )}
-                按部门智能初始化
+                初始化待分配
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!canWrite || autoMapping}
+                onClick={() => void handleAutoMapDeptRoles(false)}
+                title="按钉钉实际部门路径（拆开采购/仓储、车间/质检、营销/客服、工程/研发、人事/数字化）全量重新对齐默认部门角色（保留超级管理员 admin）"
+              >
+                按钉钉部门重对齐
               </Button>
             </div>
           </CardContent>
@@ -473,7 +497,20 @@ export function DingTalkDirectoryTab() {
                   }`}
                   title={dept.dept_path}
                 >
-                  <span className="truncate">{dept.name}</span>
+                  <span className="flex min-w-0 items-center gap-1 truncate">
+                    <span className="truncate">{dept.name}</span>
+                    {dept.has_custom_menus && (
+                      <span
+                        className={`shrink-0 rounded px-1 py-0.2 text-[9px] font-medium ${
+                          active
+                            ? "bg-white/20 text-white"
+                            : "bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300"
+                        }`}
+                      >
+                        定制{dept.custom_menu_count ?? ""}
+                      </span>
+                    )}
+                  </span>
                   <span
                     className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
                       active
@@ -507,6 +544,17 @@ export function DingTalkDirectoryTab() {
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {canWrite && selectedDept && selectedDept.dingtalk_dept_id !== 1 && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    className="border-blue-300 bg-blue-50/70 text-blue-800 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200"
+                    onClick={() => setDeptMenuTarget(selectedDept)}
+                  >
+                    <SlidersHorizontal className="size-3.5" />
+                    配置「{selectedDept.name}」部门菜单
+                  </Button>
+                )}
                 {canWrite && selectedDept && (
                   <Button
                     size="xs"
@@ -775,7 +823,7 @@ export function DingTalkDirectoryTab() {
                               待分配业务角色 (member)
                             </span>
                           ) : (
-                            <div className="flex flex-wrap gap-1">
+                            <div className="flex flex-wrap items-center gap-1">
                               {u.roles.map((rc) => (
                                 <Badge
                                   key={rc}
@@ -787,6 +835,21 @@ export function DingTalkDirectoryTab() {
                                   {ROLE_SHORT_LABELS[rc] ?? rc}
                                 </Badge>
                               ))}
+                              {u.has_menu_override && (
+                                <Badge
+                                  variant="outline"
+                                  data-size="sm"
+                                  className="border-emerald-400 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                >
+                                  菜单特批
+                                  {u.grant_menu_count
+                                    ? ` +${u.grant_menu_count}`
+                                    : ""}
+                                  {u.revoke_menu_count
+                                    ? ` -${u.revoke_menu_count}`
+                                    : ""}
+                                </Badge>
+                              )}
                             </div>
                           )}
                         </td>
@@ -808,6 +871,27 @@ export function DingTalkDirectoryTab() {
                         <td className="whitespace-nowrap px-3 py-2.5 text-right">
                           {canWrite ? (
                             <div className="inline-flex items-center gap-1">
+                              {!u.is_admin && (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  className={
+                                    u.has_menu_override
+                                      ? "border-emerald-400 bg-emerald-50/70 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                      : ""
+                                  }
+                                  onClick={() =>
+                                    setUserMenuTarget({
+                                      id: u.id,
+                                      name: u.name,
+                                    })
+                                  }
+                                  title="针对该员工单独勾选扩展菜单或屏蔽某项部门默认菜单（不影响同部门其他人员）"
+                                >
+                                  <SlidersHorizontal className="size-3.5 text-emerald-600" />
+                                  菜单特批
+                                </Button>
+                              )}
                               <Button
                                 size="xs"
                                 variant="outline"
@@ -817,7 +901,7 @@ export function DingTalkDirectoryTab() {
                                 }}
                               >
                                 <UserCog className="size-3.5 text-blue-600" />
-                                单独赋权
+                                角色
                               </Button>
 
                               <Button
@@ -928,6 +1012,48 @@ export function DingTalkDirectoryTab() {
         submitting={dialogSubmitting}
         error={dialogError}
         onConfirm={(roles, mode) => void handleDialogConfirm(roles, mode)}
+      />
+
+      {/* 个人菜单特批弹窗 */}
+      <UserMenuOverrideDialog
+        open={userMenuTarget !== null}
+        userId={userMenuTarget?.id ?? null}
+        userName={userMenuTarget?.name ?? ""}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setUserMenuTarget(null);
+        }}
+        onSaved={(msg) => {
+          setActionBanner({ tone: "success", text: msg });
+          void invalidateRbacQueries();
+          if (userMenuTarget?.id === currentUser?.id) {
+            void refreshSession();
+          }
+        }}
+      />
+
+      {/* 指定钉钉部门专属菜单弹窗 */}
+      <DeptMenuConfigDialog
+        open={deptMenuTarget !== null}
+        dept={deptMenuTarget}
+        initialMenuIds={
+          deptMenuTarget
+            ? (menuPermsQuery.data?.dept_overrides.find(
+                (o) => o.dept_id === deptMenuTarget.id,
+              )?.menu_ids ??
+              (deptMenuTarget.inferred_role_code
+                ? menuPermsQuery.data?.role_menus[
+                    deptMenuTarget.inferred_role_code
+                  ]
+                : undefined) ?? ["role_home"])
+            : ["role_home"]
+        }
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setDeptMenuTarget(null);
+        }}
+        onSaved={(msg) => {
+          setActionBanner({ tone: "success", text: msg });
+          void invalidateRbacQueries();
+        }}
       />
     </div>
   );

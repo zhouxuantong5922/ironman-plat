@@ -253,7 +253,11 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
                 TerminalCondition(field="orderStatus", values=["CLOSED", "COMPLETED", "2", "3"]),
             ],
         ),
-        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+        ),
         display=DisplayMeta(
             group_label="L2 锚点执行单（生产执行）",
             dependency_hint="依赖销售订单与 BOM，驱动材料出库与产品入库",
@@ -275,7 +279,11 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
                 TerminalCondition(field="statusCode", values=["CLOSED", "ENDORDER", "CANCELLED"]),
             ],
         ),
-        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+        ),
         display=DisplayMeta(
             group_label="L2 锚点执行单（销售履约）",
             dependency_hint="依赖销售订单/发货单，影响订单毛利与收入确认",
@@ -297,7 +305,11 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
                 TerminalCondition(field="statusCode", values=["CLOSED", "ENDORDER", "CANCELLED"]),
             ],
         ),
-        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+        ),
         display=DisplayMeta(
             group_label="L2 锚点执行单（采购履约）",
             dependency_hint="依赖采购订单，影响 MRP 齐套、库存成本与采购结算",
@@ -319,7 +331,11 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
                 TerminalCondition(field="statusCode", values=["CLOSED", "ENDORDER", "CANCELLED"]),
             ],
         ),
-        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+        ),
         display=DisplayMeta(
             group_label="L2 锚点执行单（生产领料）",
             dependency_hint="依赖生产订单，直接决定订单实际材料成本与毛利准确性",
@@ -341,7 +357,11 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
                 TerminalCondition(field="verifyState", values=["2", "AUDITED"]),
             ],
         ),
-        reconcile=ReconcileRule(enabled=True, categories=["duplicate"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+        ),
         display=DisplayMeta(
             group_label="L3 财务核销账（资金回笼）",
             dependency_hint="影响驾驶舱应收逾期核销与经营回款现金流",
@@ -355,6 +375,13 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
         title="现存量快照",
         domain_group="scm",
         sync_category="anchor_driven",
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+            purge_days_default=7,
+            allow_purge=True,
+        ),
         display=DisplayMeta(
             group_label="L2 实时库存快照",
             dependency_hint="全量库存状态快照，影响 MRP 齐套计算与呆滞预警",

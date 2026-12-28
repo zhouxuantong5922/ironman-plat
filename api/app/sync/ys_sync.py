@@ -548,22 +548,22 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
         "style": "paged",
     },
     "audit_gl_balance": {
-        "path": "/iuap-api-gateway/yonbip/fi/ficloud/openapi/report/queryBalance",
+        "path": "/iuap-api-gateway/yonbip/fi/ficloud/api/querySubjectBalance",
         "style": "dedicated_audit_ods",
         "ods_table": "ods_ys.gl_subject_balance",
     },
     "audit_inv_posting": {
-        "path": "/iuap-api-gateway/yonbip/EFI/fieia/queryEventStatus",
+        "path": "/iuap-api-gateway/yonbip/FCC/yonbip-fi-eia/eia/skills/fi/event/queryPostStatus",
         "style": "dedicated_audit_ods",
         "ods_table": "ods_ys.inv_event_posting_status",
     },
     "audit_fa_card": {
-        "path": "/iuap-api-gateway/yonbip/fi/fa/fixedasset/list",
+        "path": "/iuap-api-gateway/yonbip/EFI/famain/list",
         "style": "dedicated_audit_ods",
         "ods_table": "ods_ys.fa_card",
     },
     "audit_fa_depreciation": {
-        "path": "/iuap-api-gateway/yonbip/fi/fa/depreciation/list",
+        "path": "/iuap-api-gateway/yonbip/EFI/depreciationRecord/list",
         "style": "dedicated_audit_ods",
         "ods_table": "ods_ys.fa_depreciation",
     },
@@ -573,7 +573,7 @@ UNIT_API_CONFIG_MAP: dict[str, dict[str, Any]] = {
         "ods_table": "ods_ys.ar_writeoff_event",
     },
     "audit_prj_register": {
-        "path": "/iuap-api-gateway/yonbip/digitalModel/project/list",
+        "path": "/iuap-api-gateway/yonbip/pm/api/projectregistry/queryProjectRegistryByCondition",
         "style": "dedicated_audit_ods",
         "ods_table": "ods_ys.prj_register",
     },

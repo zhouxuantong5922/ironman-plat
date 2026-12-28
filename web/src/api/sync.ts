@@ -1928,6 +1928,66 @@ export async function listUnitReconcileJobsApi(
   return body.data;
 }
 
+export type SyncBatchReconcileScope = "diff_only" | "all" | "selected";
+
+export interface SyncBatchReconcileJobCreateRequest {
+  readonly scope?: SyncBatchReconcileScope;
+  readonly unit_keys?: readonly string[];
+  readonly job_type?: "preview" | "soft" | "purge";
+  readonly remote_verify?: boolean;
+  readonly purge_days?: number;
+}
+
+export interface SyncBatchReconcileUnitResult {
+  readonly unit_key: string;
+  readonly title: string;
+  readonly sync_category: string;
+  readonly active_rows: number;
+  readonly orphan_count: number;
+  readonly deleted_remote_count: number;
+  readonly duplicate_count: number;
+  readonly total_anomalies: number;
+  readonly soft_deleted_total: number;
+  readonly would_freeze_count: number;
+  readonly affected_rows: number;
+  readonly purged_rows: number;
+  readonly remote_status: string;
+  readonly error?: string | null;
+}
+
+export interface SyncBatchReconcileResultPayload {
+  readonly batch: boolean;
+  readonly scope: SyncBatchReconcileScope;
+  readonly job_type: "preview" | "soft" | "purge";
+  readonly remote_verify: boolean;
+  readonly total_units: number;
+  readonly anomaly_units_count: number;
+  readonly totals: {
+    readonly orphan: number;
+    readonly deleted_remote: number;
+    readonly duplicate: number;
+    readonly total_anomalies: number;
+    readonly soft_deleted_total: number;
+    readonly would_freeze_count: number;
+    readonly affected_rows: number;
+    readonly purged_rows: number;
+  };
+  readonly units: readonly SyncBatchReconcileUnitResult[];
+  readonly message: string;
+}
+
+export async function createBatchReconcileJobApi(
+  payload: SyncBatchReconcileJobCreateRequest,
+): Promise<SyncReconcileJobItem> {
+  const res = await authFetch("/api/sync/reconcile/batch-jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await parseJsonOrThrow<{ data: SyncReconcileJobItem }>(res);
+  return body.data;
+}
+
 
 export interface AuditMirrorOdsItem {
   readonly name: string;
@@ -1991,4 +2051,86 @@ export async function triggerAuditMirrorSyncApi(): Promise<{
     method: "POST",
   });
   return parseJsonOrThrow(res);
+}
+
+
+export interface CapabilityModuleUnitItem {
+  readonly unit_key: string;
+  readonly title: string;
+  readonly record_count: number;
+  readonly status: string;
+  readonly last_synced_at: string | null;
+  readonly is_fresh_24h: boolean;
+}
+
+export interface CapabilityModuleItem {
+  readonly module_id: string;
+  readonly module_group: string;
+  readonly module_name: string;
+  readonly is_word_module: boolean;
+  readonly coverage_level: "full" | "partial" | "derived" | "not_started";
+  readonly coverage_pct: number;
+  readonly unit_count: number;
+  readonly fresh_unit_count: number;
+  readonly total_rows: number;
+  readonly last_synced_at: string | null;
+  readonly capability_summary: string;
+  readonly gap_note: string;
+  readonly units: readonly CapabilityModuleUnitItem[];
+}
+
+export interface CapabilityApiItem {
+  readonly seq: number;
+  readonly api_code: string;
+  readonly api_name: string;
+  readonly module_group: string;
+  readonly module_name: string;
+  readonly method: string;
+  readonly path: string;
+  readonly capability: string;
+  readonly access_mode: string;
+  readonly integration_status:
+    | "connected_standard"
+    | "connected_audit_ods"
+    | "opened_pending";
+  readonly unit_key: string | null;
+  readonly storage_table: string;
+  readonly source_batch: string;
+  readonly record_count: number;
+  readonly watermark_status: string;
+  readonly last_synced_at: string | null;
+  readonly is_fresh_24h: boolean;
+}
+
+export interface CapabilityCatalogResponse {
+  readonly summary: {
+    readonly implemented_groups: number;
+    readonly implemented_modules: number;
+    readonly full_modules: number;
+    readonly partial_modules: number;
+    readonly derived_modules: number;
+    readonly not_started_modules: number;
+    readonly avg_module_coverage_pct: number;
+    readonly total_opened_apis: number;
+    readonly connected_apis: number;
+    readonly pending_apis: number;
+    readonly apilist_excel_total: number;
+    readonly apilist_excel_connected: number;
+    readonly total_mirrored_rows: number;
+  };
+  readonly modules: readonly CapabilityModuleItem[];
+  readonly apis: readonly CapabilityApiItem[];
+}
+
+export async function fetchCapabilityCatalogApi(): Promise<CapabilityCatalogResponse> {
+  const res = await authFetch("/api/sync/capability-catalog");
+  return parseJsonOrThrow<CapabilityCatalogResponse>(res);
+}
+
+export function useCapabilityCatalogQuery() {
+  return useQuery({
+    queryKey: ["sync", "capability-catalog"],
+    queryFn: fetchCapabilityCatalogApi,
+    refetchInterval: 30_000,
+  });
 }

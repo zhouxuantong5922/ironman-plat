@@ -47,6 +47,14 @@ class DepartmentTreeItem(BaseModel):
         default=None,
         description="按部门路径智能推荐的默认业务角色编码",
     )
+    has_custom_menus: bool = Field(
+        default=False,
+        description="该钉钉部门是否已单独保存自定义可见菜单",
+    )
+    custom_menu_count: int | None = Field(
+        default=None,
+        description="该钉钉部门单独配置的可见菜单项数",
+    )
     synced_at: str | None = None
 
 
@@ -70,6 +78,10 @@ class RbacUserItem(BaseModel):
     title: str | None = None
     is_active: bool
     roles: list[str] = Field(default_factory=list)
+    inferred_role_code: str | None = None
+    has_menu_override: bool = False
+    grant_menu_count: int = 0
+    revoke_menu_count: int = 0
     is_admin: bool = False
     last_login_at: str | None = None
     synced_at: str | None = None
@@ -86,7 +98,7 @@ class UpdateUserRolesRequest(BaseModel):
     roles: list[str] = Field(
         ...,
         min_length=1,
-        max_length=12,
+        max_length=16,
         description="赋予该人员的角色编码集合（至少保留 1 个角色）",
     )
 
@@ -119,7 +131,7 @@ class BatchAssignRolesRequest(BaseModel):
     roles: list[str] = Field(
         ...,
         min_length=1,
-        max_length=12,
+        max_length=16,
         description="要赋予的角色编码集合",
     )
     mode: Literal["add", "replace"] = Field(
@@ -159,3 +171,67 @@ class UpdateUserStatusResponse(BaseModel):
     user_id: str
     is_active: bool
     message: str
+
+
+class DeptMenuOverrideItem(BaseModel):
+    dept_id: str
+    dept_name: str
+    dept_path: str
+    menu_ids: list[str] = Field(default_factory=list)
+    updated_by: str | None = None
+    updated_at: str | None = None
+
+
+class MenuPermissionsOverviewResponse(BaseModel):
+    role_menus: dict[str, list[str]]
+    default_role_menus: dict[str, list[str]]
+    customized_roles: list[str] = Field(default_factory=list)
+    dept_overrides: list[DeptMenuOverrideItem] = Field(default_factory=list)
+
+
+class UpdateScopeMenuPermissionsRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    menu_ids: list[str] = Field(
+        default_factory=list,
+        alias="menuIds",
+        description="允许可见的菜单 ID 列表（系统自动保底保留 role_home 首页）",
+    )
+
+
+class UpdateScopeMenuPermissionsResponse(BaseModel):
+    scope_key: str
+    menu_ids: list[str] = Field(default_factory=list)
+    is_customized: bool
+    message: str
+
+
+class UserMenuOverrideDetailResponse(BaseModel):
+    user_id: str
+    user_name: str
+    dept_name: str | None = None
+    dept_path: str | None = None
+    roles: list[str] = Field(default_factory=list)
+    effective_role_codes: list[str] = Field(default_factory=list)
+    base_menu_ids: list[str] = Field(default_factory=list)
+    grant_menu_ids: list[str] = Field(default_factory=list)
+    revoke_menu_ids: list[str] = Field(default_factory=list)
+    effective_menu_ids: list[str] = Field(default_factory=list)
+    remark: str = ""
+    updated_at: str | None = None
+
+
+class UpdateUserMenuOverrideRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    grant_menu_ids: list[str] = Field(
+        default_factory=list,
+        alias="grantMenuIds",
+        description="针对该员工单独额外开放的菜单 ID 列表",
+    )
+    revoke_menu_ids: list[str] = Field(
+        default_factory=list,
+        alias="revokeMenuIds",
+        description="针对该员工从部门默认菜单中单独屏蔽的菜单 ID 列表",
+    )
+    remark: str = Field(default="", max_length=500, description="特批备注说明")

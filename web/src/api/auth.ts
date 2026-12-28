@@ -7,9 +7,14 @@ export interface AuthUserInfo {
   readonly auth_mode: "dev_bypass" | "dingtalk" | "local";
   readonly username: string | null;
   readonly name: string;
+  readonly primary_dept_id?: string | null;
   readonly dept_name: string | null;
+  readonly dept_path?: string | null;
   readonly title: string | null;
   readonly roles: readonly string[];
+  readonly effective_role_codes?: readonly string[];
+  readonly allowed_menu_ids?: readonly string[] | null;
+  readonly has_custom_menu_override?: boolean;
   readonly is_admin: boolean;
   readonly must_change_password: boolean;
 }

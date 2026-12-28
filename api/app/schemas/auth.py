@@ -12,9 +12,14 @@ class AuthUserInfo(BaseModel):
     auth_mode: Literal["dev_bypass", "dingtalk", "local"] = "dingtalk"
     username: str | None = None
     name: str
+    primary_dept_id: str | None = None
     dept_name: str | None = None
+    dept_path: str | None = None
     title: str | None = None
     roles: list[str] = Field(default_factory=list)
+    effective_role_codes: list[str] = Field(default_factory=list)
+    allowed_menu_ids: list[str] | None = None
+    has_custom_menu_override: bool = False
     is_admin: bool = False
     must_change_password: bool = False
 

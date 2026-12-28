@@ -127,8 +127,8 @@ export default function AppLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [collapsedDomains, setCollapsedDomains] = useState<
-    Record<string, boolean>
-  >(() => Object.fromEntries(MENU_DOMAINS.map((d) => [d.id, true])));
+    Record<string, boolean | undefined>
+  >({});
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [dtSyncing, setDtSyncing] = useState(false);
   const [dtSyncHint, setDtSyncHint] = useState<string | null>(null);
@@ -162,10 +162,10 @@ export default function AppLayout() {
     }
   };
 
-  const toggleDomain = (domainId: string) => {
+  const toggleDomain = (domainId: string, defaultCollapsed: boolean) => {
     setCollapsedDomains((prev) => ({
       ...prev,
-      [domainId]: !prev[domainId],
+      [domainId]: !(prev[domainId] ?? defaultCollapsed),
     }));
   };
 
@@ -237,51 +237,54 @@ export default function AppLayout() {
             </button>
           </div>
 
-          {/* 角色可见计数 + 状态筛选胶囊 */}
+          {/* 角色可见计数 + 状态筛选胶囊（普通极简部门自动隐藏待建设筛选干扰） */}
           <div className="space-y-2 border-b border-slate-100 bg-slate-50/80 px-3 py-2.5 dark:border-border dark:bg-muted/20">
             <div className="flex items-center justify-between px-0.5 text-xs text-slate-600 dark:text-muted-foreground">
-              <span>当前角色可见菜单</span>
+              <span>当前部门可见菜单</span>
               <span className="font-bold text-blue-700 dark:text-blue-400">
                 {visibleCount} 项
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {FILTER_PILLS.map((pill) => {
-                const active = statusFilter === pill.key;
-                return (
-                  <button
-                    key={pill.key}
-                    type="button"
-                    onClick={() => setStatusFilter(pill.key)}
-                    className={`rounded-md px-2 py-1.5 text-xs font-medium transition ${
-                      active
-                        ? "bg-blue-600 text-white shadow-2xs"
-                        : pill.key === "P0"
-                          ? "border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300"
-                          : pill.key === "PLANNED"
-                            ? "border border-slate-200 bg-slate-100 text-slate-500 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-400"
-                            : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-border dark:bg-background dark:text-muted-foreground"
-                    }`}
-                  >
-                    {pill.label}
-                  </button>
-                );
-              })}
-            </div>
+            {(role === "it_admin" || statusFilter !== "ALL") && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {FILTER_PILLS.map((pill) => {
+                  const active = statusFilter === pill.key;
+                  return (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      onClick={() => setStatusFilter(pill.key)}
+                      className={`rounded-md px-2 py-1.5 text-xs font-medium transition ${
+                        active
+                          ? "bg-blue-600 text-white shadow-2xs"
+                          : pill.key === "P0"
+                            ? "border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300"
+                            : pill.key === "PLANNED"
+                              ? "border border-slate-200 bg-slate-100 text-slate-500 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-400"
+                              : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-border dark:bg-background dark:text-muted-foreground"
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {/* 分域导航树（待建设明确置灰） */}
+          {/* 分域导航树（精简部门默认自动展开，数字化部全量树默认折叠） */}
           <nav
             aria-label="按用友 YS 业务域分组导航"
             className="flex-1 space-y-2 overflow-y-auto px-2.5 py-3"
           >
             {visibleDomains.map((dom) => {
-              const isCollapsed = !!collapsedDomains[dom.id];
+              const defaultCollapsed = visibleCount > 14;
+              const isCollapsed = collapsedDomains[dom.id] ?? defaultCollapsed;
               return (
                 <div key={dom.id} className="space-y-0.5">
                   <button
                     type="button"
-                    onClick={() => toggleDomain(dom.id)}
+                    onClick={() => toggleDomain(dom.id, defaultCollapsed)}
                     className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-slate-50 dark:hover:bg-muted/40"
                   >
                     <div className="min-w-0">
@@ -610,7 +613,7 @@ export default function AppLayout() {
                     htmlFor="portalRoleSelect"
                     className="hidden text-xs font-medium text-slate-500 md:inline dark:text-muted-foreground"
                   >
-                    角色视角预览:
+                    钉钉部门视角:
                   </label>
                   <select
                     id="portalRoleSelect"

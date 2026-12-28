@@ -35,6 +35,8 @@ export interface DepartmentTreeItem {
   readonly direct_active_users: number;
   readonly total_active_users: number;
   readonly inferred_role_code: string | null;
+  readonly has_custom_menus?: boolean;
+  readonly custom_menu_count?: number | null;
   readonly synced_at: string | null;
 }
 
@@ -58,6 +60,10 @@ export interface RbacUserItem {
   readonly title: string | null;
   readonly is_active: boolean;
   readonly roles: readonly string[];
+  readonly inferred_role_code?: string | null;
+  readonly has_menu_override?: boolean;
+  readonly grant_menu_count?: number;
+  readonly revoke_menu_count?: number;
   readonly is_admin: boolean;
   readonly last_login_at: string | null;
   readonly synced_at: string | null;
@@ -117,14 +123,21 @@ export interface UpdateUserStatusResponse {
 
 export const ROLE_SHORT_LABELS: Readonly<Record<string, string>> = {
   admin: "超级管理员",
-  it_admin: "数字化 / IT",
+  it_admin: "数字化部",
   exec: "董事办 / 总经办",
-  purchase: "采购与控本",
-  finance: "财务与风控",
-  sales: "营销 / 外贸 / 客服",
-  project: "项目 / 现场工程",
-  mfg_qa: "生产 / QA+QC",
-  rd_eng: "工程技术 / 研发",
+  sales: "营销部 / 外贸部",
+  cs: "客服部",
+  project: "项目部 / 现场项目部",
+  eng_tech: "工程技术中心",
+  rd_center: "研发中心",
+  purchase: "采购部",
+  warehouse: "仓储组",
+  mfg: "生产车间",
+  qa: "质量管理部",
+  finance: "财务部",
+  hr_admin: "行政人事部",
+  rd_eng: "工程技术中心",
+  mfg_qa: "生产 / 质量",
   member: "待分配(基础)",
 };
 
@@ -259,4 +272,182 @@ export async function updateUserActiveStatus(
     throw new Error(await readErrorDetail(res, "更新账号状态失败"));
   }
   return (await res.json()) as UpdateUserStatusResponse;
+}
+
+export interface DeptMenuOverrideItem {
+  readonly dept_id: string;
+  readonly dept_name: string;
+  readonly dept_path: string;
+  readonly menu_ids: readonly string[];
+  readonly updated_by: string | null;
+  readonly updated_at: string | null;
+}
+
+export interface MenuPermissionsOverviewResponse {
+  readonly role_menus: Readonly<Record<string, readonly string[]>>;
+  readonly default_role_menus: Readonly<Record<string, readonly string[]>>;
+  readonly customized_roles: readonly string[];
+  readonly dept_overrides: readonly DeptMenuOverrideItem[];
+}
+
+export interface UpdateScopeMenuPermissionsResponse {
+  readonly scope_key: string;
+  readonly menu_ids: readonly string[];
+  readonly is_customized: boolean;
+  readonly message: string;
+}
+
+export interface UserMenuOverrideDetailResponse {
+  readonly user_id: string;
+  readonly user_name: string;
+  readonly dept_name: string | null;
+  readonly dept_path: string | null;
+  readonly roles: readonly string[];
+  readonly effective_role_codes: readonly string[];
+  readonly base_menu_ids: readonly string[];
+  readonly grant_menu_ids: readonly string[];
+  readonly revoke_menu_ids: readonly string[];
+  readonly effective_menu_ids: readonly string[];
+  readonly remark: string;
+  readonly updated_at: string | null;
+}
+
+export async function fetchMenuPermissionsOverview(): Promise<MenuPermissionsOverviewResponse> {
+  const res = await authFetch("/api/auth/rbac/menu-permissions", {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "获取部门菜单权限配置失败"));
+  }
+  return (await res.json()) as MenuPermissionsOverviewResponse;
+}
+
+export async function saveRoleMenuPermissions(
+  roleCode: string,
+  menuIds: readonly string[],
+): Promise<UpdateScopeMenuPermissionsResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/menu-permissions/roles/${encodeURIComponent(roleCode)}`,
+    {
+      method: "PUT",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ menuIds }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "保存部门默认菜单失败"));
+  }
+  return (await res.json()) as UpdateScopeMenuPermissionsResponse;
+}
+
+export async function resetRoleMenuPermissions(
+  roleCode: string,
+): Promise<UpdateScopeMenuPermissionsResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/menu-permissions/roles/${encodeURIComponent(roleCode)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "恢复极简默认菜单失败"));
+  }
+  return (await res.json()) as UpdateScopeMenuPermissionsResponse;
+}
+
+export async function saveDeptMenuPermissions(
+  deptId: string,
+  menuIds: readonly string[],
+): Promise<UpdateScopeMenuPermissionsResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/menu-permissions/departments/${encodeURIComponent(deptId)}`,
+    {
+      method: "PUT",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ menuIds }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "保存钉钉部门专属菜单失败"));
+  }
+  return (await res.json()) as UpdateScopeMenuPermissionsResponse;
+}
+
+export async function resetDeptMenuPermissions(
+  deptId: string,
+): Promise<UpdateScopeMenuPermissionsResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/menu-permissions/departments/${encodeURIComponent(deptId)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "恢复部门继承菜单失败"));
+  }
+  return (await res.json()) as UpdateScopeMenuPermissionsResponse;
+}
+
+export async function fetchUserMenuOverride(
+  userId: string,
+): Promise<UserMenuOverrideDetailResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/users/${encodeURIComponent(userId)}/menu-override`,
+    {
+      headers: { Accept: "application/json" },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "获取个人菜单特批详情失败"));
+  }
+  return (await res.json()) as UserMenuOverrideDetailResponse;
+}
+
+export async function saveUserMenuOverride(
+  userId: string,
+  payload: {
+    readonly grantMenuIds: readonly string[];
+    readonly revokeMenuIds: readonly string[];
+    readonly remark?: string;
+  },
+): Promise<UserMenuOverrideDetailResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/users/${encodeURIComponent(userId)}/menu-override`,
+    {
+      method: "PUT",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "保存个人菜单特批失败"));
+  }
+  return (await res.json()) as UserMenuOverrideDetailResponse;
+}
+
+export async function resetUserMenuOverride(
+  userId: string,
+): Promise<UserMenuOverrideDetailResponse> {
+  const res = await authFetch(
+    `/api/auth/rbac/users/${encodeURIComponent(userId)}/menu-override`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "清除个人菜单特批失败"));
+  }
+  return (await res.json()) as UserMenuOverrideDetailResponse;
 }

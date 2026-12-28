@@ -26,7 +26,10 @@ from sqlalchemy import text
 
 from app.core.config import settings
 from app.db.database import MainSessionLocal, main_engine
-from app.services.reconcile_service import apply_freeze_rules
+from app.services.reconcile_service import (
+    apply_freeze_rules,
+    run_unit_nightly_auto_reconcile,
+)
 from app.services.sync_service import ensure_control_plane_columns
 from app.sync.ys_sync import (
     DAYTIME_CORE_UNITS,
@@ -273,6 +276,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     batch_limit = 8 if active_channel == "night_accel" else 3
+    unit_reconcile_touched = 0
 
     for _prio, unit_key, interval_min, contract in candidates[:batch_limit]:
         if _STOP_EVENT.is_set():
@@ -290,19 +294,38 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                     operator_id=f"ys-sync-worker:{active_channel}",
                     sync_strategy=strategy,
                 )
-                frozen_cnt = 0
-                if is_night and cp["night_reconcile_enabled"]:
-                    try:
-                        frozen_cnt = await apply_freeze_rules(
-                            db,
-                            unit_key,
-                            commit=False,
-                            grace_days=cp["freeze_grace_days"],
-                        )
-                    except Exception:
-                        logger.warning("夜间自动终态冻结跳过 (%s)", unit_key, exc_info=True)
-
                 has_more = bool(res.get("has_more"))
+                frozen_cnt = 0
+                reconcile_note = ""
+                if is_night and cp["night_reconcile_enabled"]:
+                    if not has_more:
+                        # [YS_MIRROR_RECONCILE_V1_6_0] 夜间严格按「同步一表 -> 紧接着自动 API 对账并物理清理一表」顺序执行
+                        try:
+                            rec_unit = await run_unit_nightly_auto_reconcile(
+                                db,
+                                unit_key,
+                                grace_days=cp["freeze_grace_days"],
+                            )
+                            if not rec_unit.get("skipped"):
+                                frozen_cnt = int(rec_unit.get("frozen_count") or 0)
+                                u_soft = int(rec_unit.get("soft_deleted") or 0)
+                                u_purged = int(rec_unit.get("purged") or 0)
+                                unit_reconcile_touched += u_soft + u_purged
+                                if u_soft > 0 or u_purged > 0:
+                                    reconcile_note = f" | 自动对账清理 {u_purged or u_soft} 条"
+                        except Exception:
+                            logger.warning("夜间单表同步后自动对账跳过 (%s)", unit_key, exc_info=True)
+                    else:
+                        try:
+                            frozen_cnt = await apply_freeze_rules(
+                                db,
+                                unit_key,
+                                commit=False,
+                                grace_days=cp["freeze_grace_days"],
+                            )
+                        except Exception:
+                            logger.warning("夜间自动终态冻结跳过 (%s)", unit_key, exc_info=True)
+
                 if has_more:
                     streak = _FAST_CONTINUATION_STREAK.get(unit_key, 0) + 1
                     _FAST_CONTINUATION_STREAK[unit_key] = streak
@@ -334,7 +357,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                 freeze_note = f" | 自动冻结 {frozen_cnt} 条" if frozen_cnt > 0 else ""
                 summary_msg = (
                     f"[{active_channel}/{contract.get('tier')}] "
-                    f"{res.get('message') or ''}{freeze_note}"
+                    f"{res.get('message') or ''}{freeze_note}{reconcile_note}"
                 )[:500]
 
                 await db.execute(
@@ -390,24 +413,29 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
             processed.append({"domain": unit_key, "status": "failed", "message": err_msg})
 
     nightly_soft_deleted = 0
+    has_more_due_units = len(candidates) > batch_limit
+    now_cst_hour = (utc_now_naive() + timedelta(hours=8)).hour
     if active_channel == "night_accel" and not _STOP_EVENT.is_set():
-        try:
-            from app.services.reconcile_service import run_nightly_auto_reconcile
+        # 严格优先按「同步一表 -> 对账一表」推进待同步队列；待队列排空（或凌晨 04:00 兜底点）再补扫未触发同步的表
+        if cp["night_reconcile_enabled"] and (not has_more_due_units or 4 <= now_cst_hour < 8):
+            try:
+                from app.services.reconcile_service import run_nightly_auto_reconcile
 
-            async with MainSessionLocal() as db:
-                rec_res = await run_nightly_auto_reconcile(db, purge_days=7)
-                if not rec_res.get("skipped"):
-                    nightly_soft_deleted = int(rec_res.get("total_soft_deleted") or 0)
-                    logger.info(
-                        "Nightly auto-reconcile done: soft=%s purged=%s review=%s",
-                        nightly_soft_deleted,
-                        rec_res.get("total_purged", 0),
-                        rec_res.get("manual_review_units", []),
-                    )
-        except Exception:
-            logger.exception("Nightly auto-reconcile encountered an error")
+                async with MainSessionLocal() as db:
+                    rec_res = await run_nightly_auto_reconcile(db, purge_days=0)
+                    if not rec_res.get("skipped"):
+                        nightly_soft_deleted = int(rec_res.get("total_soft_deleted") or 0) + int(
+                            rec_res.get("total_purged") or 0
+                        )
+                        logger.info(
+                            "Nightly sweep auto-reconcile done: soft=%s purged=%s",
+                            rec_res.get("total_soft_deleted", 0),
+                            rec_res.get("total_purged", 0),
+                        )
+            except Exception:
+                logger.exception("Nightly auto-reconcile encountered an error")
 
-        if processed or nightly_soft_deleted > 0:
+        if processed or unit_reconcile_touched > 0 or nightly_soft_deleted > 0:
             try:
                 from app.services.wide_table_refresh_service import refresh_all_wide_tables
 
