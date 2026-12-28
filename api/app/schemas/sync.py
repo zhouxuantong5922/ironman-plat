@@ -955,6 +955,14 @@ class SyncBatchReconcileJobCreateRequest(SyncBaseModel):
         description="是否调用远端 OpenAPI 复核远端已删单（按期凭证表自动受切片禁删护栏保护）",
     )
     purge_days: int = Field(default=0, ge=0, le=365, description="物理清理保留天数，默认 0 即刻物理清理")
+    force_new: bool = Field(
+        default=False,
+        description="是否忽略正在运行中的同类型批量任务并强制新建；默认 False 自动复用在跑任务避免重复扫描",
+    )
+    resume_from_job_id: str | None = Field(
+        default=None,
+        description="断点续扫源任务 ID：传入后将自动继承该任务中已成功扫描的表，仅续扫剩余表或失败表",
+    )
 
 
 class SyncReconcileJobItem(SyncBaseModel):
@@ -976,6 +984,10 @@ class SyncReconcileJobItem(SyncBaseModel):
 
 class SyncReconcileJobResponse(SyncBaseModel):
     data: SyncReconcileJobItem
+
+
+class SyncReconcileJobOptionalResponse(SyncBaseModel):
+    data: SyncReconcileJobItem | None = None
 
 
 class SyncReconcileJobListResponse(SyncBaseModel):

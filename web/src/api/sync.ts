@@ -1936,6 +1936,8 @@ export interface SyncBatchReconcileJobCreateRequest {
   readonly job_type?: "preview" | "soft" | "purge";
   readonly remote_verify?: boolean;
   readonly purge_days?: number;
+  readonly force_new?: boolean;
+  readonly resume_from_job_id?: string;
 }
 
 export interface SyncBatchReconcileUnitResult {
@@ -1957,6 +1959,9 @@ export interface SyncBatchReconcileUnitResult {
 
 export interface SyncBatchReconcileResultPayload {
   readonly batch: boolean;
+  readonly partial?: boolean;
+  readonly completed_units?: number;
+  readonly target_units?: readonly string[];
   readonly scope: SyncBatchReconcileScope;
   readonly job_type: "preview" | "soft" | "purge";
   readonly remote_verify: boolean;
@@ -1974,6 +1979,16 @@ export interface SyncBatchReconcileResultPayload {
   };
   readonly units: readonly SyncBatchReconcileUnitResult[];
   readonly message: string;
+}
+
+export async function fetchLatestBatchReconcileJobApi(
+  maxAgeMinutes = 60,
+): Promise<SyncReconcileJobItem | null> {
+  const res = await authFetch(
+    `/api/sync/reconcile/batch-jobs/latest?maxAgeMinutes=${maxAgeMinutes}`,
+  );
+  const body = await parseJsonOrThrow<{ data: SyncReconcileJobItem | null }>(res);
+  return body.data;
 }
 
 export async function createBatchReconcileJobApi(

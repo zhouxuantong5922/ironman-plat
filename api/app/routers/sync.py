@@ -50,6 +50,7 @@ from app.schemas.sync import (
     SyncReconcileJobCreateRequest,
     SyncReconcileJobItem,
     SyncReconcileJobListResponse,
+    SyncReconcileJobOptionalResponse,
     SyncReconcileJobResponse,
     SyncReconcileLogItem,
     SyncReconcileLogListResponse,
@@ -938,10 +939,29 @@ async def create_unit_reconcile_job(
     return SyncReconcileJobResponse(data=SyncReconcileJobItem(**item))
 
 
+@router.get(
+    "/reconcile/batch-jobs/latest",
+    response_model=SyncReconcileJobOptionalResponse,
+    summary="[YS_MIRROR_RECONCILE_V1_6_1] 获取最近一条运行中、中断断点或近期已完成的批量对账任务",
+)
+async def get_latest_batch_reconcile_job_endpoint(
+    max_age_minutes: int = Query(default=60, ge=5, le=1440, alias="maxAgeMinutes"),
+    db: AsyncSession = Depends(get_main_db),
+    _user: dict = Depends(get_current_user),
+) -> SyncReconcileJobOptionalResponse:
+    item = await reconcile_service.get_latest_batch_reconcile_job(
+        db,
+        max_age_minutes=max_age_minutes,
+    )
+    return SyncReconcileJobOptionalResponse(
+        data=SyncReconcileJobItem(**item) if item is not None else None
+    )
+
+
 @router.post(
     "/reconcile/batch-jobs",
     response_model=SyncReconcileJobResponse,
-    summary="[YS_MIRROR_RECONCILE_V1_6_0] 创建批量异步对账清理任务（白天差异表快速对账 / 全库一键对账清理）",
+    summary="[YS_MIRROR_RECONCILE_V1_6_0] 创建批量异步对账清理任务（白天差异表快速对账 / 全库一键对账清理 / 断点续扫）",
 )
 async def create_batch_reconcile_job_endpoint(
     payload: SyncBatchReconcileJobCreateRequest,
@@ -955,6 +975,8 @@ async def create_batch_reconcile_job_endpoint(
         job_type=payload.job_type,
         remote_verify=payload.remote_verify,
         purge_days=payload.purge_days,
+        force_new=payload.force_new,
+        resume_from_job_id=payload.resume_from_job_id,
         operator_id=str(user.get("sub") or "unknown"),
     )
     return SyncReconcileJobResponse(data=SyncReconcileJobItem(**item))

@@ -10,6 +10,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createBatchReconcileJobApi,
+  fetchLatestBatchReconcileJobApi,
   fetchReconcileJobApi,
   type SyncBatchReconcileResultPayload,
   type SyncBatchReconcileScope,
@@ -59,31 +60,117 @@ export function BatchReconcileDialog({
     null,
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
+  const [reusedHint, setReusedHint] = useState<string | null>(null);
   const [checkedUnits, setCheckedUnits] = useState<Set<string>>(() => new Set());
   const [confirmingPurge, setConfirmingPurge] = useState(false);
   const mountedRef = useRef(true);
+  const pollTokenRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      pollTokenRef.current += 1;
     };
   }, []);
 
-  const pollBatchJob = useCallback(
-    async (jobId: string): Promise<SyncReconcileJobItem> => {
-      for (let i = 0; i < 900; i += 1) {
-        const latest = await fetchReconcileJobApi(jobId);
-        if (!mountedRef.current) return latest;
-        setActiveJob(latest);
-        if (latest.status === "succeeded" || latest.status === "failed") {
-          return latest;
+  const applyPreviewResult = useCallback(
+    (data: SyncBatchReconcileResultPayload | null) => {
+      setPreviewPayload(data);
+      const autoChecked = new Set<string>();
+      for (const u of data?.units ?? []) {
+        if (u.total_anomalies > 0 || u.soft_deleted_total > 0) {
+          autoChecked.add(u.unit_key);
         }
-        await new Promise((resolve) => window.setTimeout(resolve, 1200));
       }
-      throw new Error("批量对账任务仍在后台运行中，请稍后重新打开查看结果");
+      setCheckedUnits(autoChecked);
     },
     [],
+  );
+
+  const pollBatchJob = useCallback(
+    async (jobId: string): Promise<SyncReconcileJobItem> => {
+      const token = ++pollTokenRef.current;
+      let consecutiveErrors = 0;
+      const maxRetries = 12;
+      for (let i = 0; i < 1200; i += 1) {
+        if (!mountedRef.current || pollTokenRef.current !== token) {
+          throw new Error("__POLL_CANCELLED__");
+        }
+        try {
+          const latest = await fetchReconcileJobApi(jobId);
+          if (!mountedRef.current || pollTokenRef.current !== token) return latest;
+          consecutiveErrors = 0;
+          setReconnectNotice(null);
+          setActiveJob(latest);
+          const partial =
+            (latest.result_payload as unknown as SyncBatchReconcileResultPayload) ??
+            null;
+          if (partial && Array.isArray(partial.units) && partial.units.length > 0) {
+            setPreviewPayload(partial);
+          }
+          if (latest.status === "succeeded" || latest.status === "failed") {
+            return latest;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 2500));
+        } catch (err) {
+          if (!mountedRef.current || pollTokenRef.current !== token) {
+            throw new Error("__POLL_CANCELLED__");
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors > maxRetries) {
+            const detail = err instanceof Error ? err.message : "网络连接中断";
+            throw new Error(
+              `轮询连接连续失败 ${maxRetries} 次（${detail}）。后台扫描任务并未中断，可点击「继续追踪该任务」或「从断点续扫剩余表」，无需从头重跑。`,
+            );
+          }
+          const backoffMs = Math.min(6000, 2000 + consecutiveErrors * 500);
+          setReconnectNotice(
+            `网络短暂波动，正在自动重连后台任务（第 ${consecutiveErrors}/${maxRetries} 次）— 后台仍在持续扫描，无需重跑...`,
+          );
+          await new Promise((resolve) => window.setTimeout(resolve, backoffMs));
+        }
+      }
+      throw new Error("批量对账任务仍在后台运行中，请点击「继续追踪该任务」或稍后重新打开查看结果");
+    },
+    [],
+  );
+
+  const trackExistingJob = useCallback(
+    async (job: SyncReconcileJobItem, mode: "preview" | "soft" | "purge") => {
+      setBusyMode(mode);
+      setErrorMsg(null);
+      setReconnectNotice(null);
+      setActiveJob(job);
+      try {
+        const done = await pollBatchJob(job.id);
+        if (!mountedRef.current) return;
+        if (done.status === "failed") {
+          throw new Error(done.error_message || "批量对账任务执行失败");
+        }
+        const data =
+          (done.result_payload as unknown as SyncBatchReconcileResultPayload) ??
+          null;
+        if (mode === "preview") {
+          applyPreviewResult(data);
+        } else {
+          setExecPayload(data);
+          onChanged();
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err instanceof Error && err.message === "__POLL_CANCELLED__") return;
+        // 断网或任务异常中断时保留已扫描出的 previewPayload 与勾选状态，支持直接断点续扫
+        setErrorMsg(err instanceof Error ? err.message : "批量对账预演失败");
+      } finally {
+        if (mountedRef.current) {
+          setBusyMode(null);
+          setReconnectNotice(null);
+        }
+      }
+    },
+    [applyPreviewResult, onChanged, pollBatchJob],
   );
 
   const runBatchPreview = useCallback(
@@ -91,9 +178,17 @@ export function BatchReconcileDialog({
       targetScope: SyncBatchReconcileScope,
       verify: boolean,
       explicitKeys?: readonly string[],
+      forceNew = false,
+      resumeFromJobId?: string,
     ) => {
       setBusyMode("preview");
       setErrorMsg(null);
+      setReconnectNotice(null);
+      setReusedHint(
+        resumeFromJobId
+          ? "正在从上次断点续扫剩余/失败表（已成功扫描的表自动跳过）..."
+          : null,
+      );
       setExecPayload(null);
       setConfirmingPurge(false);
       try {
@@ -103,6 +198,8 @@ export function BatchReconcileDialog({
           job_type: "preview",
           remote_verify: verify,
           purge_days: 0,
+          force_new: forceNew || Boolean(resumeFromJobId),
+          resume_from_job_id: resumeFromJobId,
         });
         if (!mountedRef.current) return;
         setActiveJob(created);
@@ -114,40 +211,125 @@ export function BatchReconcileDialog({
         const data =
           (done.result_payload as unknown as SyncBatchReconcileResultPayload) ??
           null;
-        setPreviewPayload(data);
-        const autoChecked = new Set<string>();
-        for (const u of data?.units ?? []) {
-          if (u.total_anomalies > 0 || u.soft_deleted_total > 0) {
-            autoChecked.add(u.unit_key);
-          }
+        applyPreviewResult(data);
+        if (resumeFromJobId) {
+          setReusedHint("断点续扫已完成，已合并历史成功表与本次续扫结果。");
         }
-        setCheckedUnits(autoChecked);
       } catch (err) {
         if (!mountedRef.current) return;
-        setPreviewPayload(null);
-        setCheckedUnits(new Set());
+        if (err instanceof Error && err.message === "__POLL_CANCELLED__") return;
         setErrorMsg(err instanceof Error ? err.message : "批量对账预演失败");
       } finally {
         if (mountedRef.current) {
           setBusyMode(null);
+          setReconnectNotice(null);
         }
       }
     },
-    [pollBatchJob],
+    [applyPreviewResult, pollBatchJob],
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pollTokenRef.current += 1;
+      return;
+    }
     const initScope: SyncBatchReconcileScope =
       selectedDomains.length > 0 ? "selected" : "diff_only";
     setScope(initScope);
     setRemoteVerify(true);
     setOnlyShowAnomalies(true);
     setConfirmingPurge(false);
-    void runBatchPreview(initScope, true, selectedDomains);
-  }, [open, runBatchPreview, selectedDomains]);
+    setErrorMsg(null);
+    setReusedHint(null);
+
+    let cancelled = false;
+    const bootstrap = async () => {
+      // 1. 优先尝试续接后台仍在运行的批量任务、加载中断断点或 0 秒复用 60 分钟内预演结果
+      if (selectedDomains.length === 0) {
+        try {
+          const latest = await fetchLatestBatchReconcileJobApi(60);
+          if (cancelled || !mountedRef.current) return;
+          if (latest) {
+            if (latest.status === "queued" || latest.status === "running") {
+              const partial =
+                (latest.result_payload as unknown as SyncBatchReconcileResultPayload) ??
+                null;
+              if (partial?.scope) setScope(partial.scope);
+              if (partial && Array.isArray(partial.units) && partial.units.length > 0) {
+                setPreviewPayload(partial);
+              }
+              setReusedHint("检测到后台已有正在运行的批量对账任务，已自动续接进度（未重复启动）");
+              await trackExistingJob(latest, latest.job_type);
+              return;
+            }
+            if (latest.status === "failed" && latest.job_type === "preview") {
+              const partial =
+                (latest.result_payload as unknown as SyncBatchReconcileResultPayload) ??
+                null;
+              if (partial && Array.isArray(partial.units) && partial.units.length > 0) {
+                setActiveJob(latest);
+                if (partial.scope) setScope(partial.scope);
+                setRemoteVerify(Boolean(partial.remote_verify));
+                applyPreviewResult(partial);
+                const okCnt = partial.units.filter((u) => !u.error).length;
+                const remainCnt = Math.max(0, (partial.total_units || 0) - okCnt);
+                setErrorMsg(
+                  `上次批量扫描异常中断（已保存 ${okCnt} 张成功表断点，剩余 ${remainCnt} 张未完成）。点击右侧「从断点续扫剩余表」直接续跑，无需从头扫描。`,
+                );
+                return;
+              }
+            }
+            if (latest.status === "succeeded" && latest.job_type === "preview") {
+              const cached =
+                (latest.result_payload as unknown as SyncBatchReconcileResultPayload) ??
+                null;
+              if (cached) {
+                setActiveJob(latest);
+                if (cached.scope) setScope(cached.scope);
+                setRemoteVerify(Boolean(cached.remote_verify));
+                applyPreviewResult(cached);
+                const finishedLabel = latest.finished_at
+                  ? latest.finished_at.replace("T", " ").slice(0, 19)
+                  : "刚刚";
+                setReusedHint(
+                  `已自动复用 ${finishedLabel} 的批量预演结果（0 秒加载）。如需最新扫描，请点击右上角「重新扫描预演」。`,
+                );
+                return;
+              }
+            }
+          }
+        } catch {
+          // 查询最近任务失败时静默回退到新建预演
+        }
+      }
+      if (cancelled || !mountedRef.current) return;
+      await runBatchPreview(initScope, true, selectedDomains, false);
+    };
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, applyPreviewResult, runBatchPreview, selectedDomains, trackExistingJob]);
 
   const allUnits = previewPayload?.units ?? [];
+  const succeededUnitsCount = useMemo(
+    () => allUnits.filter((u) => !u.error).length,
+    [allUnits],
+  );
+  const failedUnitsCount = useMemo(
+    () => allUnits.filter((u) => Boolean(u.error)).length,
+    [allUnits],
+  );
+  const remainingUnitsCount = Math.max(
+    0,
+    (previewPayload?.total_units ?? 0) - succeededUnitsCount,
+  );
+  const canResumeCheckpoint =
+    !busyMode &&
+    Boolean(activeJob?.id) &&
+    succeededUnitsCount > 0 &&
+    (remainingUnitsCount > 0 || failedUnitsCount > 0);
   const anomalyUnits = useMemo(
     () =>
       allUnits.filter(
@@ -282,7 +464,7 @@ export function BatchReconcileDialog({
               disabled={isRunning}
               onClick={() => {
                 setScope("diff_only");
-                void runBatchPreview("diff_only", remoteVerify);
+                void runBatchPreview("diff_only", remoteVerify, undefined, true);
               }}
             >
               白天差异/待清理表 ({diffCount})
@@ -293,7 +475,7 @@ export function BatchReconcileDialog({
               disabled={isRunning}
               onClick={() => {
                 setScope("all");
-                void runBatchPreview("all", remoteVerify);
+                void runBatchPreview("all", remoteVerify, undefined, true);
               }}
             >
               全库业务表 ({reconcilableCount})
@@ -304,7 +486,7 @@ export function BatchReconcileDialog({
               disabled={isRunning || selectedDomains.length === 0}
               onClick={() => {
                 setScope("selected");
-                void runBatchPreview("selected", remoteVerify, selectedDomains);
+                void runBatchPreview("selected", remoteVerify, selectedDomains, true);
               }}
             >
               列表已勾选表 ({selectedDomains.length})
@@ -325,6 +507,7 @@ export function BatchReconcileDialog({
                     scope,
                     next,
                     scope === "selected" ? selectedDomains : undefined,
+                    true,
                   );
                 }}
               />
@@ -344,6 +527,7 @@ export function BatchReconcileDialog({
                   scope,
                   remoteVerify,
                   scope === "selected" ? selectedDomains : undefined,
+                  true,
                 )
               }
             >
@@ -357,6 +541,66 @@ export function BatchReconcileDialog({
 
         {/* Body */}
         <div className="flex-1 space-y-3 overflow-y-auto px-5 py-3.5 text-xs">
+          {/* Reused / Auto-Resumed Hint */}
+          {reusedHint && !errorMsg && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50 px-3.5 py-2 text-sky-800 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-300">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="size-3.5 shrink-0 text-sky-600" />
+                <span>{reusedHint}</span>
+              </div>
+              {canResumeCheckpoint && activeJob && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    void runBatchPreview(
+                      scope,
+                      remoteVerify,
+                      scope === "selected" ? selectedDomains : undefined,
+                      true,
+                      activeJob.id,
+                    )
+                  }
+                >
+                  <RefreshCw className="size-3" />
+                  {failedUnitsCount > 0 && remainingUnitsCount === failedUnitsCount
+                    ? `仅重扫失败表 (${failedUnitsCount} 张)`
+                    : `从断点续扫剩余 ${remainingUnitsCount} 张表`}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {/* Partial / Failed Units Quick Resume Banner */}
+          {canResumeCheckpoint && !isRunning && !errorMsg && !reusedHint && activeJob && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="size-3.5 shrink-0 text-amber-600" />
+                <span>
+                  本次扫描有 {failedUnitsCount > 0 ? `${failedUnitsCount} 张表异常/超时` : `${remainingUnitsCount} 张表未完成`}，其余 {succeededUnitsCount} 张表已保存断点。
+                </span>
+              </div>
+              <Button
+                size="xs"
+                variant="default"
+                onClick={() =>
+                  void runBatchPreview(
+                    scope,
+                    remoteVerify,
+                    scope === "selected" ? selectedDomains : undefined,
+                    true,
+                    activeJob.id,
+                  )
+                }
+              >
+                <RefreshCw className="size-3" />
+                {failedUnitsCount > 0 && remainingUnitsCount === failedUnitsCount
+                  ? `仅重扫失败表 (${failedUnitsCount} 张)`
+                  : `从断点续扫剩余 ${remainingUnitsCount} 张表`}
+              </Button>
+            </div>
+          )}
+
           {/* Async Progress Bar */}
           {isRunning && activeJob && (
             <div className="space-y-1.5 rounded-xl border border-primary/40 bg-primary/5 px-3.5 py-2.5">
@@ -375,13 +619,56 @@ export function BatchReconcileDialog({
                   style={{ width: `${activeJob.progress_pct}%` }}
                 />
               </div>
+              <div className="text-[11px] text-muted-foreground">
+                提示：任务在服务端后台逐表执行并实时落盘断点，关闭弹窗、短暂断网或服务重启均不会丢失已完成表，可随时从断点续扫剩余表。
+              </div>
+            </div>
+          )}
+
+          {/* Non-destructive Reconnect Notice */}
+          {reconnectNotice && (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+              <Loader2 className="size-3.5 shrink-0 animate-spin text-amber-600" />
+              <span>{reconnectNotice}</span>
             </div>
           )}
 
           {errorMsg && (
-            <div className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-rose-700 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-300">
-              <AlertTriangle className="size-4 shrink-0" />
-              <span>{errorMsg}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-rose-700 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-300">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="size-4 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeJob && (activeJob.status === "queued" || activeJob.status === "running") && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void trackExistingJob(activeJob, activeJob.job_type)}
+                  >
+                    <RefreshCw className="size-3" />
+                    继续追踪该任务
+                  </Button>
+                )}
+                {canResumeCheckpoint && activeJob && (
+                  <Button
+                    size="xs"
+                    variant="default"
+                    onClick={() =>
+                      void runBatchPreview(
+                        scope,
+                        remoteVerify,
+                        scope === "selected" ? selectedDomains : undefined,
+                        true,
+                        activeJob.id,
+                      )
+                    }
+                  >
+                    <RefreshCw className="size-3" />
+                    从断点续扫剩余 {remainingUnitsCount} 张表（跳过已扫 {succeededUnitsCount} 张）
+                  </Button>
+                )}
+              </div>
             </div>
           )}
 

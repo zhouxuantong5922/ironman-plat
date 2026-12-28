@@ -2121,6 +2121,7 @@ async def _run_batch_reconcile_job_bg(
     remote_verify: bool,
     purge_days: int,
     operator_id: str | None,
+    seed_units: list[dict[str, Any]] | None = None,
 ) -> None:
     from app.db.database import MainSessionLocal
     from app.services.sync_service import invalidate_watermark_stats_cache
@@ -2161,15 +2162,6 @@ async def _run_batch_reconcile_job_bg(
                 )
                 return
 
-            await _update_reconcile_job_progress(
-                db,
-                job_id,
-                status_val="running",
-                progress_pct=8,
-                progress_stage=f"准备按拓扑序批量处理 {total} 张业务表...",
-                started_at=utc_now_naive(),
-            )
-
             unit_items: list[dict[str, Any]] = []
             tot_orphan = 0
             tot_del_remote = 0
@@ -2180,11 +2172,80 @@ async def _run_batch_reconcile_job_bg(
             tot_purged = 0
             anomaly_units_count = 0
             any_mutated = False
+            seeded_keys: set[str] = set()
+            for su in seed_units or []:
+                suk = str(su.get("unit_key") or "").strip()
+                if not suk or su.get("error"):
+                    continue
+                seeded_keys.add(suk)
+                unit_items.append(dict(su))
+                c_o = int(su.get("orphan_count") or 0)
+                c_r = int(su.get("deleted_remote_count") or 0)
+                c_d = int(su.get("duplicate_count") or 0)
+                c_p = int(su.get("soft_deleted_total") or 0)
+                c_f = int(su.get("would_freeze_count") or 0)
+                c_a = int(su.get("affected_rows") or 0)
+                c_g = int(su.get("purged_rows") or 0)
+                tot_orphan += c_o
+                tot_del_remote += c_r
+                tot_dup += c_d
+                tot_soft_pool += c_p
+                tot_would_freeze += c_f
+                tot_affected += c_a
+                tot_purged += c_g
+                if (c_o + c_r + c_d) > 0 or c_p > 0 or c_a > 0 or c_g > 0:
+                    anomaly_units_count += 1
 
-            for idx, uk in enumerate(target_units, start=1):
+            def _build_batch_payload(*, is_partial: bool, message: str) -> dict[str, Any]:
+                tot_anomalies_now = tot_orphan + tot_del_remote + tot_dup
+                return {
+                    "batch": True,
+                    "partial": is_partial,
+                    "scope": scope,
+                    "job_type": job_type,
+                    "remote_verify": remote_verify,
+                    "target_units": list(target_units),
+                    "total_units": total,
+                    "completed_units": len(unit_items),
+                    "anomaly_units_count": anomaly_units_count,
+                    "totals": {
+                        "orphan": tot_orphan,
+                        "deleted_remote": tot_del_remote,
+                        "duplicate": tot_dup,
+                        "total_anomalies": tot_anomalies_now,
+                        "soft_deleted_total": tot_soft_pool,
+                        "would_freeze_count": tot_would_freeze,
+                        "affected_rows": tot_affected,
+                        "purged_rows": tot_purged,
+                    },
+                    "units": list(unit_items),
+                    "message": message,
+                }
+
+            remaining_units = [uk for uk in target_units if uk not in seeded_keys]
+            init_pct = 8 + int((len(unit_items) / max(1, total)) * 84)
+            init_stage = (
+                f"断点续扫：已跳过 {len(unit_items)} 张已完成表，准备继续扫描剩余 {len(remaining_units)} 张表..."
+                if unit_items
+                else f"准备按拓扑序批量处理 {total} 张业务表..."
+            )
+            await _update_reconcile_job_progress(
+                db,
+                job_id,
+                status_val="running",
+                progress_pct=init_pct,
+                progress_stage=init_stage,
+                result_payload=_build_batch_payload(is_partial=True, message=init_stage),
+                started_at=utc_now_naive(),
+            )
+
+            per_unit_timeout_sec = 180.0
+            for uk in remaining_units:
+                idx = len(unit_items) + 1
                 meta = get_table_meta(uk)
                 title = (meta.title or "").strip() or uk
                 base_pct = 8 + int(((idx - 1) / max(1, total)) * 84)
+                done_pct = 8 + int((idx / max(1, total)) * 84)
                 action_verb = (
                     "预演扫描"
                     if job_type == "preview"
@@ -2198,7 +2259,10 @@ async def _run_batch_reconcile_job_bg(
                 )
                 try:
                     if job_type == "preview":
-                        prev = await preview_reconcile(db, uk, remote_verify=remote_verify)
+                        prev = await asyncio.wait_for(
+                            preview_reconcile(db, uk, remote_verify=remote_verify),
+                            timeout=per_unit_timeout_sec,
+                        )
                         c_orphan = int(prev["categories"]["orphan"]["count"] or 0)
                         c_remote = int(prev["categories"]["deleted_remote"]["count"] or 0)
                         c_dup = int(prev["categories"]["duplicate"]["count"] or 0)
@@ -2326,6 +2390,28 @@ async def _run_batch_reconcile_job_bg(
                                 "error": None,
                             }
                         )
+                except TimeoutError:
+                    await db.rollback()
+                    err_text = f"单表{action_verb}超时（>{int(per_unit_timeout_sec)}s），已跳过并继续其余表"
+                    logger.warning("Batch reconcile unit %s timed out", uk)
+                    unit_items.append(
+                        {
+                            "unit_key": uk,
+                            "title": title,
+                            "sync_category": meta.sync_category,
+                            "active_rows": 0,
+                            "orphan_count": 0,
+                            "deleted_remote_count": 0,
+                            "duplicate_count": 0,
+                            "total_anomalies": 0,
+                            "soft_deleted_total": 0,
+                            "would_freeze_count": 0,
+                            "affected_rows": 0,
+                            "purged_rows": 0,
+                            "remote_status": "error",
+                            "error": err_text,
+                        }
+                    )
                 except Exception as unit_exc:
                     await db.rollback()
                     err_text = str(getattr(unit_exc, "detail", None) or unit_exc)[:300]
@@ -2350,6 +2436,17 @@ async def _run_batch_reconcile_job_bg(
                             "error": err_text,
                         }
                     )
+                # 每完成 1 张表立即落盘中间结果，断网、重启或异常中断后可直接从断点续扫剩余表
+                await _update_reconcile_job_progress(
+                    db,
+                    job_id,
+                    progress_pct=done_pct,
+                    progress_stage=f"[{idx}/{total}] 已完成：{title} ({uk})",
+                    result_payload=_build_batch_payload(
+                        is_partial=True,
+                        message=f"正在后台批量{action_verb}：已完成 {idx}/{total} 张表...",
+                    ),
+                )
 
             if any_mutated:
                 await _update_reconcile_job_progress(
@@ -2389,9 +2486,12 @@ async def _run_batch_reconcile_job_bg(
                 progress_stage="批量执行完成",
                 result_payload={
                     "batch": True,
+                    "partial": False,
                     "scope": scope,
                     "job_type": job_type,
                     "remote_verify": remote_verify,
+                    "target_units": list(target_units),
+                    "completed_units": len(unit_items),
                     "total_units": total,
                     "anomaly_units_count": anomaly_units_count,
                     "totals": {
@@ -2424,6 +2524,60 @@ async def _run_batch_reconcile_job_bg(
             )
 
 
+async def get_latest_batch_reconcile_job(
+    db: AsyncSession,
+    *,
+    max_age_minutes: int = 60,
+) -> dict[str, Any] | None:
+    """获取最近一次可续接/可断点续扫/可复用的批量对账任务：
+    1. 优先返回 30 分钟内仍处于 queued / running 的 _batch 任务（前端直接续接进度，不重复起新任务）；
+    2. 否则返回 max_age_minutes 分钟内最近一条已结束的 preview 任务（succeeded 可 0 秒复用，failed 且含已扫断点可直接断点续扫）。
+    """
+    now = utc_now_naive()
+    active_cutoff = now - timedelta(minutes=30)
+    active_row = (
+        await db.execute(
+            text(
+                """
+                SELECT *
+                FROM sync_ys_reconcile_jobs
+                WHERE unit_key = '_batch'
+                  AND status IN ('queued', 'running')
+                  AND created_at >= :active_cutoff
+                ORDER BY created_at DESC
+                LIMIT 1
+                """
+            ),
+            {"active_cutoff": active_cutoff},
+        )
+    ).mappings().first()
+    if active_row is not None:
+        return _serialize_reconcile_job(active_row)
+
+    cache_cutoff = now - timedelta(minutes=max(5, min(1440, int(max_age_minutes))))
+    recent_row = (
+        await db.execute(
+            text(
+                """
+                SELECT *
+                FROM sync_ys_reconcile_jobs
+                WHERE unit_key = '_batch'
+                  AND job_type = 'preview'
+                  AND status IN ('succeeded', 'failed')
+                  AND result_payload IS NOT NULL
+                  AND COALESCE(finished_at, created_at) >= :cache_cutoff
+                ORDER BY COALESCE(finished_at, created_at) DESC
+                LIMIT 1
+                """
+            ),
+            {"cache_cutoff": cache_cutoff},
+        )
+    ).mappings().first()
+    if recent_row is not None:
+        return _serialize_reconcile_job(recent_row)
+    return None
+
+
 async def create_batch_reconcile_job(
     db: AsyncSession,
     *,
@@ -2432,6 +2586,8 @@ async def create_batch_reconcile_job(
     job_type: str = "preview",
     remote_verify: bool = True,
     purge_days: int = 0,
+    force_new: bool = False,
+    resume_from_job_id: str | None = None,
     operator_id: str | None = None,
 ) -> dict[str, Any]:
     if scope not in ("diff_only", "all", "selected"):
@@ -2444,19 +2600,74 @@ async def create_batch_reconcile_job(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"不支持的批量对账类型: {job_type}",
         )
-    if scope == "selected" and not unit_keys:
+    if scope == "selected" and not unit_keys and not resume_from_job_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="选择『按勾选表对账』时请至少勾选 1 张业务表",
         )
 
-    target_metas = await _resolve_batch_target_units(
-        db, scope=scope, unit_keys=unit_keys
-    )
-    target_keys = [m.unit_key for m in target_metas]
+    # 单飞防重：默认若已有 30 分钟内在跑的同类型批量任务，直接复用避免重复压垮连接池与 QPS
+    if not force_new and not resume_from_job_id:
+        active_cutoff = utc_now_naive() - timedelta(minutes=30)
+        existing_running = (
+            await db.execute(
+                text(
+                    """
+                    SELECT *
+                    FROM sync_ys_reconcile_jobs
+                    WHERE unit_key = '_batch'
+                      AND job_type = :job_type
+                      AND status IN ('queued', 'running')
+                      AND created_at >= :active_cutoff
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """
+                ),
+                {"job_type": job_type, "active_cutoff": active_cutoff},
+            )
+        ).mappings().first()
+        if existing_running is not None:
+            return _serialize_reconcile_job(existing_running)
 
+    seed_units: list[dict[str, Any]] = []
+    target_keys: list[str] = []
+    if resume_from_job_id:
+        prev_row = (
+            await db.execute(
+                text("SELECT * FROM sync_ys_reconcile_jobs WHERE id = :id"),
+                {"id": resume_from_job_id},
+            )
+        ).mappings().first()
+        if prev_row is not None:
+            prev_payload = prev_row.get("result_payload") or {}
+            if isinstance(prev_payload, dict):
+                prev_scope = prev_payload.get("scope")
+                if prev_scope in ("diff_only", "all", "selected"):
+                    scope = str(prev_scope)
+                prev_targets = prev_payload.get("target_units")
+                if isinstance(prev_targets, list) and prev_targets:
+                    target_keys = [str(k) for k in prev_targets if str(k) in UNIT_API_CONFIG_MAP]
+                prev_units = prev_payload.get("units")
+                if isinstance(prev_units, list):
+                    for u in prev_units:
+                        if isinstance(u, dict) and u.get("unit_key") and not u.get("error"):
+                            seed_units.append(u)
+
+    if not target_keys:
+        target_metas = await _resolve_batch_target_units(
+            db, scope=scope, unit_keys=unit_keys
+        )
+        target_keys = [m.unit_key for m in target_metas]
+
+    done_seed_cnt = len({str(u.get('unit_key')) for u in seed_units if u.get('unit_key') in target_keys})
+    remain_cnt = max(0, len(target_keys) - done_seed_cnt)
     job_id = f"rjob-{uuid.uuid4().hex[:24]}"
     now = utc_now_naive()
+    queue_stage = (
+        f"断点续扫入队：已继承 {done_seed_cnt} 张已完成表，仅扫描剩余 {remain_cnt} 张表..."
+        if done_seed_cnt > 0
+        else f"已提交批量对账队列（共 {len(target_keys)} 张表）..."
+    )
     await db.execute(
         text(
             """
@@ -2475,7 +2686,7 @@ async def create_batch_reconcile_job(
             "remote_verify": bool(remote_verify),
             "purge_days": max(0, int(purge_days)),
             "operator_id": operator_id,
-            "stage": f"已提交批量对账队列（共 {len(target_keys)} 张表）...",
+            "stage": queue_stage,
             "now": now,
         },
     )
@@ -2490,6 +2701,7 @@ async def create_batch_reconcile_job(
             remote_verify=bool(remote_verify),
             purge_days=max(0, int(purge_days)),
             operator_id=operator_id,
+            seed_units=seed_units,
         )
     )
     _ACTIVE_RECONCILE_TASKS.add(task)
