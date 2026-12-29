@@ -66,6 +66,10 @@ export function BatchReconcileDialog({
   const [confirmingPurge, setConfirmingPurge] = useState(false);
   const mountedRef = useRef(true);
   const pollTokenRef = useRef(0);
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+  const selectedDomainsRef = useRef(selectedDomains);
+  selectedDomainsRef.current = selectedDomains;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -156,7 +160,7 @@ export function BatchReconcileDialog({
           applyPreviewResult(data);
         } else {
           setExecPayload(data);
-          onChanged();
+          onChangedRef.current();
         }
       } catch (err) {
         if (!mountedRef.current) return;
@@ -170,7 +174,7 @@ export function BatchReconcileDialog({
         }
       }
     },
-    [applyPreviewResult, onChanged, pollBatchJob],
+    [applyPreviewResult, pollBatchJob],
   );
 
   const runBatchPreview = useCallback(
@@ -234,8 +238,9 @@ export function BatchReconcileDialog({
       pollTokenRef.current += 1;
       return;
     }
+    const initSelected = selectedDomainsRef.current;
     const initScope: SyncBatchReconcileScope =
-      selectedDomains.length > 0 ? "selected" : "diff_only";
+      initSelected.length > 0 ? "selected" : "diff_only";
     setScope(initScope);
     setRemoteVerify(true);
     setOnlyShowAnomalies(true);
@@ -246,7 +251,7 @@ export function BatchReconcileDialog({
     let cancelled = false;
     const bootstrap = async () => {
       // 1. 优先尝试续接后台仍在运行的批量任务、加载中断断点或 0 秒复用 60 分钟内预演结果
-      if (selectedDomains.length === 0) {
+      if (initSelected.length === 0) {
         try {
           const latest = await fetchLatestBatchReconcileJobApi(60);
           if (cancelled || !mountedRef.current) return;
@@ -304,13 +309,13 @@ export function BatchReconcileDialog({
         }
       }
       if (cancelled || !mountedRef.current) return;
-      await runBatchPreview(initScope, true, selectedDomains, false);
+      await runBatchPreview(initScope, true, initSelected, false);
     };
     void bootstrap();
     return () => {
       cancelled = true;
     };
-  }, [open, applyPreviewResult, runBatchPreview, selectedDomains, trackExistingJob]);
+  }, [open, applyPreviewResult, runBatchPreview, trackExistingJob]);
 
   const allUnits = previewPayload?.units ?? [];
   const succeededUnitsCount = useMemo(
@@ -393,9 +398,12 @@ export function BatchReconcileDialog({
         job_type: mode,
         remote_verify: remoteVerify,
         purge_days: 0,
+        force_new: true,
       });
+      if (!mountedRef.current) return;
       setActiveJob(created);
       const done = await pollBatchJob(created.id);
+      if (!mountedRef.current) return;
       if (done.status === "failed") {
         throw new Error(done.error_message || "批量对账清理执行失败");
       }
@@ -403,16 +411,19 @@ export function BatchReconcileDialog({
         (done.result_payload as unknown as SyncBatchReconcileResultPayload) ??
         null;
       setExecPayload(data);
-      onChanged();
+      onChangedRef.current();
       await runBatchPreview(
         scope,
         remoteVerify,
-        scope === "selected" ? selectedDomains : undefined,
+        scope === "selected" ? selectedDomainsRef.current : undefined,
+        true,
       );
       if (data) {
         setExecPayload(data);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof Error && err.message === "__POLL_CANCELLED__") return;
       setErrorMsg(err instanceof Error ? err.message : "批量对账清理执行失败");
     } finally {
       if (mountedRef.current) {
@@ -876,59 +887,58 @@ export function BatchReconcileDialog({
                 </div>
               )}
 
-              {/* Secondary Confirmation Box for Immediate Physical Purge */}
-              {confirmingPurge && checkedUnitRows.length > 0 && (
-                <div className="space-y-2 rounded-xl border border-rose-400 bg-rose-50/90 p-3.5 text-xs dark:border-rose-700 dark:bg-rose-950/40">
-                  <div className="flex items-center gap-1.5 font-semibold text-rose-800 dark:text-rose-200">
-                    <AlertTriangle className="size-4 shrink-0" />
-                    <span>
-                      二次确认：即将对以下 {checkedUnitRows.length} 张表执行软删隔离并当场物理删除（共{" "}
-                      {checkedPurgeTotal.toLocaleString("zh-CN")} 行）
-                    </span>
-                  </div>
-                  <p className="text-rose-700 dark:text-rose-300">
-                    本地 PostgreSQL 为只读业务镜像库，物理清理后本地记录不可恢复，但源端用友 YonSuite 保留完整底账；历史重复行严格保留最新{" "}
-                    <code>pubts</code> 唯一主记录，清理后将自动重算全部 4 张统计宽表。
-                  </p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {checkedUnitRows.map((u) => (
-                      <Badge
-                        key={u.unit_key}
-                        variant="outline"
-                        className="border-rose-300 bg-background font-mono text-[11px]"
-                      >
-                        {u.title} ({u.unit_key}):{" "}
-                        {(u.total_anomalies + u.soft_deleted_total).toLocaleString(
-                          "zh-CN",
-                        )}{" "}
-                        行
-                      </Badge>
-                    ))}
-                  </div>
-                  <div className="flex justify-end gap-2 pt-1">
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={isRunning}
-                      onClick={() => setConfirmingPurge(false)}
-                    >
-                      取消
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="destructive"
-                      disabled={isRunning}
-                      onClick={() => void handleExecute("purge")}
-                    >
-                      <Trash2 className="size-3.5" />
-                      确认立即物理清理 ({checkedPurgeTotal.toLocaleString("zh-CN")} 行)
-                    </Button>
-                  </div>
-                </div>
-              )}
             </>
           )}
         </div>
+
+        {/* Pinned Secondary Confirmation Bar right above Footer (always visible without scrolling) */}
+        {confirmingPurge && checkedUnitRows.length > 0 && (
+          <div className="space-y-2 border-t border-rose-300 bg-rose-50/95 px-5 py-3 text-xs dark:border-rose-800 dark:bg-rose-950/50">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-rose-800 dark:text-rose-200">
+                <AlertTriangle className="size-4 shrink-0" />
+                <span>
+                  二次确认：即将对 {checkedUnitRows.length} 张表执行软删隔离并当场物理删除（共{" "}
+                  {checkedPurgeTotal.toLocaleString("zh-CN")} 行）
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={isRunning}
+                  onClick={() => setConfirmingPurge(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  disabled={isRunning}
+                  onClick={() => void handleExecute("purge")}
+                >
+                  <Trash2 className="size-3.5" />
+                  确认立即物理清理 ({checkedPurgeTotal.toLocaleString("zh-CN")} 行)
+                </Button>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {checkedUnitRows.map((u) => (
+                <Badge
+                  key={u.unit_key}
+                  variant="outline"
+                  className="border-rose-300 bg-background font-mono text-[11px]"
+                >
+                  {u.title} ({u.unit_key}):{" "}
+                  {(u.total_anomalies + u.soft_deleted_total).toLocaleString(
+                    "zh-CN",
+                  )}{" "}
+                  行
+                </Badge>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-5 py-3 text-xs">

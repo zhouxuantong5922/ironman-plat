@@ -44,7 +44,7 @@ _SAMPLE_LIMIT = 20
 _ACTIVE_RECONCILE_TASKS: set[asyncio.Task[Any]] = set()
 _REMOTE_KEY_CACHE: dict[str, tuple[float, set[str]]] = {}
 _UNIVERSAL_REMOTE_CACHE: dict[str, tuple[float, set[str], set[str]]] = {}
-_REMOTE_KEY_CACHE_TTL_SECONDS = 300.0
+_REMOTE_KEY_CACHE_TTL_SECONDS = 1800.0
 _MAX_UNIVERSAL_REMOTE_PAGES = 2000
 _WIDE_TABLE_UPSTREAM_UNITS = frozenset(
     {
@@ -346,7 +346,7 @@ async def _fetch_remote_keys_for_anchors(
         separator=meta.business_key_extract.separator if meta.business_key_extract else "|",
         normalize=meta.business_key_extract.normalize if meta.business_key_extract else "trim_upper",
     )
-    qps = max(1, int(settings.YS_SYNC_QPS_LIMIT or 1))
+    qps = max(1, min(2, int(settings.YS_SYNC_QPS_LIMIT or 2) - 1))
     limiter = AsyncQpsLimiter(qps, db_global=True)
     token_manager = YonSuiteTokenManager()
     url = f"{settings.YS_BASE_URL.rstrip('/')}{api_cfg['path']}"
@@ -490,7 +490,7 @@ async def _fetch_remote_keys_universal(
     if cached is not None and (now_mono - cached[0]) < _REMOTE_KEY_CACHE_TTL_SECONDS:
         return "completed", cached[1], cached[2]
 
-    qps = max(1, min(5, int(settings.YS_SYNC_QPS_LIMIT or 2)))
+    qps = max(1, min(2, int(settings.YS_SYNC_QPS_LIMIT or 2) - 1))
     runner = YsMirrorSyncRunner(qps_limit=qps)
     remote_uids: set[str] = set()
     remote_biz_keys: set[str] = set()
@@ -2447,6 +2447,8 @@ async def _run_batch_reconcile_job_bg(
                         message=f"正在后台批量{action_verb}：已完成 {idx}/{total} 张表...",
                     ),
                 )
+                if remote_verify and idx < total:
+                    await asyncio.sleep(1.0)
 
             if any_mutated:
                 await _update_reconcile_job_progress(
