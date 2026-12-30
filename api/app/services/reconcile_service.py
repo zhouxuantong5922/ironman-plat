@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -32,6 +33,7 @@ from app.sync.ys_sync import (
     AsyncQpsLimiter,
     YonSuiteTokenManager,
     YsMirrorSyncRunner,
+    get_unit_inc_contract,
     is_slice_capable_domain,
     redact_sensitive,
     request_with_retry,
@@ -45,6 +47,99 @@ _ACTIVE_RECONCILE_TASKS: set[asyncio.Task[Any]] = set()
 _REMOTE_KEY_CACHE: dict[str, tuple[float, set[str]]] = {}
 _UNIVERSAL_REMOTE_CACHE: dict[str, tuple[float, set[str], set[str]]] = {}
 _REMOTE_KEY_CACHE_TTL_SECONDS = 1800.0
+# 三层分级对账阈值：平日夜间单表活跃行数超过该阈值时，对支持 pubts 的大表启用滑动时间窗对称差集核对（默认 180 天），周六晚执行全历史深扫
+_WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD = 30000
+_WEEKDAY_WINDOW_BUFFER_DAYS = 2
+# 夜间对账单表失败后最大自动重试次数与冷却分钟数
+_NIGHTLY_RETRY_MAX_ATTEMPTS = 3
+_NIGHTLY_RETRY_COOLDOWN_MINUTES = 15
+_ACCESS_TOKEN_RE = re.compile(r"(access_token=)[^&\s'\"]+", re.IGNORECASE)
+_RECONCILE_LOG_CONSTRAINT_READY = False
+
+
+async def ensure_reconcile_log_action_constraint(db: AsyncSession) -> None:
+    """幂等扩展 sync_ys_reconcile_logs.action 检查约束，兼容 v1.7.0 自动重试与部分失败动作（免新增迁移）。"""
+    global _RECONCILE_LOG_CONSTRAINT_READY
+    if _RECONCILE_LOG_CONSTRAINT_READY:
+        return
+    try:
+        cdef = (
+            await db.execute(
+                text(
+                    """
+                    SELECT pg_get_constraintdef(oid)
+                    FROM pg_constraint
+                    WHERE conrelid = 'sync_ys_reconcile_logs'::regclass
+                      AND conname = 'ck_sync_ys_reconcile_logs_action'
+                    """
+                )
+            )
+        ).scalar()
+        if cdef and "auto_retry_pending" in str(cdef) and "auto_partial_failed" in str(cdef):
+            _RECONCILE_LOG_CONSTRAINT_READY = True
+            return
+        await db.execute(
+            text(
+                "ALTER TABLE sync_ys_reconcile_logs "
+                "DROP CONSTRAINT IF EXISTS ck_sync_ys_reconcile_logs_action"
+            )
+        )
+        await db.execute(
+            text(
+                "ALTER TABLE sync_ys_reconcile_logs "
+                "ADD CONSTRAINT ck_sync_ys_reconcile_logs_action "
+                "CHECK (action IN ("
+                "'preview', 'soft_delete', 'purge', "
+                "'auto_clean_ok', 'auto_purge', 'manual_review_required', 'restore', "
+                "'auto_retry_pending', 'auto_partial_failed'))"
+            )
+        )
+        await db.commit()
+        _RECONCILE_LOG_CONSTRAINT_READY = True
+    except Exception:
+        await db.rollback()
+        logger.debug("跳过 sync_ys_reconcile_logs 约束自动扩展", exc_info=True)
+
+
+async def _resolve_weekday_window_days(
+    db: AsyncSession, override: int | None = None
+) -> int:
+    """解析平日夜间大表滑动对账窗口天数（优先级：调用显式参数 > sync_ys_settings > .env YS_WEEKDAY_RECONCILE_WINDOW_DAYS）。"""
+    if override is not None:
+        return max(15, min(730, int(override)))
+    default_days = max(
+        15,
+        min(730, int(getattr(settings, "YS_WEEKDAY_RECONCILE_WINDOW_DAYS", 180) or 180)),
+    )
+    try:
+        val = (
+            await db.execute(
+                text(
+                    "SELECT weekday_reconcile_window_days FROM sync_ys_settings WHERE id = 'default' LIMIT 1"
+                )
+            )
+        ).scalar()
+        if val is not None:
+            return max(15, min(730, int(val)))
+    except Exception:  # noqa: BLE001
+        return default_days
+    return default_days
+
+
+def _sanitize_error_text(raw: Any, max_len: int = 300) -> str:
+    """脱敏错误文本中的 access_token，防止用友临时凭证泄露至日志或前端弹窗。"""
+    cleaned = _ACCESS_TOKEN_RE.sub(r"\1***", str(raw or ""))
+    return cleaned[:max_len]
+
+
+def _is_weekly_global_reconcile_night(now_utc: Any) -> bool:
+    """判断当前夜间周期（CST 18:00 - 次日 08:00）是否属于周六夜间全局深扫窗口（周六 18:00 ~ 周日 08:00）。"""
+    now_cst = now_utc + timedelta(hours=8)
+    if now_cst.hour >= 18:
+        return now_cst.weekday() == 5  # Saturday 18:00-23:59
+    if now_cst.hour < 8:
+        return now_cst.weekday() == 6  # Sunday 00:00-07:59
+    return False
 _MAX_UNIVERSAL_REMOTE_PAGES = 2000
 _WIDE_TABLE_UPSTREAM_UNITS = frozenset(
     {
@@ -177,6 +272,7 @@ async def _classify_unit_rows(
     remote_keys: set[str] | None,
     remote_row_uids: set[str] | None = None,
     checked_product_ids: set[str] | None = None,
+    remote_min_pubts: str | None = None,
 ) -> dict[str, Any]:
     meta = get_table_meta(unit_key)
     if not meta.reconcile.enabled:
@@ -234,6 +330,7 @@ async def _classify_unit_rows(
     ) and "deleted_remote" in (meta.reconcile.categories or [])
 
     require_cost_posted = unit_key in {"scm_material_out", "scm_pur_in", "sales_out"}
+    remote_scope_candidates = 0
     for row in rows:
         anchor_key = str(row["anchor_key"] or "")
         if check_orphan and (not anchor_key or anchor_key not in anchor_keys):
@@ -247,7 +344,15 @@ async def _classify_unit_rows(
                 in_remote_scope = bool(pid and pid in checked_product_ids) and not bool(
                     row["is_frozen"]
                 )
+            elif remote_min_pubts is not None:
+                norm_pubts = str(row["pubts"] or "").strip().replace("T", " ")[:19]
+                in_remote_scope = (
+                    not bool(row["is_frozen"])
+                    and len(norm_pubts) >= 10
+                    and norm_pubts >= remote_min_pubts
+                )
             if in_remote_scope:
+                remote_scope_candidates += 1
                 row_uid_val = str(row["row_uid"] or "").strip()
                 biz_key_val = str(row["biz_key"] or "").strip()
                 matched_uid = bool(
@@ -307,6 +412,11 @@ async def _classify_unit_rows(
     return {
         "meta": meta,
         "total_candidates": len(rows),
+        "remote_scope_candidates": (
+            remote_scope_candidates
+            if (checked_product_ids is not None or remote_min_pubts is not None)
+            else len(rows)
+        ),
         "would_freeze_ids": would_freeze_ids,
         "would_freeze_samples": [
             _row_sample(r) for r in rows if str(r["id"]) in would_freeze_id_set
@@ -470,8 +580,10 @@ async def _fetch_remote_keys_universal(
     meta: TableSyncMeta,
     *,
     progress_cb: Any = None,
+    pubts_fetch_start: str | None = None,
+    pubts_fetch_end_lt: str | None = None,
 ) -> tuple[str, set[str] | None, set[str] | None]:
-    """[YS_MIRROR_RECONCILE_V1_5_1] 通用远端全量主键差集扫描（含完整性闸门，防半截数据误删全量底账）。"""
+    """[YS_MIRROR_RECONCILE_V1_5_1] 通用远端全量或滑动窗口主键差集扫描（含完整性闸门，防半截数据误删底账）。"""
     api_cfg = UNIT_API_CONFIG_MAP.get(unit_key)
     if not api_cfg:
         return "skipped_unsupported", None, None
@@ -485,10 +597,14 @@ async def _fetch_remote_keys_universal(
     ):
         return "skipped_period_scoped", None, None
 
+    cache_key = (
+        f"{unit_key}::pubts>={pubts_fetch_start[:10]}" if pubts_fetch_start else unit_key
+    )
+    done_status = "completed_windowed" if pubts_fetch_start else "completed"
     now_mono = time.monotonic()
-    cached = _UNIVERSAL_REMOTE_CACHE.get(unit_key)
+    cached = _UNIVERSAL_REMOTE_CACHE.get(cache_key)
     if cached is not None and (now_mono - cached[0]) < _REMOTE_KEY_CACHE_TTL_SECONDS:
-        return "completed", cached[1], cached[2]
+        return done_status, cached[1], cached[2]
 
     qps = max(1, min(2, int(settings.YS_SYNC_QPS_LIMIT or 2) - 1))
     runner = YsMirrorSyncRunner(qps_limit=qps)
@@ -506,6 +622,8 @@ async def _fetch_remote_keys_universal(
                 unit_key,
                 page,
                 page_size=page_size,
+                pubts_start=pubts_fetch_start,
+                pubts_end_lt=pubts_fetch_end_lt,
                 db=db,
             )
             records = page_data.get("records") or []
@@ -543,8 +661,8 @@ async def _fetch_remote_keys_universal(
     if reported_total is not None and reported_total > 0 and len(remote_uids) == 0:
         return "skipped_empty_guard", None, None
 
-    _UNIVERSAL_REMOTE_CACHE[unit_key] = (time.monotonic(), remote_biz_keys, remote_uids)
-    return "completed", remote_biz_keys, remote_uids
+    _UNIVERSAL_REMOTE_CACHE[cache_key] = (time.monotonic(), remote_biz_keys, remote_uids)
+    return done_status, remote_biz_keys, remote_uids
 
 
 async def _resolve_remote_verification(
@@ -554,8 +672,10 @@ async def _resolve_remote_verification(
     anchor_ctx: dict[str, Any],
     *,
     progress_cb: Any = None,
+    pubts_fetch_start: str | None = None,
+    pubts_fetch_end_lt: str | None = None,
 ) -> tuple[str, set[str] | None, set[str] | None, list[str]]:
-    """统一路由远端已删单复核：BOM 走锚点产品批次查询，其余非按期表走通用全量主键差集扫描。"""
+    """统一路由远端已删单复核：BOM 走锚点产品批次查询，其余非按期表走通用全量或滑动时间窗主键差集扫描。"""
     if meta.anchor_key_extract is not None and meta.upstream_anchor_table:
         remote_product_ids = await _remote_check_product_ids(db, unit_key, meta, anchor_ctx)
         if (settings.YS_SYNC_MODE or "mock").lower() != "live":
@@ -565,8 +685,12 @@ async def _resolve_remote_verification(
         r_keys = await _fetch_remote_keys_for_anchors(unit_key, meta, remote_product_ids)
         return "completed", r_keys, None, remote_product_ids
 
+    extra_kw: dict[str, Any] = {"progress_cb": progress_cb}
+    if pubts_fetch_start is not None:
+        extra_kw["pubts_fetch_start"] = pubts_fetch_start
+        extra_kw["pubts_fetch_end_lt"] = pubts_fetch_end_lt
     status_code, r_biz, r_uids = await _fetch_remote_keys_universal(
-        db, unit_key, meta, progress_cb=progress_cb
+        db, unit_key, meta, **extra_kw
     )
     return status_code, r_biz, r_uids, []
 
@@ -1152,6 +1276,7 @@ async def run_unit_nightly_auto_reconcile(
     *,
     grace_days: int | None = None,
     force_remote: bool = False,
+    window_days: int | None = None,
 ) -> dict[str, Any]:
     """[YS_MIRROR_RECONCILE_V1_6_0] 夜间「同步一表 -> 紧接着自动 API 对账并物理清理一表」：
     1) 终态锚点记录自动冻结；
@@ -1161,6 +1286,7 @@ async def run_unit_nightly_auto_reconcile(
        但同表的 orphan / duplicate 与历史隔离池仍照常自动物理清理。
     """
     meta = get_table_meta(unit_key)
+    await ensure_reconcile_log_action_constraint(db)
     frozen_count = await apply_freeze_rules(db, unit_key, commit=False, grace_days=grace_days)
     if not meta.reconcile.enabled:
         await db.commit()
@@ -1177,12 +1303,73 @@ async def run_unit_nightly_auto_reconcile(
     if meta.upstream_anchor_table:
         await ensure_keys_backfilled(db, meta.upstream_anchor_table)
 
+    now_utc_check = utc_now_naive()
+    is_weekly_global = _is_weekly_global_reconcile_night(now_utc_check)
+    active_row_cnt = int(
+        (
+            await db.execute(
+                text(
+                    """
+                    SELECT COUNT(*) FROM sync_ys_records
+                    WHERE unit_key = :unit_key AND is_mock = false
+                      AND COALESCE(status, '') <> 'DELETED'
+                      AND COALESCE(sync_status, 'active') = 'active'
+                    """
+                ),
+                {"unit_key": unit_key},
+            )
+        ).scalar_one()
+        or 0
+    )
     remote_status = "skipped"
+    remote_error_msg: str | None = None
     remote_keys: set[str] | None = None
     remote_row_uids: set[str] | None = None
     checked_pids: set[str] | None = None
+    local_min_pubts: str | None = None
+    applied_window_days: int | None = None
     allow_remote = force_remote or (settings.YS_SYNC_MODE or "mock").lower() == "live"
-    if allow_remote and "deleted_remote" in (meta.reconcile.categories or []):
+    is_anchor_batch = meta.anchor_key_extract is not None and bool(meta.upstream_anchor_table)
+    is_weekday_heavy = (
+        not force_remote
+        and not is_weekly_global
+        and not is_anchor_batch
+        and active_row_cnt > _WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD
+    )
+    pubts_fetch_start: str | None = None
+    pubts_fetch_end_lt: str | None = None
+    skip_heavy_on_weekday = False
+    if is_weekday_heavy:
+        api_cfg = UNIT_API_CONFIG_MAP.get(unit_key) or {}
+        api_style = str(api_cfg.get("style") or "")
+        fmode = str(get_unit_inc_contract(unit_key).get("filter_mode") or "")
+        supports_pubts_window = (
+            fmode in ("pubts_simplevo", "top_pubts_range")
+            and api_style not in ("voucher_pager", "inventory_cost_upstream", "dedicated_audit_ods")
+            and not is_slice_capable_domain(unit_key)
+        )
+        if supports_pubts_window:
+            applied_window_days = await _resolve_weekday_window_days(db, window_days)
+            now_cst = now_utc_check + timedelta(hours=8)
+            local_min_pubts = (now_cst - timedelta(days=applied_window_days)).strftime(
+                "%Y-%m-%d 00:00:00"
+            )
+            pubts_fetch_start = (
+                now_cst - timedelta(days=applied_window_days + _WEEKDAY_WINDOW_BUFFER_DAYS)
+            ).strftime("%Y-%m-%d 00:00:00")
+            pubts_fetch_end_lt = (now_cst + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+        elif (
+            api_style in ("voucher_pager", "inventory_cost_upstream", "dedicated_audit_ods")
+            or is_slice_capable_domain(unit_key)
+        ):
+            # 交由下游 _resolve_remote_verification 标记 skipped_period_scoped
+            skip_heavy_on_weekday = False
+        else:
+            skip_heavy_on_weekday = True
+
+    if skip_heavy_on_weekday:
+        remote_status = "deferred_weekly_global"
+    elif allow_remote and "deleted_remote" in (meta.reconcile.categories or []):
         try:
             anchor_ctx = await _load_anchor_context(db, meta)
             (
@@ -1190,23 +1377,31 @@ async def run_unit_nightly_auto_reconcile(
                 remote_keys,
                 remote_row_uids,
                 remote_product_ids,
-            ) = await _resolve_remote_verification(db, unit_key, meta, anchor_ctx)
-            if (
-                meta.anchor_key_extract is not None
-                and meta.upstream_anchor_table
-                and remote_status == "completed"
-            ):
-                checked_pids = set(remote_product_ids)
-        except Exception:
-            logger.warning(
-                "Nightly unit remote API verify failed for %s, degrading to local reconcile",
-                unit_key,
-                exc_info=True,
+            ) = await asyncio.wait_for(
+                _resolve_remote_verification(
+                    db,
+                    unit_key,
+                    meta,
+                    anchor_ctx,
+                    pubts_fetch_start=pubts_fetch_start,
+                    pubts_fetch_end_lt=pubts_fetch_end_lt,
+                ),
+                timeout=300.0 if is_weekly_global else 180.0,
             )
-            remote_status = "degraded_local_only"
+            if is_anchor_batch and remote_status == "completed":
+                checked_pids = set(remote_product_ids)
+        except Exception as remote_exc:  # noqa: BLE001
+            remote_error_msg = _sanitize_error_text(remote_exc, max_len=200)
+            logger.warning(
+                "Nightly unit remote API verify failed for %s (%s), marked retry_pending",
+                unit_key,
+                remote_error_msg,
+            )
+            remote_status = "retry_pending"
             remote_keys = None
             remote_row_uids = None
             checked_pids = None
+            local_min_pubts = None
 
     classified = await _classify_unit_rows(
         db,
@@ -1214,10 +1409,12 @@ async def run_unit_nightly_auto_reconcile(
         remote_keys=remote_keys,
         remote_row_uids=remote_row_uids,
         checked_product_ids=checked_pids,
+        remote_min_pubts=local_min_pubts,
     )
     now = utc_now_naive()
     category_ids = classified["category_ids"]
     total_cand = max(1, int(classified["total_candidates"]))
+    del_remote_denom = max(1, int(classified.get("remote_scope_candidates") or total_cand))
     counts: dict[str, int] = {}
     soft_deleted = 0
     sampled_rows: list[dict[str, Any]] = []
@@ -1231,7 +1428,7 @@ async def run_unit_nightly_auto_reconcile(
         if (
             cat == "deleted_remote"
             and len(cat_ids) > 1000
-            and (len(cat_ids) / total_cand) > 0.50
+            and (len(cat_ids) / del_remote_denom) > 0.50
         ):
             partial_window_tripped = True
             counts[cat] = 0
@@ -1253,7 +1450,7 @@ async def run_unit_nightly_auto_reconcile(
                     "counts": json.dumps({"deleted_remote": len(cat_ids)}, ensure_ascii=False),
                     "affected": len(cat_ids),
                     "summary": (
-                        f"全量底账切片保护：远端判删 {len(cat_ids)} 条（占比 {len(cat_ids) / total_cand:.1%} > 50%），"
+                        f"全量底账切片保护：远端判删 {len(cat_ids)} 条（占比 {len(cat_ids) / del_remote_denom:.1%} > 50%），"
                         "疑似接口仅返回局部时间窗，已保护历史底账并跳过远端判删"
                     ),
                     "now": now,
@@ -1318,13 +1515,28 @@ async def run_unit_nightly_auto_reconcile(
         {"unit_key": unit_key, "now": now},
     )
 
-    log_action = "auto_purge" if (purged > 0 or soft_deleted > 0) else "auto_clean_ok"
-    summary_parts = [f"冻结 {frozen_count} 条", f"远端复核={remote_status}"]
+    if remote_status == "retry_pending":
+        log_action = "auto_retry_pending"
+    elif purged > 0 or soft_deleted > 0:
+        log_action = "auto_purge"
+    else:
+        log_action = "auto_clean_ok"
+    tier_tag = "L3周六全局深扫" if is_weekly_global else "L2平日夜间分级"
+    remote_desc = (
+        f"{remote_status}(近{applied_window_days}天对称窗)"
+        if applied_window_days and remote_status == "completed_windowed"
+        else remote_status
+    )
+    summary_parts = [tier_tag, f"冻结 {frozen_count} 条", f"远端复核={remote_desc}"]
+    if remote_error_msg:
+        summary_parts.append(f"待重试原因：{remote_error_msg}")
     if soft_deleted > 0 or purged > 0:
         cat_desc = "，".join(f"{k}:{v}" for k, v in counts.items() if v > 0) or "历史隔离池"
         summary_parts.append(f"自动隔离 {soft_deleted} 条（{cat_desc}）并当场物理清理 {purged} 条")
-    else:
-        summary_parts.append("全表一致无异常")
+    elif remote_status == "deferred_weekly_global":
+        summary_parts.append(f"超大表({active_row_cnt}行,无pubts窗)平日仅做本地去重冻结，远端全扫留待周六晚")
+    elif remote_status != "retry_pending":
+        summary_parts.append("核对范围内全表一致无异常")
 
     await db.execute(
         text(
@@ -1361,6 +1573,7 @@ async def run_unit_nightly_auto_reconcile(
         "unit_key": unit_key,
         "frozen_count": frozen_count,
         "remote_status": remote_status,
+        "window_days": applied_window_days,
         "category_counts": counts,
         "soft_deleted": soft_deleted,
         "purged": purged,
@@ -1374,35 +1587,53 @@ async def run_nightly_auto_reconcile(
     purge_days: int = 0,
     max_auto_soft_delete_ratio: float = 0.50,
     max_auto_soft_delete_rows: int = 1000000,
+    window_days: int | None = None,
 ) -> dict[str, Any]:
     """夜间（CST 18:00-08:00）全库收尾兜底对账：
     对本夜尚未通过「同步一表 -> 对账一表」执行过的启用表按拓扑序补齐 API 对账与当场物理清理（purge_days=0），
     并写入 '_nightly_summary' 完成哨兵供次日晨报展示。
     """
     _ = (purge_days, max_auto_soft_delete_ratio, max_auto_soft_delete_rows)
+    await ensure_reconcile_log_action_constraint(db)
     now_utc = utc_now_naive()
     cycle_start_utc = _nightly_cycle_start_utc(now_utc)
     if cycle_start_utc is None:
         return {"skipped": True, "reason": "outside_nightly_reconcile_window"}
 
-    done_keys = set(
-        (
-            await db.execute(
-                text(
-                    """
-                    SELECT DISTINCT unit_key
-                    FROM sync_ys_reconcile_logs
-                    WHERE operator_id = 'auto_nightly'
-                      AND created_at >= :cycle_start
-                    """
-                ),
-                {"cycle_start": cycle_start_utc},
-            )
+    log_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT unit_key, action, created_at
+                FROM sync_ys_reconcile_logs
+                WHERE operator_id = 'auto_nightly'
+                  AND created_at >= :cycle_start
+                ORDER BY created_at ASC
+                """
+            ),
+            {"cycle_start": cycle_start_utc},
         )
-        .scalars()
-        .all()
-    )
-    if "_nightly_summary" in done_keys:
+    ).mappings().all()
+
+    # 仅将真正成功的动作记为已完成；auto_retry_pending 会进入夜间自动重试闭环
+    succeeded_keys: set[str] = set()
+    retry_attempts: dict[str, int] = defaultdict(int)
+    last_retry_at: dict[str, Any] = {}
+    summary_done_ok = False
+    for lr in log_rows:
+        luk = str(lr["unit_key"])
+        lact = str(lr["action"] or "")
+        if luk == "_nightly_summary":
+            if lact in ("auto_clean_ok", "auto_partial_failed"):
+                summary_done_ok = True
+            continue
+        if lact in ("auto_clean_ok", "auto_purge", "manual_review_required"):
+            succeeded_keys.add(luk)
+        elif lact == "auto_retry_pending":
+            retry_attempts[luk] += 1
+            last_retry_at[luk] = lr["created_at"]
+
+    if summary_done_ok:
         return {"skipped": True, "reason": "already_ran_tonight"}
 
     metas = sorted(
@@ -1412,22 +1643,82 @@ async def run_nightly_auto_reconcile(
     total_soft = 0
     total_purged = 0
     manual_review_units: list[str] = []
+    still_pending_units: list[str] = []
+    exhausted_failed_units: list[str] = []
+    cooldown_delta = timedelta(minutes=_NIGHTLY_RETRY_COOLDOWN_MINUTES)
 
     for meta in metas:
         uk = meta.unit_key
-        if uk in done_keys:
+        if uk in succeeded_keys:
+            continue
+        attempts = retry_attempts.get(uk, 0)
+        if attempts >= _NIGHTLY_RETRY_MAX_ATTEMPTS:
+            exhausted_failed_units.append(f"{meta.title}({uk})")
+            continue
+        prev_ts = last_retry_at.get(uk)
+        if prev_ts is not None and (utc_now_naive() - prev_ts) < cooldown_delta:
+            still_pending_units.append(uk)
             continue
         try:
-            res = await run_unit_nightly_auto_reconcile(db, uk)
+            res = await run_unit_nightly_auto_reconcile(db, uk, window_days=window_days)
             total_soft += int(res.get("soft_deleted") or 0)
             total_purged += int(res.get("purged") or 0)
             if res.get("partial_window_tripped"):
                 manual_review_units.append(f"{meta.title}({uk})")
-        except Exception:
-            logger.warning("Nightly sweep auto-reconcile failed for unit=%s", uk, exc_info=True)
+            if res.get("remote_status") == "retry_pending":
+                if attempts + 1 >= _NIGHTLY_RETRY_MAX_ATTEMPTS:
+                    exhausted_failed_units.append(f"{meta.title}({uk})")
+                else:
+                    still_pending_units.append(uk)
+            else:
+                succeeded_keys.add(uk)
+            await asyncio.sleep(1.0)
+        except Exception as sweep_exc:  # noqa: BLE001
+            err_clean = _sanitize_error_text(sweep_exc, max_len=200)
+            logger.warning("Nightly sweep auto-reconcile failed for unit=%s: %s", uk, err_clean)
             await db.rollback()
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_reconcile_logs (
+                        id, unit_key, action, category_counts, affected_rows, purged_rows,
+                        sampled_rows, sql_summary, operator_id, created_at
+                    ) VALUES (
+                        :id, :unit_key, 'auto_retry_pending', '{}'::jsonb,
+                        0, 0, '[]'::jsonb, :summary, 'auto_nightly', :now
+                    )
+                    """
+                ),
+                {
+                    "id": f"rec-{uuid.uuid4().hex[:24]}",
+                    "unit_key": uk,
+                    "summary": f"夜间自动对账异常待重试（第 {attempts + 1}/{_NIGHTLY_RETRY_MAX_ATTEMPTS} 次）：{err_clean}",
+                    "now": utc_now_naive(),
+                },
+            )
+            await db.commit()
+            if attempts + 1 >= _NIGHTLY_RETRY_MAX_ATTEMPTS:
+                exhausted_failed_units.append(f"{meta.title}({uk})")
+            else:
+                still_pending_units.append(uk)
 
-    # 汇总今夜全部单表 + 兜底自动对账战果，写入收尾哨兵防止本夜重复兜底扫描
+    # 若仍有待冷却重试的表，本轮不写入最终收口哨兵，留待下一轮 Worker 自动重试
+    if still_pending_units:
+        logger.info(
+            "Nightly reconcile leaving %d units pending retry after cooldown: %s",
+            len(still_pending_units),
+            still_pending_units[:8],
+        )
+        return {
+            "skipped": False,
+            "total_soft_deleted": total_soft,
+            "total_purged": total_purged,
+            "pending_retry_units": still_pending_units,
+            "exhausted_failed_units": exhausted_failed_units,
+            "manual_review_units": manual_review_units,
+        }
+
+    # 全部成功或已耗尽重试，写入今夜收口哨兵（若有耗尽重试表则明确标记 auto_partial_failed 供晨报高亮）
     agg = (
         (
             await db.execute(
@@ -1436,7 +1727,10 @@ async def run_nightly_auto_reconcile(
                     SELECT
                         COALESCE(SUM(affected_rows), 0) AS soft_sum,
                         COALESCE(SUM(purged_rows), 0) AS purged_sum,
-                        COUNT(DISTINCT unit_key) FILTER (WHERE unit_key <> '_nightly_summary') AS unit_cnt
+                        COUNT(DISTINCT unit_key) FILTER (
+                            WHERE unit_key <> '_nightly_summary'
+                              AND action IN ('auto_clean_ok', 'auto_purge', 'manual_review_required')
+                        ) AS unit_cnt
                     FROM sync_ys_reconcile_logs
                     WHERE operator_id = 'auto_nightly'
                       AND created_at >= :cycle_start
@@ -1451,6 +1745,15 @@ async def run_nightly_auto_reconcile(
     night_units = int(agg["unit_cnt"] or 0)
     night_soft = int(agg["soft_sum"] or 0)
     night_purged = int(agg["purged_sum"] or 0)
+    is_weekly = _is_weekly_global_reconcile_night(now_utc)
+    mode_label = "L3周六全局深扫" if is_weekly else "L2平日夜间分级"
+    final_action = "auto_partial_failed" if exhausted_failed_units else "auto_clean_ok"
+    fail_note = (
+        f"；以下 {len(exhausted_failed_units)} 张表重试 {_NIGHTLY_RETRY_MAX_ATTEMPTS} 次仍失败："
+        + "、".join(exhausted_failed_units[:10])
+        if exhausted_failed_units
+        else "（全部表已达标收口）"
+    )
     await db.execute(
         text(
             """
@@ -1458,16 +1761,17 @@ async def run_nightly_auto_reconcile(
                 id, unit_key, action, category_counts, affected_rows, purged_rows,
                 sampled_rows, sql_summary, operator_id, created_at
             ) VALUES (
-                :id, '_nightly_summary', 'auto_clean_ok', '{}'::jsonb,
+                :id, '_nightly_summary', :action, '{}'::jsonb,
                 0, 0, '[]'::jsonb, :summary, 'auto_nightly', :now
             )
             """
         ),
         {
             "id": f"rec-{uuid.uuid4().hex[:24]}",
+            "action": final_action,
             "summary": (
-                f"夜间 18:00-08:00 逐表 API 自动对账清理收口：已核对 {night_units} 张表，"
-                f"自动隔离 {night_soft} 条、当场物理清理 {night_purged} 条（无需人工确认）"
+                f"[{mode_label}] 夜间 18:00-08:00 自动对账收口：达标 {night_units} 张表，"
+                f"自动隔离 {night_soft} 条、当场物理清理 {night_purged} 条{fail_note}"
             ),
             "now": utc_now_naive(),
         },
@@ -1480,7 +1784,120 @@ async def run_nightly_auto_reconcile(
         "total_purged": total_purged,
         "night_total_soft_deleted": night_soft,
         "night_total_purged": night_purged,
+        "exhausted_failed_units": exhausted_failed_units,
         "manual_review_units": manual_review_units,
+    }
+
+
+async def run_hourly_daytime_reconcile(
+    db: AsyncSession,
+    *,
+    core_units: list[str] | tuple[str, ...],
+    interval_minutes: int = 60,
+    refresh_wide_tables: bool = True,
+) -> dict[str, Any]:
+    """L1 日间小时级轻量自动校核（CST 08:00-18:00 每小时执行一次）：
+    严格不调用远端用友 OpenAPI（0 消耗白天 QPS、0 触发 429），仅针对当日核心活跃表执行
+    本地无锚点孤单/历史重复行清理与隔离池物理删除，保障白天新增数据每小时自动自愈。
+    """
+    now_utc = utc_now_naive()
+    now_cst = now_utc + timedelta(hours=8)
+    if not (8 <= now_cst.hour < 18):
+        return {"skipped": True, "reason": "outside_daytime_window"}
+
+    cutoff = now_utc - timedelta(minutes=max(15, int(interval_minutes)))
+    recent_hourly = (
+        await db.execute(
+            text(
+                """
+                SELECT id FROM sync_ys_reconcile_logs
+                WHERE unit_key = '_hourly_summary'
+                  AND operator_id = 'auto_hourly'
+                  AND created_at >= :cutoff
+                LIMIT 1
+                """
+            ),
+            {"cutoff": cutoff},
+        )
+    ).first()
+    if recent_hourly is not None:
+        return {"skipped": True, "reason": "hourly_interval_not_elapsed"}
+
+    total_soft = 0
+    total_purged = 0
+    checked_units = 0
+    for uk in core_units:
+        if uk not in UNIT_API_CONFIG_MAP:
+            continue
+        meta = get_table_meta(uk)
+        if not meta.reconcile.enabled:
+            continue
+        try:
+            res_soft = await execute_reconcile(
+                db,
+                uk,
+                mode="soft",
+                remote_verify=False,
+                operator_id="auto_hourly",
+                refresh_wide_tables=False,
+            )
+            res_purge = await execute_reconcile(
+                db,
+                uk,
+                mode="purge",
+                purge_days=0,
+                remote_verify=False,
+                operator_id="auto_hourly",
+                refresh_wide_tables=False,
+            )
+            checked_units += 1
+            total_soft += int(res_soft.get("affected_rows") or 0)
+            total_purged += int(res_purge.get("purged_rows") or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Hourly L1 reconcile skipped for %s: %s", uk, _sanitize_error_text(exc))
+            await db.rollback()
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO sync_ys_reconcile_logs (
+                id, unit_key, action, category_counts, affected_rows, purged_rows,
+                sampled_rows, sql_summary, operator_id, created_at
+            ) VALUES (
+                :id, '_hourly_summary', :action, '{}'::jsonb,
+                :soft, :purged, '[]'::jsonb, :summary, 'auto_hourly', :now
+            )
+            """
+        ),
+        {
+            "id": f"rec-{uuid.uuid4().hex[:24]}",
+            "action": "auto_purge" if (total_soft > 0 or total_purged > 0) else "auto_clean_ok",
+            "soft": total_soft,
+            "purged": total_purged,
+            "summary": (
+                f"[L1日间小时级轻量校核] 已零API核验 {checked_units} 张核心活跃表，"
+                f"隔离 {total_soft} 条、物理清理 {total_purged} 条"
+            ),
+            "now": utc_now_naive(),
+        },
+    )
+    await db.commit()
+    if total_soft > 0 or total_purged > 0:
+        from app.services.sync_service import invalidate_watermark_stats_cache
+
+        invalidate_watermark_stats_cache()
+        if refresh_wide_tables:
+            try:
+                from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+                await refresh_all_wide_tables(db)
+            except Exception:
+                logger.warning("L1 日间小时校核后联动刷新宽表失败", exc_info=True)
+    return {
+        "skipped": False,
+        "checked_units": checked_units,
+        "total_soft_deleted": total_soft,
+        "total_purged": total_purged,
     }
 
 
@@ -1638,20 +2055,30 @@ async def get_overnight_sync_report(db: AsyncSession) -> dict[str, Any]:
     last_nightly_at: str | None = None
     last_nightly_summary: str | None = None
     for r in rec_rows:
+        uk_val = str(r["unit_key"] or "")
+        is_virtual_summary = uk_val.startswith("_")
         act = str(r["action"] or "")
         if str(r["operator_id"] or "") == "auto_nightly":
             nightly_reconcile_ran = True
             if last_nightly_at is None and r["created_at"] is not None:
                 last_nightly_at = r["created_at"].isoformat()
                 last_nightly_summary = str(r["sql_summary"] or "")[:160]
+        if act == "auto_partial_failed":
+            manual_review_alerts.append(
+                str(r["sql_summary"] or "夜间部分表自动对账重试耗尽，需人工复核")[:200]
+            )
+            continue
+        if is_virtual_summary:
+            # 跳过 _hourly_summary / _nightly_summary 汇总行，防止与单表日志重复累加 24h 行数
+            continue
         if act == "soft_delete":
             auto_soft_24h += int(r["affected_rows"] or 0)
-        elif act in ("purge", "auto_purge"):
+        elif act in ("purge", "auto_purge", "auto_retry_pending"):
             auto_purge_24h += int(r["purged_rows"] or 0)
-            if act == "auto_purge":
+            if act in ("auto_purge", "auto_retry_pending"):
                 auto_soft_24h += int(r["affected_rows"] or 0)
         elif act == "manual_review_required":
-            manual_review_alerts.append(f"{title_map.get(str(r['unit_key']), r['unit_key'])}：{r['sql_summary']}")
+            manual_review_alerts.append(f"{title_map.get(uk_val, uk_val)}：{r['sql_summary']}")
 
     if last_nightly_at is None:
         latest_nightly = (
@@ -2297,13 +2724,16 @@ async def _run_batch_reconcile_job_bg(
                             }
                         )
                     elif job_type == "soft":
-                        res_soft = await execute_reconcile(
-                            db,
-                            uk,
-                            mode="soft",
-                            remote_verify=remote_verify,
-                            operator_id=operator_id,
-                            refresh_wide_tables=False,
+                        res_soft = await asyncio.wait_for(
+                            execute_reconcile(
+                                db,
+                                uk,
+                                mode="soft",
+                                remote_verify=remote_verify,
+                                operator_id=operator_id,
+                                refresh_wide_tables=False,
+                            ),
+                            timeout=per_unit_timeout_sec,
                         )
                         cc = res_soft.get("category_counts") or {}
                         c_orphan = int(cc.get("orphan") or 0)
@@ -2339,22 +2769,28 @@ async def _run_batch_reconcile_job_bg(
                         )
                     else:
                         # job_type == "purge": 一键先软删隔离新异常、再立即按 purge_days(默认 0) 物理清理
-                        res_soft = await execute_reconcile(
-                            db,
-                            uk,
-                            mode="soft",
-                            remote_verify=remote_verify,
-                            operator_id=operator_id,
-                            refresh_wide_tables=False,
+                        res_soft = await asyncio.wait_for(
+                            execute_reconcile(
+                                db,
+                                uk,
+                                mode="soft",
+                                remote_verify=remote_verify,
+                                operator_id=operator_id,
+                                refresh_wide_tables=False,
+                            ),
+                            timeout=per_unit_timeout_sec,
                         )
-                        res_purge = await execute_reconcile(
-                            db,
-                            uk,
-                            mode="purge",
-                            purge_days=max(0, purge_days),
-                            remote_verify=False,
-                            operator_id=operator_id,
-                            refresh_wide_tables=False,
+                        res_purge = await asyncio.wait_for(
+                            execute_reconcile(
+                                db,
+                                uk,
+                                mode="purge",
+                                purge_days=max(0, purge_days),
+                                remote_verify=False,
+                                operator_id=operator_id,
+                                refresh_wide_tables=False,
+                            ),
+                            timeout=per_unit_timeout_sec,
                         )
                         cc = res_soft.get("category_counts") or {}
                         c_orphan = int(cc.get("orphan") or 0)
@@ -2414,7 +2850,7 @@ async def _run_batch_reconcile_job_bg(
                     )
                 except Exception as unit_exc:
                     await db.rollback()
-                    err_text = str(getattr(unit_exc, "detail", None) or unit_exc)[:300]
+                    err_text = _sanitize_error_text(getattr(unit_exc, "detail", None) or unit_exc)
                     logger.warning(
                         "Batch reconcile unit %s failed: %s", uk, err_text, exc_info=True
                     )
@@ -2514,14 +2950,17 @@ async def _run_batch_reconcile_job_bg(
         except Exception as exc:
             logger.warning("Async batch reconcile job %s failed", job_id, exc_info=True)
             await db.rollback()
-            err_msg = getattr(exc, "detail", None) or str(exc) or "批量异步对账任务执行失败"
+            err_msg = _sanitize_error_text(
+                getattr(exc, "detail", None) or exc or "批量异步对账任务执行失败",
+                max_len=2000,
+            )
             await _update_reconcile_job_progress(
                 db,
                 job_id,
                 status_val="failed",
                 progress_pct=100,
                 progress_stage="执行失败",
-                error_message=str(err_msg),
+                error_message=err_msg,
                 finished_at=utc_now_naive(),
             )
 

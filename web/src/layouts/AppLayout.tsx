@@ -4,7 +4,6 @@ import {
   Database,
   FileCode2,
   KeyRound,
-  Layers,
   Loader2,
   LogOut,
   Menu,
@@ -215,12 +214,12 @@ export default function AppLayout() {
               onClick={() => setMobileOpen(false)}
               className="flex min-w-0 items-center gap-2.5"
             >
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-blue-700 text-white shadow-2xs">
-                <Layers className="size-5" />
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 shadow-2xs dark:border-border dark:bg-slate-900">
+                <img src="/ironman-logo.svg" alt="铁人LOGO" className="size-full object-contain" />
               </div>
               <div className="min-w-0">
                 <div className="truncate text-sm font-bold text-slate-900 dark:text-foreground">
-                  企业统一数智平台
+                  铁人统一数智平台
                 </div>
                 <div className="truncate text-[11px] text-slate-500 dark:text-muted-foreground">
                   对标 YS 业务域 · 部门角色赋权

@@ -139,6 +139,7 @@ export interface SyncSettingsItem {
   readonly daytime_qps_limit?: number;
   readonly night_qps_limit?: number;
   readonly night_reconcile_enabled?: boolean;
+  readonly weekday_reconcile_window_days?: number;
   readonly sync_time_scope_mode?: "all" | "since_year" | "recent_months" | string;
   readonly sync_time_scope_value?: number;
 }
@@ -160,6 +161,7 @@ export interface SyncSettingsUpdateRequest {
   readonly daytime_qps_limit?: number;
   readonly night_qps_limit?: number;
   readonly night_reconcile_enabled?: boolean;
+  readonly weekday_reconcile_window_days?: number;
   readonly sync_time_scope_mode?: "all" | "since_year" | "recent_months";
   readonly sync_time_scope_value?: number;
 }

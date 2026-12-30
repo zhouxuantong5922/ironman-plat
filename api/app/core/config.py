@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     YS_SYNC_QPS_LIMIT: int = 5
     YS_SYNC_MAX_PAGES: int = 50
     YS_WORKER_POLL_SECONDS: int = 60
+    # 平日夜间对 >3 万行分页大表的 pubts 对称滑动对账窗口天数（默认 180 天，周六晚仍执行全历史深扫）
+    YS_WEEKDAY_RECONCILE_WINDOW_DAYS: int = 180
 
     # 用友 YonSuite OpenAPI 连接选填配置（mock 模式与单测可留空）
     YS_BASE_URL: str = ""
@@ -117,6 +119,35 @@ class Settings(BaseSettings):
     DINGTALK_SYNC_MODE: str = "mock"  # mock | live
     DINGTALK_SYNC_INTERVAL_MINUTES: int = 60
     DINGTALK_API_TIMEOUT_SECONDS: float = 20.0
+    DINGTALK_AGENT_ID: str = ""  # 钉钉企业内部应用 AgentId（用于审批方案 A 推送工作通知卡片）
+
+    # 公共 OIDC 身份中台（钉钉登录转标准 OIDC 1.0，供群晖 DSM / WeKnora / Grafana 等通用接入）
+    OIDC_ISSUER: str = ""  # 留空时按请求头自动推导 http(s)://<host>/api/oidc
+    OIDC_RSA_PRIVATE_KEY_PEM: str = ""  # 优先读取环境变量 PEM；留空时自动读写挂载目录持久化密钥文件
+    OIDC_RSA_PRIVATE_KEY_PATH: str = "data/oidc_rsa_private.pem"
+    OIDC_CODE_EXPIRE_SECONDS: int = 120
+    OIDC_TOKEN_EXPIRE_SECONDS: int = 3600
+    OIDC_EMAIL_DOMAIN: str = "ironman.local"
+
+    # 群晖 NAS Web API 集成配置（默认 mock 隔离；平台仅做控制面移交编排，上传/下载直接跳转群晖）
+    SYNOLOGY_MODE: str = "mock"  # mock | live
+    SYNOLOGY_BASE_URL: str = "http://192.168.60.205:5000"  # 后端调群晖 Web API 地址
+    SYNOLOGY_WEB_URL: str = ""  # 浏览器端跳转群晖打开/上传/下载 URL（留空时复用 SYNOLOGY_BASE_URL）
+    SYNOLOGY_API_ACCOUNT: str = ""
+    SYNOLOGY_API_PASSWORD: str = ""
+    SYNOLOGY_VERIFY_SSL: bool = False
+    SYNOLOGY_TIMEOUT_SECONDS: float = 20.0
+    SYNOLOGY_PUB_ROOT: str = "/PUB_公司制度与公共区"
+    SYNOLOGY_DEPT_ROOT: str = "/DEPT_部门受控区"
+    SYNOLOGY_PROJECT_ROOT: str = "/PROJ_项目交付主库"
+    SYNOLOGY_LIB_ROOT: str = "/LIB_研发标准件与通用库"
+    SYNOLOGY_SUB_ROOT: str = "/SUB_摩世勒独立区"
+    SYNOLOGY_AI_ROOT: str = "/AI_知识语料库"
+    SYNOLOGY_INBOX_ROOT: str = "/INBOX_待审交稿箱"
+    SYNOLOGY_ARCHIVE_ROOT: str = "/ARC_历史归档冷库"
+    SYNOLOGY_HOMES_ROOT: str = "/homes"
+    DMS_LOCAL_STORAGE_DIR: str = "data/dms_storage"
+    PLATFORM_PUBLIC_URL: str = ""  # 钉钉审批工作通知卡片跳转链接前缀（留空时自动取请求域名）
 
     @property
     def auth_dev_bypass_active(self) -> bool:

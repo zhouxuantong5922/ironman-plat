@@ -835,3 +835,170 @@ async def test_v160_nightly_sync_one_reconcile_one_and_batch_purge() -> None:
         table_registry._OVERRIDES.pop(u1, None)
         table_registry._OVERRIDES.pop(u2, None)
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v170_weekday_180d_window_sentinel_and_closed_loop_units() -> None:
+    """验证 v1.7.0 升级策略：
+    1) 日间成套保鲜扩充为 15 张业务闭环表；
+    2) 平日夜间大表启用可配置滑动窗口（默认 180 天）对称差集判删：窗口内已删单当晚清零，窗口外历史老底账 100% 保护不误删；
+    3) _nightly_summary 的 auto_partial_failed 哨兵防死循环刷日志，且晨报告警准确、_hourly_summary 不双倍累加行数。
+    """
+    from datetime import timedelta
+
+    assert len(ys_sync.DAYTIME_CORE_UNITS) == 15
+    for required_uk in (
+        "sales_invoice",
+        "fin_ar_event",
+        "mfg_production_order",
+        "scm_product_in",
+        "master_material",
+        "master_project",
+        "master_customer",
+    ):
+        assert required_uk in ys_sync.DAYTIME_CORE_UNITS
+
+    u_heavy = "pytest_v170_heavy_po"
+    old_mode = settings.YS_SYNC_MODE
+    old_thresh = reconcile_service._WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD
+    old_is_weekly = reconcile_service._is_weekly_global_reconcile_night
+    old_fetch_univ = reconcile_service._fetch_remote_keys_universal
+
+    ys_sync.UNIT_API_CONFIG_MAP[u_heavy] = {"path": "/tmp/heavy_po", "style": "paged"}
+    ys_sync.UNIT_INC_CONTRACT_MAP[u_heavy] = {
+        "tier": "A",
+        "filter_mode": "pubts_simplevo",
+        "channel": "fast",
+        "priority": 11,
+    }
+    table_registry._OVERRIDES[u_heavy] = TableSyncMeta(
+        unit_key=u_heavy,
+        title="测试大表_180天滑动窗",
+        sync_category="anchor",
+        business_key_extract=KeyExtractRule(fields=["code"]),
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            allow_purge=True,
+            purge_days_default=0,
+        ),
+    )
+    settings.YS_SYNC_MODE = "live"
+    reconcile_service._WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD = 2
+    reconcile_service._is_weekly_global_reconcile_night = lambda _dt: False  # type: ignore[assignment]
+
+    captured_fetch_kw: dict[str, object] = {}
+
+    async def fake_window_universal(db_arg, unit_key_arg, meta_arg, **kwargs):
+        captured_fetch_kw.update(kwargs)
+        # 远端滑动窗口仅返回近 180 天内存活的 RECENT_KEEP（历史 >180 天的 HIST_OLD_KEEP 自然不在窗口返回集内）
+        return "completed_windowed", {"RECENT_KEEP"}, {"recent_keep::1"}
+
+    reconcile_service._fetch_remote_keys_universal = fake_window_universal  # type: ignore[assignment]
+    try:
+        await main_engine.dispose()
+        async with MainSessionLocal() as db:
+            await _cleanup(db, u_heavy)
+            now = utc_now_naive()
+            now_cst = now + timedelta(hours=8)
+            pubts_recent_keep = (now_cst - timedelta(days=10)).strftime("%Y-%m-%d 10:00:00")
+            pubts_recent_gone = (now_cst - timedelta(days=30)).strftime("%Y-%m-%d 10:00:00")
+            pubts_old_history = (now_cst - timedelta(days=240)).strftime("%Y-%m-%d 10:00:00")
+
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_watermarks (
+                        id, domain, domain_title, sync_mode, status,
+                        record_count, created_at, updated_at
+                    ) VALUES (:id, :u, '测试大表', 'live', 'succeeded', 3, :now, :now)
+                    """
+                ),
+                {"id": f"wm-{u_heavy}", "u": u_heavy, "now": now},
+            )
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_records (
+                        id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                        pubts, status, qty, amount, is_mock, raw_payload, synced_at,
+                        sync_status, is_frozen, biz_key
+                    ) VALUES
+                    (:i1, 'scm', :u, 'recent_keep::1', 'd1', '1', 'RK', :p1, '1', 1, 10, false, '{"code":"RECENT_KEEP"}', :now, 'active', false, 'RECENT_KEEP'),
+                    (:i2, 'scm', :u, 'recent_gone::1', 'd2', '1', 'RG', :p2, '1', 1, 10, false, '{"code":"RECENT_GONE"}', :now, 'active', false, 'RECENT_GONE'),
+                    (:i3, 'scm', :u, 'hist_old::1', 'd3', '1', 'HO', :p3, '1', 1, 10, false, '{"code":"HIST_OLD_KEEP"}', :now, 'active', false, 'HIST_OLD_KEEP')
+                    """
+                ),
+                {
+                    "i1": f"ysr-{u_heavy}-1",
+                    "i2": f"ysr-{u_heavy}-2",
+                    "i3": f"ysr-{u_heavy}-3",
+                    "u": u_heavy,
+                    "p1": pubts_recent_keep,
+                    "p2": pubts_recent_gone,
+                    "p3": pubts_old_history,
+                    "now": now,
+                },
+            )
+            await db.commit()
+
+            res = await reconcile_service.run_unit_nightly_auto_reconcile(
+                db, u_heavy, window_days=180
+            )
+            assert res["skipped"] is False
+            assert res["remote_status"] == "completed_windowed"
+            assert res["window_days"] == 180
+            assert captured_fetch_kw.get("pubts_fetch_start") is not None
+            # 近 30 天的远端已删行被精准物理清理，240 天前的历史老底账被完整保护保留！
+            assert res["category_counts"]["deleted_remote"] == 1
+            assert res["purged"] == 1
+            surviving = set(
+                (
+                    await db.execute(
+                        text("SELECT biz_key FROM sync_ys_records WHERE unit_key = :u"),
+                        {"u": u_heavy},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert surviving == {"RECENT_KEEP", "HIST_OLD_KEEP"}
+
+            # 验证 _hourly_summary 不双倍累加 & auto_partial_failed 触发晨报告警
+            rec_h_id = f"rec-test-h-{u_heavy[:8]}"
+            rec_n_id = f"rec-test-n-{u_heavy[:8]}"
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_reconcile_logs (
+                        id, unit_key, action, category_counts, affected_rows, purged_rows,
+                        sampled_rows, sql_summary, operator_id, created_at
+                    ) VALUES
+                    (:hid, '_hourly_summary', 'auto_purge', '{}'::jsonb, 99, 99, '[]'::jsonb, 'L1汇总行不应重复计入', 'auto_hourly', :now),
+                    (:nid, '_nightly_summary', 'auto_partial_failed', '{}'::jsonb, 0, 0, '[]'::jsonb, '测试表重试3次仍失败', 'auto_nightly', :now)
+                    """
+                ),
+                {"hid": rec_h_id, "nid": rec_n_id, "now": now},
+            )
+            await db.commit()
+
+            report = await reconcile_service.get_overnight_sync_report(db)
+            assert report["needs_manual_action"] is True
+            assert any("重试3次仍失败" in a for a in report["reconcile_24h"]["manual_review_alerts"])
+            # 确认 _hourly_summary 的 99 行未被重复计入 24h 物理清理总数
+            assert report["reconcile_24h"]["purged_rows"] < 99
+
+            await db.execute(
+                text("DELETE FROM sync_ys_reconcile_logs WHERE id IN (:hid, :nid)"),
+                {"hid": rec_h_id, "nid": rec_n_id},
+            )
+            await _cleanup(db, u_heavy)
+    finally:
+        reconcile_service._WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD = old_thresh
+        reconcile_service._is_weekly_global_reconcile_night = old_is_weekly  # type: ignore[assignment]
+        reconcile_service._fetch_remote_keys_universal = old_fetch_univ  # type: ignore[assignment]
+        settings.YS_SYNC_MODE = old_mode
+        ys_sync.UNIT_API_CONFIG_MAP.pop(u_heavy, None)
+        ys_sync.UNIT_INC_CONTRACT_MAP.pop(u_heavy, None)
+        table_registry._OVERRIDES.pop(u_heavy, None)
+        await main_engine.dispose()

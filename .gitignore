@@ -3,6 +3,7 @@
 !.env.example
 !.env.prod.example
 dist-images/
+api/uploads/requirements/
 __pycache__/
 .venv/
 node_modules/
@@ -28,3 +29,11 @@ scripts/.dumps/
 *.tar.gz
 *.sha256
 backups/
+
+# OIDC RS256 本地自动生成的私钥文件与文控本地暂存附件（严禁上传 GitHub）
+.oidc_rsa_private.pem
+api/.oidc_rsa_private.pem
+.dms_storage/
+api/.dms_storage/
+data/
+api/data/

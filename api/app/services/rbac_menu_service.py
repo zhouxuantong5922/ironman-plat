@@ -78,10 +78,11 @@ ALL_KNOWN_MENU_IDS: tuple[str, ...] = (
 KNOWN_MENU_ID_SET: frozenset[str] = frozenset(ALL_KNOWN_MENU_IDS)
 MENU_SORT_INDEX: dict[str, int] = {mid: idx for idx, mid in enumerate(ALL_KNOWN_MENU_IDS)}
 
-# 普通部门公共极简基础入口（4 项：工作台首页 / AI 工作台 / 提需求 / 帮助手册）
+# 普通部门公共极简基础入口（5 项：工作台首页 / AI 工作台 / 文控与受控文档 / 提需求 / 帮助手册）
 COMMON_BASE_MENU_IDS: tuple[str, ...] = (
     "role_home",
     "ai_hub",
+    "asset_nas",
     "requirement_intake",
     "help_docs",
 )

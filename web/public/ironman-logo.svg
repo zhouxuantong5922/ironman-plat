@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <!-- 顶部菱形 -->
+  <polygon points="50,6 73,29 50,52 27,29" fill="#D45220" />
+  <!-- 左下菱形 -->
+  <polygon points="24,33 47,56 24,79 1,56" fill="#D45220" />
+  <!-- 右下菱形 -->
+  <polygon points="76,33 99,56 76,79 53,56" fill="#D45220" />
+</svg>

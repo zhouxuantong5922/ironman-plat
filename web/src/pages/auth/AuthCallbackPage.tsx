@@ -67,6 +67,7 @@ export default function AuthCallbackPage() {
       if (
         savedReturn &&
         savedReturn.startsWith("/") &&
+        !savedReturn.startsWith("//") &&
         !savedReturn.startsWith("/login") &&
         !savedReturn.startsWith("/auth/callback")
       ) {
@@ -92,7 +93,11 @@ export default function AuthCallbackPage() {
         });
         completeLogin(res.user);
         setStatus("success");
-        navigate(returnTo, { replace: true });
+        if (returnTo.startsWith("/api/oidc/") || returnTo.startsWith("/oidc/")) {
+          window.location.assign(returnTo);
+        } else {
+          navigate(returnTo, { replace: true });
+        }
       } catch (err) {
         setStatus("error");
         setErrorMessage(

@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+DmsRootZone = Literal[
+    "PUB_公司制度与公共区",
+    "DEPT_部门受控区",
+    "PROJ_项目交付主库",
+    "LIB_研发标准件与通用库",
+    "SUB_摩世勒独立区",
+    "AI_知识语料库",
+]
+
+DmsActionType = Literal["publish", "upgrade", "obsolete", "to_ai"]
+DmsVersionBump = Literal["initial", "minor", "major", "obsolete", "ai_copy"]
+DmsSecurityLevel = Literal["public", "internal", "confidential"]
+DmsAiCategory = Literal[
+    "国家与行业标准",
+    "脱敏标书与方案",
+    "3D装配SOP",
+    "常见问题库",
+]
+
+
+class DmsHomeFileItem(BaseModel):
+    name: str
+    path: str
+    isdir: bool
+    size: int = 0
+    mtime: int = 0
+    synology_open_url: str
+
+
+class DmsHomeBrowseResponse(BaseModel):
+    nas_username: str
+    home_root: str
+    current_path: str
+    parent_path: str | None = None
+    synology_home_url: str
+    synology_mode: str
+    items: list[DmsHomeFileItem]
+
+
+class DmsZoneCatalogItem(BaseModel):
+    key: str
+    label: str
+    description: str
+    nas_root: str
+    synology_open_url: str
+    doc_count: int
+    categories: list[str] = Field(default_factory=list)
+
+
+class DmsZoneBrowseResponse(BaseModel):
+    root_zone: str
+    zone_root: str
+    current_path: str
+    parent_path: str | None = None
+    relative_subpath: str = ""
+    synology_open_url: str
+    synology_mode: str
+    folders: list[DmsHomeFileItem]
+
+
+class DmsTransferValidateRequest(BaseModel):
+    action_type: DmsActionType
+    title: str = Field(..., min_length=1, max_length=255)
+    root_zone: DmsRootZone
+    dept_name: str | None = None
+    business_line: str | None = None
+    project_code: str | None = None
+    project_name: str | None = None
+    project_subdir: str | None = None
+    category: str | None = Field(
+        default=None,
+        description="非项目分区的二级标准分类（如 PUB 的公司制度/公文模板、LIB 的图框与标准模板）",
+    )
+    target_subpath: str | None = Field(
+        default=None,
+        description="可选：目标分类或部门下的细分子文件夹相对路径（如 行政人事制度 或 税务与内控）",
+    )
+    ai_category: str | None = None
+    current_version: str | None = None
+    version_bump: DmsVersionBump = "minor"
+    source_nas_path: str | None = None
+    original_file_name: str | None = None
+
+
+class DmsTransferValidateResponse(BaseModel):
+    proposed_version: str
+    standardized_file_name: str
+    inbox_nas_path: str
+    target_nas_path: str
+    archive_nas_path: str | None = None
+    smb_source_hint: str | None = None
+    folder_valid: bool
+    folder_issues: list[str] = Field(default_factory=list)
+    naming_compliant: bool
+    naming_issues: list[str] = Field(default_factory=list)
+    blocked_reason: str | None = None
+
+
+class DmsCheckoutDraftRequest(BaseModel):
+    version_bump: Literal["minor", "major"] = "minor"
+
+
+class DmsDraftCheckoutItem(BaseModel):
+    id: str
+    document_id: str
+    document_title: str = ""
+    doc_code: str = ""
+    base_version: str
+    target_version: str
+    version_bump: str
+    user_id: str
+    user_name: str
+    nas_username: str
+    source_formal_nas_path: str
+    draft_nas_path: str
+    draft_file_name: str
+    synology_open_url: str
+    status: str
+    request_id: str | None = None
+    created_at: str
+
+
+class DmsDraftCheckoutListResponse(BaseModel):
+    items: list[DmsDraftCheckoutItem]
+    total: int
+
+
+class DmsTransferRequestCreate(BaseModel):
+    action_type: DmsActionType
+    title: str = Field(default="", max_length=255)
+    root_zone: DmsRootZone = "PROJ_项目交付主库"
+    dept_name: str | None = None
+    business_line: str | None = None
+    project_code: str | None = None
+    project_name: str | None = None
+    project_subdir: str | None = None
+    category: str | None = None
+    target_subpath: str | None = None
+    ai_category: str | None = None
+    security_level: DmsSecurityLevel = "internal"
+    version_bump: DmsVersionBump = "minor"
+    change_reason: str = Field(..., min_length=1, max_length=500)
+    document_id: str | None = None
+    checkout_id: str | None = None
+    source_nas_path: str | None = None
+    auto_rename_to_standard: bool = Field(
+        default=False,
+        description="当源文件名不符合规范时，是否允许移交至 INBOX 时由 NAS 自动按标准名重命名（false 则严格拦截要求先规范改名）",
+    )
+    manager_id: str | None = None
+    controller_id: str | None = None
+
+
+class DmsDocumentItem(BaseModel):
+    id: str
+    doc_code: str
+    title: str
+    root_zone: str
+    dept_name: str | None = None
+    business_line: str | None = None
+    project_code: str | None = None
+    project_name: str | None = None
+    project_subdir: str | None = None
+    current_version: str
+    status: str
+    security_level: str
+    file_name: str
+    file_ext: str
+    file_size: int
+    mime_type: str | None = None
+    sha256: str | None = None
+    nas_path: str
+    synology_open_url: str
+    smb_source_hint: str | None = None
+    owner_user_id: str | None = None
+    owner_name: str | None = None
+    controller_user_id: str | None = None
+    controller_name: str | None = None
+    effective_at: str
+    obsoleted_at: str | None = None
+    obsolete_reason: str | None = None
+    version_count: int = 1
+    updated_at: str
+
+
+class DmsDocumentListResponse(BaseModel):
+    items: list[DmsDocumentItem]
+    total: int
+
+
+class DmsDocumentVersionItem(BaseModel):
+    id: str
+    document_id: str
+    version_no: str
+    version_type: str
+    change_summary: str | None = None
+    file_name: str
+    file_size: int
+    mime_type: str | None = None
+    sha256: str | None = None
+    nas_path: str
+    synology_open_url: str
+    status: str
+    author_name: str | None = None
+    manager_name: str | None = None
+    controller_name: str | None = None
+    request_id: str | None = None
+    published_at: str
+    archived_at: str | None = None
+
+
+class DmsShareLinkItem(BaseModel):
+    id: str
+    document_id: str
+    version_no: str
+    recipient_org: str
+    share_url: str
+    share_password: str
+    expires_at: str
+    remark: str | None = None
+    created_by_name: str | None = None
+    revoked_at: str | None = None
+    is_active: bool
+    created_at: str
+
+
+class DmsAuditLogItem(BaseModel):
+    id: str
+    document_id: str | None = None
+    request_id: str | None = None
+    actor_id: str | None = None
+    actor_name: str | None = None
+    action: str
+    summary: str | None = None
+    client_ip: str | None = None
+    created_at: str
+
+
+class DmsDocumentDetailResponse(BaseModel):
+    document: DmsDocumentItem
+    versions: list[DmsDocumentVersionItem]
+    share_links: list[DmsShareLinkItem]
+    audits: list[DmsAuditLogItem]
+
+
+class DmsChangeRequestItem(BaseModel):
+    id: str
+    req_no: str
+    action_type: str
+    document_id: str | None = None
+    checkout_id: str | None = None
+    title: str
+    root_zone: str
+    dept_name: str | None = None
+    business_line: str | None = None
+    project_code: str | None = None
+    project_name: str | None = None
+    project_subdir: str | None = None
+    ai_category: str | None = None
+    security_level: str
+    current_version: str | None = None
+    proposed_version: str
+    version_bump: str
+    change_reason: str
+    source_nas_path: str | None = None
+    original_file_name: str | None = None
+    standardized_file_name: str | None = None
+    file_size: int
+    mime_type: str | None = None
+    inbox_nas_path: str | None = None
+    target_nas_path: str | None = None
+    synology_inbox_url: str | None = None
+    synology_target_url: str | None = None
+    applicant_id: str
+    applicant_name: str
+    manager_id: str | None = None
+    manager_name: str | None = None
+    manager_status: str
+    manager_comment: str | None = None
+    manager_decided_at: str | None = None
+    controller_id: str | None = None
+    controller_name: str | None = None
+    controller_status: str
+    controller_comment: str | None = None
+    checklist_json: dict[str, Any] = Field(default_factory=dict)
+    controller_decided_at: str | None = None
+    dingtalk_notify_log: list[dict[str, Any]] = Field(default_factory=list)
+    status: str
+    execution_summary: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class DmsChangeRequestListResponse(BaseModel):
+    items: list[DmsChangeRequestItem]
+    total: int
+
+
+class DmsApproveActionRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    comment: str | None = Field(default=None, max_length=500)
+    naming_ok: bool = True
+    version_ok: bool = True
+    security_ok: bool = True
+
+
+class DmsApproveActionResponse(BaseModel):
+    request: DmsChangeRequestItem
+    document_id: str | None = None
+    message: str
+
+
+class DmsShareLinkCreateRequest(BaseModel):
+    recipient_org: str = Field(..., min_length=1, max_length=128, description="外部接收单位（客户/供应商）")
+    expires_days: int = Field(default=7, ge=1, le=30, description="外发有效期（1~30 天）")
+    password: str | None = Field(default=None, max_length=32, description="留空自动生成 6 位提取码")
+    remark: str | None = Field(default=None, max_length=300)
+
+
+class DmsProjectSummaryItem(BaseModel):
+    project_code: str
+    project_name: str
+    business_line: str
+    smb_source_hint: str
+    synology_folder_url: str
+    total_active_docs: int
+    subdir_counts: dict[str, int]
+
+
+class DmsProjectListResponse(BaseModel):
+    items: list[DmsProjectSummaryItem]
+    total: int
+
+
+class DmsReviewerOption(BaseModel):
+    id: str
+    name: str
+    dept_name: str | None = None
+    title: str | None = None
+    roles: list[str] = Field(default_factory=list)
+
+
+class DmsOverviewResponse(BaseModel):
+    active_documents: int
+    obsolete_documents: int
+    archived_versions: int
+    pending_manager_count: int
+    pending_controller_count: int
+    active_share_links: int
+    my_checked_out_count: int
+    synology_mode: str
+    synology_base_url: str
+    synology_web_url: str
+    synology_home_url: str
+    my_nas_username: str
+    dingtalk_notify_mode: str
+    can_view_smb_source: bool
+    zone_counts: dict[str, int]
+    zones: list[DmsZoneCatalogItem] = Field(default_factory=list)
+    departments: list[str] = Field(default_factory=list)
+    reviewers: list[DmsReviewerOption]

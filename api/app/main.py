@@ -13,12 +13,14 @@ from app.routers import (
     analytics,
     auth,
     cockpit,
+    dms,
     engineering,
     engineering_materials,
     fde,
     gross_margin,
     health,
     mrp,
+    oidc,
     rbac,
     receivables,
     requirements,
@@ -82,6 +84,10 @@ app.add_middleware(
 
 app.include_router(health.router)
 app.include_router(auth.router)
+app.include_router(oidc.oidc_api_router)
+app.include_router(oidc.oidc_short_router)
+app.include_router(oidc.oidc_admin_router)
+app.include_router(dms.router)
 app.include_router(rbac.router)
 app.include_router(sync.router)
 app.include_router(gross_margin.router)

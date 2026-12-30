@@ -77,7 +77,8 @@ async def _load_control_plane(db: Any) -> dict[str, Any]:
                     SELECT worker_channel_mode, fast_channel_start_hour,
                            fast_channel_end_hour, worker_poll_seconds,
                            freeze_grace_days, daytime_qps_limit,
-                           night_qps_limit, night_reconcile_enabled
+                           night_qps_limit, night_reconcile_enabled,
+                           weekday_reconcile_window_days
                     FROM sync_ys_settings
                     WHERE id = 'default'
                     LIMIT 1
@@ -98,6 +99,7 @@ async def _load_control_plane(db: Any) -> dict[str, Any]:
             "daytime_qps_limit": 2,
             "night_qps_limit": 5,
             "night_reconcile_enabled": True,
+            "weekday_reconcile_window_days": settings.YS_WEEKDAY_RECONCILE_WINDOW_DAYS,
         }
     return {
         "worker_channel_mode": str(row.get("worker_channel_mode") or "auto"),
@@ -135,6 +137,17 @@ async def _load_control_plane(db: Any) -> dict[str, Any]:
             True
             if row.get("night_reconcile_enabled") is None
             else bool(row.get("night_reconcile_enabled"))
+        ),
+        "weekday_reconcile_window_days": max(
+            15,
+            min(
+                730,
+                int(
+                    settings.YS_WEEKDAY_RECONCILE_WINDOW_DAYS
+                    if row.get("weekday_reconcile_window_days") is None
+                    else row.get("weekday_reconcile_window_days")
+                ),
+            ),
         ),
     }
 
@@ -275,7 +288,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
         candidates.append((int(contract.get("priority", 50)), unit_key, interval_min, contract))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
-    batch_limit = 8 if active_channel == "night_accel" else 3
+    batch_limit = 8 if active_channel == "night_accel" else 5
     unit_reconcile_touched = 0
 
     for _prio, unit_key, interval_min, contract in candidates[:batch_limit]:
@@ -305,6 +318,7 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                                 db,
                                 unit_key,
                                 grace_days=cp["freeze_grace_days"],
+                                window_days=cp["weekday_reconcile_window_days"],
                             )
                             if not rec_unit.get("skipped"):
                                 frozen_cnt = int(rec_unit.get("frozen_count") or 0)
@@ -422,7 +436,11 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                 from app.services.reconcile_service import run_nightly_auto_reconcile
 
                 async with MainSessionLocal() as db:
-                    rec_res = await run_nightly_auto_reconcile(db, purge_days=0)
+                    rec_res = await run_nightly_auto_reconcile(
+                        db,
+                        purge_days=0,
+                        window_days=cp["weekday_reconcile_window_days"],
+                    )
                     if not rec_res.get("skipped"):
                         nightly_soft_deleted = int(rec_res.get("total_soft_deleted") or 0) + int(
                             rec_res.get("total_purged") or 0
@@ -459,6 +477,42 @@ async def run_worker_once(*, channel_override: str = "auto") -> dict[str, Any]:
                     )
         except Exception:
             logger.exception("Nightly audit sync encountered an error")
+    elif active_channel == "day_core" and not _STOP_EVENT.is_set():
+        # [YS_MIRROR_RECONCILE_V1_7_0] L1 日间每小时零API轻量校核（覆盖 15 张闭环核心活跃表，0 撞 429）
+        hourly_touched = 0
+        try:
+            from app.services.reconcile_service import run_hourly_daytime_reconcile
+
+            async with MainSessionLocal() as db:
+                hourly_res = await run_hourly_daytime_reconcile(
+                    db,
+                    core_units=tuple(DAYTIME_CORE_UNITS),
+                    interval_minutes=60,
+                    refresh_wide_tables=False,
+                )
+                if not hourly_res.get("skipped"):
+                    hourly_touched = int(hourly_res.get("total_soft_deleted") or 0) + int(
+                        hourly_res.get("total_purged") or 0
+                    )
+                    logger.info(
+                        "Daytime L1 hourly reconcile done: units=%s soft=%s purged=%s",
+                        hourly_res.get("checked_units", 0),
+                        hourly_res.get("total_soft_deleted", 0),
+                        hourly_res.get("total_purged", 0),
+                    )
+        except Exception:
+            logger.exception("Daytime L1 hourly reconcile encountered an error")
+
+        daytime_synced_ok = any(p.get("status") != "failed" for p in processed)
+        if daytime_synced_ok or hourly_touched > 0:
+            try:
+                from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+                async with MainSessionLocal() as db:
+                    wt_res = await refresh_all_wide_tables(db)
+                    logger.info("Daytime wide-tables refresh done: %s", wt_res.get("message"))
+            except Exception:
+                logger.exception("Daytime wide-tables refresh encountered an error")
 
     return {
         "skipped": False,
