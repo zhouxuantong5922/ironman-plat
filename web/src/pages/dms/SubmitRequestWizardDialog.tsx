@@ -74,6 +74,7 @@ interface SelectedHomeFileRow {
   readonly title: string;
   readonly docCode: string;
   readonly segments: readonly DmsCodeSegment[];
+  readonly manuallyEdited: boolean;
   readonly showSegments: boolean;
   readonly copyBusy: boolean;
   readonly copyPath: string | null;
@@ -429,6 +430,70 @@ export function SubmitRequestWizardDialog({
     return Array.from(dups);
   }, [selectedFiles]);
 
+  // 当「目标受控区 / 目标分类 / 部门 / 项目号」切换时，自动按目标文件夹重算所有未手工改过的编码
+  const selectedFileCount = selectedFiles.length;
+  useEffect(() => {
+    if (!open || !isHomePickerMode || selectedFileCount === 0) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void generateDmsDocCodesApi({
+        root_zone: effZone,
+        dept_name: effZone === "SUB_摩世勒独立区" ? subDeptName : deptName,
+        project_code: projectCode || undefined,
+        project_subdir:
+          effZone === "PROJ_项目交付主库"
+            ? projectSubdir
+            : effZone === "PUB_公司制度与公共区"
+              ? pubCategory
+              : effZone === "LIB_研发标准件与通用库"
+                ? libCategory
+                : undefined,
+        category:
+          effZone === "PUB_公司制度与公共区"
+            ? pubCategory
+            : effZone === "LIB_研发标准件与通用库"
+              ? libCategory
+              : undefined,
+        ai_category: effZone === "AI_知识语料库" ? aiCategory : undefined,
+        count: selectedFileCount,
+      })
+        .then((gen) => {
+          if (cancelled) return;
+          setSelectedFiles((prev) =>
+            prev.map((row, idx) => {
+              if (row.manuallyEdited) return row;
+              const item = gen.items[idx];
+              if (!item) return row;
+              return {
+                ...row,
+                docCode: item.doc_code,
+                segments: item.segments,
+              };
+            }),
+          );
+        })
+        .catch(() => {
+          // 静默忽略网络抖动，用户仍可手填或点按钮重试
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    open,
+    isHomePickerMode,
+    selectedFileCount,
+    effZone,
+    deptName,
+    subDeptName,
+    pubCategory,
+    libCategory,
+    projectCode,
+    projectSubdir,
+    aiCategory,
+  ]);
+
   if (!open) return null;
 
   const filteredActiveDocs = activeDocuments.filter((d) => {
@@ -488,6 +553,7 @@ export function SubmitRequestWizardDialog({
       title: extractTitleFromFileName(fileName),
       docCode: autoCode,
       segments: autoSegs,
+      manuallyEdited: false,
       showSegments: false,
       copyBusy: false,
       copyPath: null,
@@ -495,6 +561,44 @@ export function SubmitRequestWizardDialog({
       copyError: null,
     };
     setSelectedFiles((prev) => [...prev, newRow]);
+  };
+
+  const selectAllInCurrentHomeFolder = async () => {
+    const filesInFolder = (homeQuery.data?.items ?? []).filter((it) => !it.isdir);
+    if (filesInFolder.length === 0) return;
+    const toAdd = filesInFolder.filter(
+      (it) => !selectedFiles.some((f) => f.sourcePath === it.path),
+    );
+    if (toAdd.length === 0) {
+      // 若本目录文件已全选，则取消选中本目录文件
+      const inFolderPaths = new Set(filesInFolder.map((it) => it.path));
+      setSelectedFiles((prev) => prev.filter((f) => !inFolderPaths.has(f.sourcePath)));
+      return;
+    }
+    const existingCodes = selectedFiles.map((f) => f.docCode).filter(Boolean);
+    let genItems: readonly { readonly doc_code: string; readonly segments: readonly DmsCodeSegment[] }[] = [];
+    try {
+      const gen = await generateDmsDocCodesApi(
+        buildCodeGenParams(toAdd.length, existingCodes),
+      );
+      genItems = gen.items;
+    } catch {
+      // allow manual entry
+    }
+    const appended: SelectedHomeFileRow[] = toAdd.map((it, idx) => ({
+      sourcePath: it.path,
+      fileName: it.name,
+      title: extractTitleFromFileName(it.name),
+      docCode: genItems[idx]?.doc_code || "",
+      segments: genItems[idx]?.segments || [],
+      manuallyEdited: false,
+      showSegments: false,
+      copyBusy: false,
+      copyPath: null,
+      copyUrl: null,
+      copyError: null,
+    }));
+    setSelectedFiles((prev) => [...prev, ...appended]);
   };
 
   const regenerateAllCodes = async () => {
@@ -514,6 +618,7 @@ export function SubmitRequestWizardDialog({
               ...row,
               docCode: item.doc_code,
               segments: item.segments,
+              manuallyEdited: false,
               copyPath: null,
               copyUrl: null,
               copyError: null,
@@ -556,6 +661,7 @@ export function SubmitRequestWizardDialog({
           ...row,
           segments: nextSegs,
           docCode: nextSegs.map((s) => s.value).filter(Boolean).join("-"),
+          manuallyEdited: true,
         };
       }),
     );
@@ -760,7 +866,7 @@ export function SubmitRequestWizardDialog({
           <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
             {[
               { n: 1 as const, label: "① 选移交类型" },
-              { n: 2 as const, label: "② 选目标目录、选文件 & 逐一编排编码" },
+              { n: 2 as const, label: "② 选来源目录/文件 → 定目标目录 → 编排编码" },
               { n: 3 as const, label: "③ 选审批人触发 NAS 另存移交" },
             ].map((it) => (
               <button
@@ -1016,15 +1122,161 @@ export function SubmitRequestWizardDialog({
             </div>
           )}
 
-          {/* Step 2: 明确目标区 + 编码规则指引 + 浏览个人 home 多选 + 逐一改编码 & 另存副本 */}
+          {/* Step 2: ① 选本地(home)来源文件夹与文件 -> ② 明确目标文件夹(自动决定编码规则) -> ③ 逐一核对/微调编码 */}
           {step === 2 && (
             <div className="space-y-3.5">
-              {/* 1) 目标文件夹与属性（先选目标区，自动明确编码规则！） */}
+              {/* ① 先选我的群晖 home 来源文件夹，再选文件（支持全选本文件夹与多选） */}
+              {isHomePickerMode && (
+                <div className="space-y-2 rounded-xl border bg-muted/15 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                        1
+                      </span>
+                      <Folder className="size-4 text-amber-500" />
+                      <span>
+                        选择来源文件夹与文件（我的群晖 home）：
+                        <code className="ml-1 font-mono text-[11px]">
+                          {homeQuery.data?.current_path || "/homes/..."}
+                        </code>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {homeSubpath && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={goParentHomeFolder}
+                        >
+                          <ArrowLeft className="size-3" />
+                          返回上级目录
+                        </Button>
+                      )}
+                      {(homeQuery.data?.items ?? []).some((i) => !i.isdir) && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => void selectAllInCurrentHomeFolder()}
+                        >
+                          <CheckSquare className="size-3 text-primary" />
+                          全选 / 取消本目录文件
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => void homeQuery.refetch()}
+                      >
+                        <RefreshCw className="size-3" />
+                        刷新
+                      </Button>
+                      {homeQuery.data?.synology_home_url && (
+                        <a
+                          href={homeQuery.data.synology_home_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
+                        >
+                          <ExternalLink className="size-3" />
+                          去群晖上传文件
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-44 divide-y overflow-y-auto rounded-lg border bg-background">
+                    {homeQuery.isLoading ? (
+                      <div className="flex items-center justify-center gap-2 py-5 text-muted-foreground">
+                        <Loader2 className="size-4 animate-spin" />
+                        正在读取您的群晖 home 目录...
+                      </div>
+                    ) : homeQuery.isError ? (
+                      <div className="px-3 py-4 text-center text-rose-600">
+                        读取群晖 home 目录失败：
+                        {homeQuery.error instanceof Error
+                          ? homeQuery.error.message
+                          : "请检查群晖 API 账号配置与网络连通性"}
+                      </div>
+                    ) : (homeQuery.data?.items ?? []).length === 0 ? (
+                      <div className="py-5 text-center text-muted-foreground">
+                        该目录为空。请先点右上角「去群晖上传文件」将文件放入您的 home 目录。
+                      </div>
+                    ) : (
+                      (homeQuery.data?.items ?? []).map((it) => {
+                        const checked =
+                          !it.isdir &&
+                          selectedFiles.some((f) => f.sourcePath === it.path);
+                        return (
+                          <button
+                            key={it.path}
+                            type="button"
+                            onClick={() =>
+                              it.isdir
+                                ? enterHomeFolder(it.path)
+                                : void toggleHomeFile(it.path, it.name)
+                            }
+                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs ${
+                              checked
+                                ? "bg-primary/10 font-semibold text-primary"
+                                : "hover:bg-muted/30"
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              {it.isdir ? (
+                                <Folder className="size-3.5 shrink-0 text-amber-500" />
+                              ) : checked ? (
+                                <CheckSquare className="size-3.5 shrink-0 text-primary" />
+                              ) : (
+                                <Square className="size-3.5 shrink-0 text-muted-foreground" />
+                              )}
+                              <FileText
+                                className={`size-3.5 shrink-0 ${
+                                  it.isdir ? "hidden" : "text-sky-600"
+                                }`}
+                              />
+                              <span className="truncate font-mono">{it.name}</span>
+                            </span>
+                            <span className="shrink-0 text-[11px] text-muted-foreground">
+                              {it.isdir
+                                ? "进入文件夹 →"
+                                : `${(it.size / 1024).toFixed(0)} KB`}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* ② 明确移交目标文件夹（目标类型与目标目录决定标准编码规则，切换后下方编码自动联动重算） */}
               {actionType === "publish" && (
                 <div className="space-y-3 rounded-xl border bg-muted/10 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                        2
+                      </span>
+                      <span>
+                        明确移交目标文件夹（由目标类型 / 目标目录自动决定编码规则）
+                      </span>
+                    </div>
+                    {validation?.target_nas_path && (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        目标目录：
+                        {validation.target_nas_path.slice(
+                          0,
+                          validation.target_nas_path.lastIndexOf("/"),
+                        )}
+                      </Badge>
+                    )}
+                  </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="space-y-1">
-                      <span className="font-medium">明确移交目标受控区 *</span>
+                      <span className="font-medium">目标受控区（决定一级编码前缀）*</span>
                       <select
                         className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                         value={rootZone}
@@ -1043,7 +1295,7 @@ export function SubmitRequestWizardDialog({
 
                     {rootZone === "PUB_公司制度与公共区" && (
                       <label className="space-y-1">
-                        <span className="font-medium">公共区标准分类目录 *</span>
+                        <span className="font-medium">公共区目标分类文件夹（决定分类码）*</span>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                           value={pubCategory}
@@ -1063,7 +1315,7 @@ export function SubmitRequestWizardDialog({
 
                     {rootZone === "LIB_研发标准件与通用库" && (
                       <label className="space-y-1">
-                        <span className="font-medium">标准件与通用库分类 *</span>
+                        <span className="font-medium">标准件库目标分类文件夹（决定分类码）*</span>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                           value={libCategory}
@@ -1084,7 +1336,7 @@ export function SubmitRequestWizardDialog({
                     {rootZone === "SUB_摩世勒独立区" && (
                       <label className="space-y-1">
                         <span className="font-medium">
-                          摩世勒子公司归口部门 *（独立待审与归档隔离）
+                          摩世勒目标部门文件夹 *（决定 MSL 部门码 + 独立归档）
                         </span>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
@@ -1107,7 +1359,7 @@ export function SubmitRequestWizardDialog({
                       <label className="space-y-1">
                         <span className="font-medium">
                           {rootZone === "DEPT_部门受控区"
-                            ? "归口铁人一级部门目录 *"
+                            ? "目标部门文件夹（决定部门码）*"
                             : "起草 / 归口管理部门"}
                         </span>
                         <select
@@ -1149,7 +1401,7 @@ export function SubmitRequestWizardDialog({
                           </select>
                         </label>
                         <label className="space-y-1">
-                          <span className="font-medium">项目标准子目录 *</span>
+                          <span className="font-medium">项目目标子文件夹（决定分区码）*</span>
                           <select
                             className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                             value={projectSubdir}
@@ -1163,7 +1415,7 @@ export function SubmitRequestWizardDialog({
                           </select>
                         </label>
                         <label className="space-y-1">
-                          <span className="font-medium">项目编号 *</span>
+                          <span className="font-medium">项目编号（决定项目编码前缀）*</span>
                           <Input
                             className="h-8 font-mono text-xs"
                             placeholder="如：IMA202601"
@@ -1186,12 +1438,12 @@ export function SubmitRequestWizardDialog({
                     {rootZone !== "PROJ_项目交付主库" && (
                       <div className="space-y-1">
                         <span className="font-medium">
-                          细分子文件夹（选填，可浏览群晖点选）
+                          细分子文件夹（选填，可浏览群晖点选目标目录）
                         </span>
                         <div className="flex items-center gap-1.5">
                           <Input
                             className="h-8 flex-1 text-xs"
-                            placeholder="留空直接放该分类/部门根目录，如：行政人事制度"
+                            placeholder="留空放该分类/部门根目录，如：行政人事制度"
                             value={targetSubpath}
                             onChange={(e) => setTargetSubpath(e.target.value)}
                           />
@@ -1300,7 +1552,7 @@ export function SubmitRequestWizardDialog({
               )}
 
               {actionType === "to_ai" && (
-                <div className="grid gap-3 sm:grid-cols-2">
+                <div className="grid gap-3 rounded-xl border bg-muted/10 p-3 sm:grid-cols-2">
                   {aiSourceMode === "formal" && (
                     <label className="space-y-1">
                       <span className="font-medium">AI 语料文档标题 *</span>
@@ -1312,7 +1564,7 @@ export function SubmitRequestWizardDialog({
                     </label>
                   )}
                   <label className="space-y-1">
-                    <span className="font-medium">AI_知识语料库 目标分类目录 *</span>
+                    <span className="font-medium">AI_知识语料库 目标分类目录（决定编码）*</span>
                     <select
                       className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                       value={aiCategory}
@@ -1375,13 +1627,13 @@ export function SubmitRequestWizardDialog({
                 </div>
               )}
 
-              {/* 2) 明确的文控编码规则指引卡 */}
+              {/* 目标文件夹对应的编码规则指引卡 */}
               {currentRule && (actionType === "publish" || actionType === "to_ai") && (
                 <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-3 dark:border-sky-900 dark:bg-sky-950/25">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
                       <Hash className="size-3.5" />
-                      <span>{currentRule.label} · 标准编码规则：</span>
+                      <span>当前目标区编码规则（切换目标目录自动联动）：</span>
                       <code className="rounded bg-background px-1.5 py-0.5 font-mono text-[11px]">
                         {currentRule.formula}
                       </code>
@@ -1396,125 +1648,17 @@ export function SubmitRequestWizardDialog({
                 </div>
               )}
 
-              {/* 3) 浏览个人 home 多选文件 */}
-              {isHomePickerMode && (
-                <div className="space-y-2 rounded-xl border bg-muted/15 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold">
-                      <Folder className="size-4 text-amber-500" />
-                      <span>
-                        我的群晖 home 目录（支持勾选 1 个或多个文件）：
-                        <code className="ml-1 font-mono text-[11px]">
-                          {homeQuery.data?.current_path || "/homes/..."}
-                        </code>
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {homeSubpath && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          onClick={goParentHomeFolder}
-                        >
-                          <ArrowLeft className="size-3" />
-                          返回上级
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() => void homeQuery.refetch()}
-                      >
-                        <RefreshCw className="size-3" />
-                        刷新
-                      </Button>
-                      {homeQuery.data?.synology_home_url && (
-                        <a
-                          href={homeQuery.data.synology_home_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
-                        >
-                          <ExternalLink className="size-3" />
-                          去群晖上传文件
-                        </a>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="max-h-40 divide-y overflow-y-auto rounded-lg border bg-background">
-                    {homeQuery.isLoading ? (
-                      <div className="flex items-center justify-center gap-2 py-5 text-muted-foreground">
-                        <Loader2 className="size-4 animate-spin" />
-                        正在读取您的群晖 home 目录...
-                      </div>
-                    ) : homeQuery.isError ? (
-                      <div className="px-3 py-4 text-center text-rose-600">
-                        读取群晖 home 目录失败：
-                        {homeQuery.error instanceof Error
-                          ? homeQuery.error.message
-                          : "请检查群晖 API 账号配置与网络连通性"}
-                      </div>
-                    ) : (homeQuery.data?.items ?? []).length === 0 ? (
-                      <div className="py-5 text-center text-muted-foreground">
-                        该目录为空。请先点右上角「去群晖上传文件」将文件放入您的 home 目录。
-                      </div>
-                    ) : (
-                      (homeQuery.data?.items ?? []).map((it) => {
-                        const checked =
-                          !it.isdir &&
-                          selectedFiles.some((f) => f.sourcePath === it.path);
-                        return (
-                          <button
-                            key={it.path}
-                            type="button"
-                            onClick={() =>
-                              it.isdir
-                                ? enterHomeFolder(it.path)
-                                : void toggleHomeFile(it.path, it.name)
-                            }
-                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs ${
-                              checked
-                                ? "bg-primary/10 font-semibold text-primary"
-                                : "hover:bg-muted/30"
-                            }`}
-                          >
-                            <span className="flex min-w-0 items-center gap-2">
-                              {it.isdir ? (
-                                <Folder className="size-3.5 shrink-0 text-amber-500" />
-                              ) : checked ? (
-                                <CheckSquare className="size-3.5 shrink-0 text-primary" />
-                              ) : (
-                                <Square className="size-3.5 shrink-0 text-muted-foreground" />
-                              )}
-                              <FileText
-                                className={`size-3.5 shrink-0 ${
-                                  it.isdir ? "hidden" : "text-sky-600"
-                                }`}
-                              />
-                              <span className="truncate font-mono">{it.name}</span>
-                            </span>
-                            <span className="shrink-0 text-[11px] text-muted-foreground">
-                              {it.isdir
-                                ? "进入目录 →"
-                                : `${(it.size / 1024).toFixed(0)} KB`}
-                            </span>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* 4) 已选文件与逐一编码清单（自动生成 + 逐一/分段修改 + 另存副本不覆盖原文件） */}
+              {/* ③ 待移交文件与逐一编码清单（自动随目标目录联动，支持逐一修改与另存副本不覆盖原文件） */}
               {isHomePickerMode && selectedFiles.length > 0 && (
                 <div className="space-y-2.5 rounded-xl border border-emerald-200 bg-emerald-50/35 p-3 dark:border-emerald-900 dark:bg-emerald-950/15">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold text-emerald-900 dark:text-emerald-200">
-                      待移交文件与逐一编码清单（共 {selectedFiles.length} 份 · 均另存规范副本，绝不覆盖您的 home 原文件）
+                    <div className="flex items-center gap-1.5 font-semibold text-emerald-900 dark:text-emerald-200">
+                      <span className="flex size-5 items-center justify-center rounded-full bg-emerald-600 text-[11px] text-white">
+                        3
+                      </span>
+                      <span>
+                        核对或逐一修改编码（共 {selectedFiles.length} 份 · 均另存规范副本，绝不覆盖您的 home 原文件）
+                      </span>
                     </div>
                     <Button
                       type="button"
@@ -1528,7 +1672,7 @@ export function SubmitRequestWizardDialog({
                       ) : (
                         <Sparkles className="size-3 text-amber-500" />
                       )}
-                      一键按当前区重新生成全部编码
+                      一键按当前目标目录重算全部编码
                     </Button>
                   </div>
 
@@ -1621,6 +1765,7 @@ export function SubmitRequestWizardDialog({
                               onChange={(e) =>
                                 updateRowField(idx, {
                                   docCode: e.target.value.toUpperCase(),
+                                  manuallyEdited: true,
                                 })
                               }
                             />
