@@ -697,13 +697,9 @@ export default function AppLayout() {
                     当前库版本 <code className="font-mono font-semibold">{data.db_revision || "未知"}</code> ≠ 代码要求{" "}
                     <code className="font-mono font-semibold">{data.db_head || "未知"}</code>，部分新增功能将报错。请运维执行{" "}
                     <code className="rounded bg-rose-100 px-1 py-0.5 font-mono dark:bg-rose-900/60">
-                      bash scripts/deploy_prod.sh &lt;版本号&gt;
+                      bash scripts/deploy_prod.sh --db-only &lt;版本号&gt;
                     </code>{" "}
-                    或{" "}
-                    <code className="rounded bg-rose-100 px-1 py-0.5 font-mono dark:bg-rose-900/60">
-                      docker compose run --rm --no-deps api alembic upgrade head
-                    </code>
-                    。
+                    升级库表后刷新。
                   </span>
                 </div>
                 <Button

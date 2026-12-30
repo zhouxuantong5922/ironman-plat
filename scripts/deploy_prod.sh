@@ -127,7 +127,10 @@ verify_db_at_head() {
     echo "    alembic current: ${curr_rev:-<空>}"
     echo "    alembic heads  : ${head_rev:-<空>}"
     if [ -z "${curr_rev}" ] || [ -z "${head_rev}" ] || [ "${curr_rev}" != "${head_rev}" ]; then
-        echo "ERROR: 数据库迁移校验未通过！current(${curr_rev:-空}) != head(${head_rev:-空})，已阻断后续发布，请检查数据库连接与迁移日志。" >&2
+        echo "ERROR: 数据库迁移校验未通过！current(${curr_rev:-空}) != head(${head_rev:-空})，已阻断后续发布。" >&2
+        echo "请先执行数据库升级后再发布应用：" >&2
+        echo "  bash scripts/deploy_prod.sh --db-preview ${tag}" >&2
+        echo "  bash scripts/deploy_prod.sh --db-only ${tag}" >&2
         exit 1
     fi
     echo "    ✓ 数据库版本校验通过 (current == head == ${head_rev})"
@@ -209,12 +212,18 @@ if [ "${MODE}" = "db-preview" ]; then
     load_images_if_needed "${TARGET_TAG}"
     echo "==> 查询生产库当前 Alembic 版本"
     CURR_REV="$(run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic current 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
+    HEAD_REV="$(run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic heads 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
     echo "    当前生产库 revision: ${CURR_REV:-<空库/未初始化>}"
-    echo "==> 目标镜像 ${TARGET_TAG} 的最新 head 版本："
-    run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic heads
-    if [ -n "${CURR_REV}" ]; then
-        echo "==> 待执行增量 DDL SQL 预览 (${CURR_REV} -> head，仅打印不执行)："
+    echo "    目标镜像 ${TARGET_TAG} head: ${HEAD_REV:-<未知>}"
+    if [ -n "${CURR_REV}" ] && [ -n "${HEAD_REV}" ] && [ "${CURR_REV}" = "${HEAD_REV}" ]; then
+        echo "    ✓ 生产库已对齐最新 head (${HEAD_REV})，无需执行 --db-only，可直接执行 --app-only ${TARGET_TAG}！"
+    elif [ -n "${CURR_REV}" ]; then
+        echo "==> ⚠️ 检测到增量迁移，待执行 DDL SQL 预览 (${CURR_REV} -> ${HEAD_REV:-head}，仅打印不执行)："
         run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade "${CURR_REV}:head" --sql
+        echo ""
+        echo "==> 下一步请先执行 --db-only 再执行 --app-only："
+        echo "  bash scripts/deploy_prod.sh --db-only ${TARGET_TAG}"
+        echo "  bash scripts/deploy_prod.sh --app-only ${TARGET_TAG}"
     fi
     echo "✅ [PROD][DB-PREVIEW] 预览完成（未修改数据库，未重启任何业务容器）。"
     exit 0
