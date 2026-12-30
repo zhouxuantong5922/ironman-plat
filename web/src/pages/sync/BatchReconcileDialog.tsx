@@ -22,6 +22,9 @@ import { Button } from "#components/ui/button";
 
 const REMOTE_STATUS_LABELS: Record<string, string> = {
   completed: "API 已复核",
+  completed_windowed: "滑动窗 API 已复核",
+  deferred_weekly_global: "周六全史深扫",
+  retry_pending: "待自动重试",
   skipped_period_scoped: "按期切片保护",
   skipped_non_live: "Mock 跳过远端",
   skipped_no_anchor: "无待查锚点",
@@ -184,6 +187,7 @@ export function BatchReconcileDialog({
       explicitKeys?: readonly string[],
       forceNew = false,
       resumeFromJobId?: string,
+      preserveExecBanner = false,
     ) => {
       setBusyMode("preview");
       setErrorMsg(null);
@@ -193,7 +197,9 @@ export function BatchReconcileDialog({
           ? "正在从上次断点续扫剩余/失败表（已成功扫描的表自动跳过）..."
           : null,
       );
-      setExecPayload(null);
+      if (!preserveExecBanner) {
+        setExecPayload(null);
+      }
       setConfirmingPurge(false);
       try {
         const created = await createBatchReconcileJobApi({
@@ -412,12 +418,18 @@ export function BatchReconcileDialog({
         null;
       setExecPayload(data);
       onChangedRef.current();
-      await runBatchPreview(
-        scope,
-        remoteVerify,
-        scope === "selected" ? selectedDomainsRef.current : undefined,
-        true,
-      );
+      try {
+        await runBatchPreview(
+          scope,
+          remoteVerify,
+          scope === "selected" ? selectedDomainsRef.current : undefined,
+          true,
+          undefined,
+          true,
+        );
+      } catch {
+        // 清理已落库成功，后续列表复扫如遇网络抖动不覆盖清理完成横幅
+      }
       if (data) {
         setExecPayload(data);
       }

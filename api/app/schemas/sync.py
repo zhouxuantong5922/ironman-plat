@@ -163,6 +163,10 @@ class SyncSettingsItem(SyncBaseModel):
     night_reconcile_enabled: bool = Field(
         default=True, description="夜间加速时段自动执行活跃单据终态冻结与对账"
     )
+    weekday_reconcile_window_days: int = Field(
+        default=180,
+        description="平日夜间对 >3 万行大表执行远端对称差集对账的滑动窗口天数（默认 180 天，周六晚全历史深扫）",
+    )
     sync_time_scope_mode: str = Field(
         default="all",
         description="单据同步时间范围模式（all=全量历史 | since_year=指定年份及以后 | recent_months=滚动近N个月）",
@@ -191,6 +195,7 @@ class SyncSettingsUpdateRequest(SyncBaseModel):
     daytime_qps_limit: int | None = Field(default=None, ge=1, le=10)
     night_qps_limit: int | None = Field(default=None, ge=1, le=10)
     night_reconcile_enabled: bool | None = None
+    weekday_reconcile_window_days: int | None = Field(default=None, ge=15, le=730)
     sync_time_scope_mode: Literal["all", "since_year", "recent_months"] | None = None
     sync_time_scope_value: int | None = Field(default=None, ge=1, le=2100)
 

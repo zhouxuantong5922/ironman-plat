@@ -635,12 +635,16 @@ async def ensure_control_plane_columns(db: AsyncSession) -> None:
                     ADD COLUMN IF NOT EXISTS daytime_qps_limit INTEGER NOT NULL DEFAULT 2,
                     ADD COLUMN IF NOT EXISTS night_qps_limit INTEGER NOT NULL DEFAULT 5,
                     ADD COLUMN IF NOT EXISTS night_reconcile_enabled BOOLEAN NOT NULL DEFAULT true,
+                    ADD COLUMN IF NOT EXISTS weekday_reconcile_window_days INTEGER NOT NULL DEFAULT 180,
                     ADD COLUMN IF NOT EXISTS sync_time_scope_mode VARCHAR(24) NOT NULL DEFAULT 'all',
                     ADD COLUMN IF NOT EXISTS sync_time_scope_value INTEGER NOT NULL DEFAULT 2026
                 """
             )
         )
         await db.commit()
+        from app.services.reconcile_service import ensure_reconcile_log_action_constraint
+
+        await ensure_reconcile_log_action_constraint(db)
         _CONTROL_PLANE_DDL_READY = True
     except Exception:  # noqa: BLE001
         logger.debug("跳过 sync_ys_settings 控制面字段补齐（表可能尚未初始化）")
@@ -687,6 +691,11 @@ def _map_settings(r: Any) -> SyncSettingsItem:
             if r.get("night_reconcile_enabled") is None
             else bool(r.get("night_reconcile_enabled"))
         ),
+        weekday_reconcile_window_days=int(
+            settings.YS_WEEKDAY_RECONCILE_WINDOW_DAYS
+            if r.get("weekday_reconcile_window_days") is None
+            else r.get("weekday_reconcile_window_days")
+        ),
         sync_time_scope_mode=str(r.get("sync_time_scope_mode") or "all"),
         sync_time_scope_value=int(
             2026 if r.get("sync_time_scope_value") is None else r.get("sync_time_scope_value")
@@ -725,6 +734,7 @@ async def get_sync_settings(db: AsyncSession) -> SyncSettingsItem:
             daytime_qps_limit=2,
             night_qps_limit=5,
             night_reconcile_enabled=True,
+            weekday_reconcile_window_days=settings.YS_WEEKDAY_RECONCILE_WINDOW_DAYS,
         )
     return _map_settings(row)
 
@@ -811,6 +821,7 @@ async def update_sync_settings(
             "daytime_qps_limit",
             "night_qps_limit",
             "night_reconcile_enabled",
+            "weekday_reconcile_window_days",
             "sync_time_scope_mode",
             "sync_time_scope_value",
         ):

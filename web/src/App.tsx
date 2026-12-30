@@ -13,6 +13,7 @@ import AnalyticsPage from "./pages/analytics";
 import AuthCallbackPage from "./pages/auth/AuthCallbackPage";
 import LoginPage from "./pages/auth/LoginPage";
 import CockpitPage from "./pages/cockpit";
+import DmsWorkspacePage from "./pages/dms/DmsWorkspacePage";
 import DigitalHumanPage from "./pages/digital-human";
 import DevTasksPage from "./pages/digital-human/DevTasksPage";
 import GrossMarginPage from "./pages/gross-margin";
@@ -121,6 +122,9 @@ export default function App() {
 
                 {/* 6. 财务与合规风控域 */}
                 <Route path="finance/analytics" element={<AnalyticsPage />} />
+
+                {/* 7. 工程文控与密级知识域 */}
+                <Route path="assets/nas" element={<DmsWorkspacePage />} />
 
                 {/* 8. 应用平台与数据治理 */}
                 <Route path="platform/ys-sync" element={<SyncPage />} />

@@ -1,0 +1,631 @@
+import { authFetch } from "../lib/auth-http";
+
+export type DmsRootZone =
+  | "PUB_公司制度与公共区"
+  | "DEPT_部门受控区"
+  | "PROJ_项目交付主库"
+  | "LIB_研发标准件与通用库"
+  | "SUB_摩世勒独立区"
+  | "AI_知识语料库";
+
+export type DmsActionType = "publish" | "upgrade" | "obsolete" | "to_ai";
+export type DmsVersionBump = "initial" | "minor" | "major" | "obsolete" | "ai_copy";
+export type DmsSecurityLevel = "public" | "internal" | "confidential";
+
+export const DMS_PROJECT_SUBDIRS = [
+  "正式发布图纸_PDF",
+  "BOM与采购清单",
+  "商务与合同",
+  "质量与现场交付",
+  "工程源图_CAD与SW",
+] as const;
+
+export const DMS_PUB_CATEGORIES = [
+  "公司制度",
+  "公文模板",
+  "正版软件白名单下载",
+] as const;
+
+export const DMS_LIB_CATEGORIES = [
+  "SolidWorks_Toolbox",
+  "国标与外购件3D库",
+  "图框与标准模板",
+] as const;
+
+export const DMS_SUB_DEPTS = ["外贸部", "工程技术中心", "财务部"] as const;
+
+export const DMS_BUSINESS_LINES = [
+  "储能_宁德项目",
+  "储能_非宁德项目",
+  "EPC工程项目",
+  "标准产品项目",
+] as const;
+
+export const DMS_AI_CATEGORIES = [
+  "国家与行业标准",
+  "脱敏标书与方案",
+  "3D装配SOP",
+  "常见问题库",
+] as const;
+
+export interface DmsZoneCatalogItem {
+  readonly key: DmsRootZone;
+  readonly label: string;
+  readonly description: string;
+  readonly nas_root: string;
+  readonly synology_open_url: string;
+  readonly doc_count: number;
+  readonly categories: readonly string[];
+}
+
+export interface DmsZoneBrowseResponse {
+  readonly root_zone: string;
+  readonly zone_root: string;
+  readonly current_path: string;
+  readonly parent_path: string | null;
+  readonly relative_subpath: string;
+  readonly synology_open_url: string;
+  readonly synology_mode: string;
+  readonly folders: readonly DmsHomeFileItem[];
+}
+
+export interface DmsCodingRuleItem {
+  readonly root_zone: DmsRootZone;
+  readonly label: string;
+  readonly formula: string;
+  readonly example: string;
+  readonly description: string;
+  readonly code_map: Readonly<Record<string, string>>;
+}
+
+export interface DmsCodeSegment {
+  readonly key: string;
+  readonly label: string;
+  readonly value: string;
+  readonly editable: boolean;
+}
+
+export interface DmsGeneratedCodeEntry {
+  readonly doc_code: string;
+  readonly segments: readonly DmsCodeSegment[];
+}
+
+export interface DmsGenerateCodeResponse {
+  readonly root_zone: string;
+  readonly formula: string;
+  readonly example: string;
+  readonly description: string;
+  readonly prefix: string;
+  readonly items: readonly DmsGeneratedCodeEntry[];
+}
+
+export interface DmsCreateCodedCopyResponse {
+  readonly source_nas_path: string;
+  readonly copy_nas_path: string;
+  readonly copy_file_name: string;
+  readonly doc_code: string;
+  readonly synology_open_url: string;
+  readonly source_preserved: boolean;
+  readonly message: string;
+}
+
+export interface DmsRecodeCopyPayload {
+  readonly new_doc_code: string;
+  readonly new_title?: string;
+  readonly root_zone?: DmsRootZone;
+  readonly dept_name?: string;
+  readonly business_line?: string;
+  readonly project_code?: string;
+  readonly project_name?: string;
+  readonly project_subdir?: string;
+  readonly category?: string;
+  readonly target_subpath?: string;
+  readonly ai_category?: string;
+  readonly security_level?: DmsSecurityLevel;
+  readonly change_reason: string;
+  readonly manager_id?: string;
+  readonly controller_id?: string;
+}
+
+export interface DmsReviewerOption {
+  readonly id: string;
+  readonly name: string;
+  readonly dept_name: string | null;
+  readonly title: string | null;
+  readonly roles: readonly string[];
+}
+
+export interface DmsOverviewResponse {
+  readonly active_documents: number;
+  readonly obsolete_documents: number;
+  readonly archived_versions: number;
+  readonly pending_manager_count: number;
+  readonly pending_controller_count: number;
+  readonly active_share_links: number;
+  readonly my_checked_out_count: number;
+  readonly synology_mode: string;
+  readonly synology_base_url: string;
+  readonly synology_web_url: string;
+  readonly synology_home_url: string;
+  readonly my_nas_username: string;
+  readonly dingtalk_notify_mode: string;
+  readonly can_view_smb_source: boolean;
+  readonly zone_counts: Readonly<Record<string, number>>;
+  readonly zones: readonly DmsZoneCatalogItem[];
+  readonly coding_rules: readonly DmsCodingRuleItem[];
+  readonly departments: readonly string[];
+  readonly reviewers: readonly DmsReviewerOption[];
+}
+
+export interface DmsHomeFileItem {
+  readonly name: string;
+  readonly path: string;
+  readonly isdir: boolean;
+  readonly size: number;
+  readonly mtime: number;
+  readonly synology_open_url: string;
+}
+
+export interface DmsHomeBrowseResponse {
+  readonly nas_username: string;
+  readonly home_root: string;
+  readonly current_path: string;
+  readonly parent_path: string | null;
+  readonly synology_home_url: string;
+  readonly synology_mode: string;
+  readonly items: readonly DmsHomeFileItem[];
+}
+
+export interface DmsTransferValidateResponse {
+  readonly doc_code: string | null;
+  readonly proposed_version: string;
+  readonly standardized_file_name: string;
+  readonly inbox_nas_path: string;
+  readonly target_nas_path: string;
+  readonly archive_nas_path: string | null;
+  readonly smb_source_hint: string | null;
+  readonly folder_valid: boolean;
+  readonly folder_issues: readonly string[];
+  readonly naming_compliant: boolean;
+  readonly naming_issues: readonly string[];
+  readonly blocked_reason: string | null;
+}
+
+export interface DmsDraftCheckoutItem {
+  readonly id: string;
+  readonly document_id: string;
+  readonly document_title: string;
+  readonly doc_code: string;
+  readonly base_version: string;
+  readonly target_version: string;
+  readonly version_bump: string;
+  readonly user_id: string;
+  readonly user_name: string;
+  readonly nas_username: string;
+  readonly source_formal_nas_path: string;
+  readonly draft_nas_path: string;
+  readonly draft_file_name: string;
+  readonly synology_open_url: string;
+  readonly status: string;
+  readonly request_id: string | null;
+  readonly created_at: string;
+}
+
+export interface DmsDocumentItem {
+  readonly id: string;
+  readonly doc_code: string;
+  readonly title: string;
+  readonly root_zone: string;
+  readonly dept_name: string | null;
+  readonly business_line: string | null;
+  readonly project_code: string | null;
+  readonly project_name: string | null;
+  readonly project_subdir: string | null;
+  readonly current_version: string;
+  readonly status: "active" | "obsolete" | string;
+  readonly security_level: DmsSecurityLevel | string;
+  readonly file_name: string;
+  readonly file_ext: string;
+  readonly file_size: number;
+  readonly mime_type: string | null;
+  readonly sha256: string | null;
+  readonly nas_path: string;
+  readonly synology_open_url: string;
+  readonly smb_source_hint: string | null;
+  readonly owner_user_id: string | null;
+  readonly owner_name: string | null;
+  readonly controller_user_id: string | null;
+  readonly controller_name: string | null;
+  readonly effective_at: string;
+  readonly obsoleted_at: string | null;
+  readonly obsolete_reason: string | null;
+  readonly version_count: number;
+  readonly updated_at: string;
+}
+
+export interface DmsDocumentVersionItem {
+  readonly id: string;
+  readonly document_id: string;
+  readonly version_no: string;
+  readonly version_type: string;
+  readonly change_summary: string | null;
+  readonly file_name: string;
+  readonly file_size: number;
+  readonly mime_type: string | null;
+  readonly sha256: string | null;
+  readonly nas_path: string;
+  readonly synology_open_url: string;
+  readonly status: "current" | "superseded" | "obsolete" | string;
+  readonly author_name: string | null;
+  readonly manager_name: string | null;
+  readonly controller_name: string | null;
+  readonly request_id: string | null;
+  readonly published_at: string;
+  readonly archived_at: string | null;
+}
+
+export interface DmsShareLinkItem {
+  readonly id: string;
+  readonly document_id: string;
+  readonly version_no: string;
+  readonly recipient_org: string;
+  readonly share_url: string;
+  readonly share_password: string;
+  readonly expires_at: string;
+  readonly remark: string | null;
+  readonly created_by_name: string | null;
+  readonly revoked_at: string | null;
+  readonly is_active: boolean;
+  readonly created_at: string;
+}
+
+export interface DmsAuditLogItem {
+  readonly id: string;
+  readonly document_id: string | null;
+  readonly request_id: string | null;
+  readonly actor_id: string | null;
+  readonly actor_name: string | null;
+  readonly action: string;
+  readonly summary: string | null;
+  readonly client_ip: string | null;
+  readonly created_at: string;
+}
+
+export interface DmsDocumentDetailResponse {
+  readonly document: DmsDocumentItem;
+  readonly versions: readonly DmsDocumentVersionItem[];
+  readonly share_links: readonly DmsShareLinkItem[];
+  readonly audits: readonly DmsAuditLogItem[];
+}
+
+export interface DmsChangeRequestItem {
+  readonly id: string;
+  readonly req_no: string;
+  readonly doc_code: string | null;
+  readonly action_type: DmsActionType | string;
+  readonly document_id: string | null;
+  readonly checkout_id: string | null;
+  readonly title: string;
+  readonly root_zone: string;
+  readonly dept_name: string | null;
+  readonly business_line: string | null;
+  readonly project_code: string | null;
+  readonly project_name: string | null;
+  readonly project_subdir: string | null;
+  readonly ai_category: string | null;
+  readonly security_level: string;
+  readonly current_version: string | null;
+  readonly proposed_version: string;
+  readonly version_bump: string;
+  readonly change_reason: string;
+  readonly source_nas_path: string | null;
+  readonly original_file_name: string | null;
+  readonly standardized_file_name: string | null;
+  readonly file_size: number;
+  readonly mime_type: string | null;
+  readonly inbox_nas_path: string | null;
+  readonly target_nas_path: string | null;
+  readonly synology_inbox_url: string | null;
+  readonly synology_target_url: string | null;
+  readonly applicant_id: string;
+  readonly applicant_name: string;
+  readonly manager_id: string | null;
+  readonly manager_name: string | null;
+  readonly manager_status: string;
+  readonly manager_comment: string | null;
+  readonly manager_decided_at: string | null;
+  readonly controller_id: string | null;
+  readonly controller_name: string | null;
+  readonly controller_status: string;
+  readonly controller_comment: string | null;
+  readonly checklist_json: Readonly<Record<string, boolean>>;
+  readonly controller_decided_at: string | null;
+  readonly dingtalk_notify_log: readonly Readonly<Record<string, unknown>>[];
+  readonly status:
+    | "pending_manager"
+    | "pending_controller"
+    | "executed"
+    | "rejected"
+    | string;
+  readonly execution_summary: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface DmsProjectSummaryItem {
+  readonly project_code: string;
+  readonly project_name: string;
+  readonly business_line: string;
+  readonly smb_source_hint: string;
+  readonly synology_folder_url: string;
+  readonly total_active_docs: number;
+  readonly subdir_counts: Readonly<Record<string, number>>;
+}
+
+export interface DmsTransferRequestCreatePayload {
+  readonly action_type: DmsActionType;
+  readonly title?: string;
+  readonly doc_code?: string;
+  readonly root_zone?: DmsRootZone;
+  readonly dept_name?: string;
+  readonly business_line?: string;
+  readonly project_code?: string;
+  readonly project_name?: string;
+  readonly project_subdir?: string;
+  readonly category?: string;
+  readonly target_subpath?: string;
+  readonly ai_category?: string;
+  readonly security_level?: DmsSecurityLevel;
+  readonly version_bump?: DmsVersionBump;
+  readonly change_reason: string;
+  readonly document_id?: string;
+  readonly checkout_id?: string;
+  readonly source_nas_path?: string;
+  readonly auto_rename_to_standard?: boolean;
+  readonly manager_id?: string;
+  readonly controller_id?: string;
+}
+
+async function dmsFetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (init?.body) {
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await authFetch(url, {
+    ...init,
+    headers: {
+      ...headers,
+      ...(init?.headers as Record<string, string> | undefined),
+    },
+  });
+  if (!res.ok) {
+    let detail = `请求失败 (${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body?.detail) detail = body.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
+}
+
+export const fetchDmsOverview = () =>
+  dmsFetchJson<DmsOverviewResponse>("/api/dms/overview");
+
+export const fetchDmsHomeFiles = (subpath?: string) => {
+  const sp = new URLSearchParams();
+  if (subpath) sp.set("subpath", subpath);
+  const qs = sp.toString();
+  return dmsFetchJson<DmsHomeBrowseResponse>(
+    `/api/dms/home-files${qs ? `?${qs}` : ""}`,
+  );
+};
+
+export const fetchDmsZoneFolders = (rootZone: DmsRootZone, subpath?: string) => {
+  const sp = new URLSearchParams();
+  sp.set("root_zone", rootZone);
+  if (subpath) sp.set("subpath", subpath);
+  return dmsFetchJson<DmsZoneBrowseResponse>(
+    `/api/dms/zone-folders?${sp.toString()}`,
+  );
+};
+
+export const generateDmsDocCodesApi = (payload: {
+  readonly root_zone: DmsRootZone;
+  readonly dept_name?: string;
+  readonly project_code?: string;
+  readonly project_subdir?: string;
+  readonly category?: string;
+  readonly ai_category?: string;
+  readonly count?: number;
+  readonly exclude_codes?: readonly string[];
+}) =>
+  dmsFetchJson<DmsGenerateCodeResponse>("/api/dms/generate-doc-code", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const createDmsCodedCopyApi = (payload: {
+  readonly source_nas_path: string;
+  readonly doc_code: string;
+  readonly title: string;
+  readonly version?: string;
+}) =>
+  dmsFetchJson<DmsCreateCodedCopyResponse>(
+    "/api/dms/home-files/create-coded-copy",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+
+export const recodeDmsDocumentCopyApi = (
+  docId: string,
+  payload: DmsRecodeCopyPayload,
+) =>
+  dmsFetchJson<DmsChangeRequestItem>(
+    `/api/dms/documents/${encodeURIComponent(docId)}/recode-copy`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+
+export const validateDmsTransferApi = (payload: {
+  readonly action_type: DmsActionType;
+  readonly title: string;
+  readonly doc_code?: string;
+  readonly root_zone: DmsRootZone;
+  readonly dept_name?: string;
+  readonly business_line?: string;
+  readonly project_code?: string;
+  readonly project_name?: string;
+  readonly project_subdir?: string;
+  readonly category?: string;
+  readonly target_subpath?: string;
+  readonly ai_category?: string;
+  readonly current_version?: string;
+  readonly version_bump?: DmsVersionBump;
+  readonly source_nas_path?: string;
+  readonly original_file_name?: string;
+}) =>
+  dmsFetchJson<DmsTransferValidateResponse>("/api/dms/validate-transfer", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const checkoutDmsDraftApi = (
+  docId: string,
+  versionBump: "minor" | "major",
+) =>
+  dmsFetchJson<DmsDraftCheckoutItem>(
+    `/api/dms/documents/${encodeURIComponent(docId)}/checkout-draft`,
+    {
+      method: "POST",
+      body: JSON.stringify({ version_bump: versionBump }),
+    },
+  );
+
+export const fetchDmsCheckouts = (includeAll = false) =>
+  dmsFetchJson<{
+    readonly items: readonly DmsDraftCheckoutItem[];
+    readonly total: number;
+  }>(`/api/dms/checkouts${includeAll ? "?include_all=true" : ""}`);
+
+export const cancelDmsCheckoutApi = (checkoutId: string) =>
+  dmsFetchJson<{ readonly ok: boolean; readonly message: string }>(
+    `/api/dms/checkouts/${encodeURIComponent(checkoutId)}/cancel`,
+    { method: "POST" },
+  );
+
+export const fetchDmsDocuments = (params?: {
+  readonly q?: string;
+  readonly root_zone?: string;
+  readonly status?: string;
+  readonly project_code?: string;
+  readonly project_subdir?: string;
+  readonly dept_name?: string;
+}) => {
+  const sp = new URLSearchParams();
+  if (params?.q) sp.set("q", params.q);
+  if (params?.root_zone) sp.set("root_zone", params.root_zone);
+  if (params?.status) sp.set("status", params.status);
+  if (params?.project_code) sp.set("project_code", params.project_code);
+  if (params?.project_subdir) sp.set("project_subdir", params.project_subdir);
+  if (params?.dept_name) sp.set("dept_name", params.dept_name);
+  const qs = sp.toString();
+  return dmsFetchJson<{
+    readonly items: readonly DmsDocumentItem[];
+    readonly total: number;
+  }>(`/api/dms/documents${qs ? `?${qs}` : ""}`);
+};
+
+export const fetchDmsDocumentDetail = (docId: string) =>
+  dmsFetchJson<DmsDocumentDetailResponse>(
+    `/api/dms/documents/${encodeURIComponent(docId)}`,
+  );
+
+export const fetchDmsProjects = () =>
+  dmsFetchJson<{
+    readonly items: readonly DmsProjectSummaryItem[];
+    readonly total: number;
+  }>("/api/dms/projects");
+
+export const fetchDmsRequests = (params?: {
+  readonly status?: string;
+  readonly mine_only?: boolean;
+}) => {
+  const sp = new URLSearchParams();
+  if (params?.status && params.status !== "all") sp.set("status", params.status);
+  if (params?.mine_only) sp.set("mine_only", "true");
+  const qs = sp.toString();
+  return dmsFetchJson<{
+    readonly items: readonly DmsChangeRequestItem[];
+    readonly total: number;
+  }>(`/api/dms/requests${qs ? `?${qs}` : ""}`);
+};
+
+export const submitDmsTransferRequestApi = (
+  payload: DmsTransferRequestCreatePayload,
+) =>
+  dmsFetchJson<DmsChangeRequestItem>("/api/dms/requests", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const managerDecideDmsRequestApi = (
+  reqId: string,
+  payload: { readonly decision: "approve" | "reject"; readonly comment?: string },
+) =>
+  dmsFetchJson<{
+    readonly request: DmsChangeRequestItem;
+    readonly document_id: string | null;
+    readonly message: string;
+  }>(`/api/dms/requests/${encodeURIComponent(reqId)}/manager-decide`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const controllerDecideDmsRequestApi = (
+  reqId: string,
+  payload: {
+    readonly decision: "approve" | "reject";
+    readonly comment?: string;
+    readonly naming_ok: boolean;
+    readonly version_ok: boolean;
+    readonly security_ok: boolean;
+  },
+) =>
+  dmsFetchJson<{
+    readonly request: DmsChangeRequestItem;
+    readonly document_id: string | null;
+    readonly message: string;
+  }>(`/api/dms/requests/${encodeURIComponent(reqId)}/controller-decide`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const createDmsShareLinkApi = (
+  docId: string,
+  payload: {
+    readonly recipient_org: string;
+    readonly expires_days: number;
+    readonly password?: string;
+    readonly remark?: string;
+  },
+) =>
+  dmsFetchJson<DmsShareLinkItem>(
+    `/api/dms/documents/${encodeURIComponent(docId)}/share-links`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+
+export const revokeDmsShareLinkApi = (linkId: string) =>
+  dmsFetchJson<{ readonly ok: boolean; readonly message: string }>(
+    `/api/dms/share-links/${encodeURIComponent(linkId)}/revoke`,
+    { method: "POST" },
+  );

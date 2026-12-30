@@ -643,24 +643,35 @@ def get_unit_inc_contract(domain: str) -> dict[str, Any]:
 
 # [YS_SYNC_V4_GOVERNANCE] 白天工作时段（08:00-18:00）慢速保鲜的 8 张核心活跃表
 DAYTIME_CORE_UNITS: tuple[str, ...] = (
+    # 销售与应收跟进闭环
     "sales_order",
-    "scm_purchase_order",
-    "mfg_bom",
     "sales_out",
+    "sales_invoice",
+    "fin_ar_event",
+    "fin_collection",
+    # 采购与库存履约闭环
+    "scm_purchase_order",
     "scm_pur_in",
     "scm_material_out",
-    "fin_collection",
+    "scm_product_in",
     "scm_current_stock",
+    # 生产与工程 BOM 闭环
+    "mfg_bom",
+    "mfg_production_order",
+    # 核心主数据保鲜（防日间新开单缺物料/项目/客户名称产生跨表假异常）
+    "master_material",
+    "master_project",
+    "master_customer",
 )
 
 
 def list_daytime_core_units() -> list[str]:
-    """返回白天工作时段（08:00-18:00）慢速保鲜的核心活跃表（8 张）。"""
+    """返回白天工作时段（08:00-18:00）慢速成套保鲜的核心活跃表（15 张闭环表）。"""
     return list(DAYTIME_CORE_UNITS)
 
 
 def list_fast_channel_units() -> list[str]:
-    """返回优先队列同步的核心表清单（V4 统一收敛为 8 张白天核心活跃表）。"""
+    """返回优先队列同步的核心表清单（15 张业务闭环核心活跃表）。"""
     return list(DAYTIME_CORE_UNITS)
 
 # 一期遗留汇总镜像域（数据已由 sync_ys_records 对应能力单元承载，不直连 OpenAPI）

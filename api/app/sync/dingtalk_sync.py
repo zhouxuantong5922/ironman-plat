@@ -422,6 +422,14 @@ async def run_dingtalk_directory_sync(
     deactivated_users = int(deact_res.rowcount or 0)
     await db.commit()
 
+    # 钉钉通讯录同步后自动补齐新入职员工的群晖全拼账号（nas_username）
+    try:
+        from app.services.nas_username_service import backfill_nas_usernames
+
+        await backfill_nas_usernames(db, overwrite_existing=False)
+    except Exception:
+        logger.warning("钉钉同步后自动补齐 nas_username 跳过", exc_info=True)
+
     return {
         "mode": eff_mode,
         "departments_upserted": len(active_dt_dept_ids),

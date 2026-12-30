@@ -1,0 +1,527 @@
+"""群晖 NAS 文控治理控制面 API（零上传/下载流量中转 · 纯 NAS 内部移交/检出/审核编排）。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.auth import get_current_user
+from app.db.database import get_main_db
+from app.schemas.dms import (
+    DmsApproveActionRequest,
+    DmsApproveActionResponse,
+    DmsAuditLogItem,
+    DmsChangeRequestItem,
+    DmsChangeRequestListResponse,
+    DmsCheckoutDraftRequest,
+    DmsCodingRuleItem,
+    DmsCreateCodedCopyRequest,
+    DmsCreateCodedCopyResponse,
+    DmsDocumentDetailResponse,
+    DmsDocumentItem,
+    DmsDocumentListResponse,
+    DmsDraftCheckoutItem,
+    DmsDraftCheckoutListResponse,
+    DmsGenerateCodeRequest,
+    DmsGenerateCodeResponse,
+    DmsHomeBrowseResponse,
+    DmsOverviewResponse,
+    DmsProjectListResponse,
+    DmsProjectSummaryItem,
+    DmsRecodeCopyRequest,
+    DmsShareLinkCreateRequest,
+    DmsShareLinkItem,
+    DmsTransferRequestCreate,
+    DmsTransferValidateRequest,
+    DmsTransferValidateResponse,
+    DmsZoneBrowseResponse,
+)
+from app.services import dms_service
+
+router = APIRouter(prefix="/api/dms", tags=["dms"])
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _request_base_url(request: Request) -> str:
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if fwd_host:
+        return f"{fwd_proto or request.url.scheme or 'http'}://{fwd_host}"
+    host = (request.headers.get("host") or "").strip()
+    if host:
+        return f"{fwd_proto or request.url.scheme or 'http'}://{host}"
+    return str(request.base_url).rstrip("/")
+
+
+@router.get(
+    "/overview",
+    response_model=DmsOverviewResponse,
+    summary="获取文控工作台统计、群晖跳转 URL、我的检出草稿数与审批人清单",
+)
+async def dms_overview_endpoint(
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsOverviewResponse:
+    data = await dms_service.get_dms_overview(db, user=user)
+    return DmsOverviewResponse(**data)
+
+
+@router.get(
+    "/home-files",
+    response_model=DmsHomeBrowseResponse,
+    summary="浏览当前员工自己的群晖 /homes/<全拼>/ 目录（用于选稿移交，零流量中转）",
+)
+async def browse_home_files_endpoint(
+    subpath: str | None = Query(default=None, description="相对个人 home 的子路径"),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsHomeBrowseResponse:
+    data = await dms_service.browse_user_home_files(db, user=user, subpath=subpath)
+    return DmsHomeBrowseResponse(**data)
+
+
+@router.get(
+    "/zone-folders",
+    response_model=DmsZoneBrowseResponse,
+    summary="浏览 6 大正式受控区（公共/部门/项目/标准件库/摩世勒/AI）在群晖上的真实子目录，用于精准选定移交目标文件夹",
+)
+async def browse_zone_folders_endpoint(
+    root_zone: str = Query(..., description="顶层正式受控区，如 PUB_公司制度与公共区 / DEPT_部门受控区"),
+    subpath: str | None = Query(default=None, description="相对该分区的子路径"),
+    _user: dict[str, Any] = Depends(get_current_user),
+) -> DmsZoneBrowseResponse:
+    data = await dms_service.browse_zone_folders(root_zone=root_zone, subpath=subpath)
+    return DmsZoneBrowseResponse(**data)
+
+
+@router.get(
+    "/coding-rules",
+    response_model=list[DmsCodingRuleItem],
+    summary="获取全域 6 大受控区标准文档编码规范（规则公式、示例与分类/部门缩写表）",
+)
+async def list_coding_rules_endpoint(
+    _user: dict[str, Any] = Depends(get_current_user),
+) -> list[DmsCodingRuleItem]:
+    return [DmsCodingRuleItem(**r) for r in dms_service.get_coding_rules_catalog()]
+
+
+@router.post(
+    "/generate-doc-code",
+    response_model=DmsGenerateCodeResponse,
+    summary="按全域编码规则自动分配 1~50 个不冲突的标准文档编码（含可分段编辑明细）",
+)
+async def generate_doc_code_endpoint(
+    payload: DmsGenerateCodeRequest,
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsGenerateCodeResponse:
+    data = await dms_service.generate_next_doc_codes(
+        db,
+        root_zone=payload.root_zone,
+        dept_name=payload.dept_name,
+        project_code=payload.project_code,
+        project_subdir=payload.project_subdir,
+        category=payload.category,
+        ai_category=payload.ai_category,
+        count=payload.count,
+        exclude_codes=payload.exclude_codes,
+    )
+    return DmsGenerateCodeResponse(**data)
+
+
+@router.post(
+    "/home-files/create-coded-copy",
+    response_model=DmsCreateCodedCopyResponse,
+    summary="按新编码在员工个人 home/已编码规范副本/ 另存一份规范副本（绝不覆盖或修改用户原文件）",
+)
+async def create_coded_copy_endpoint(
+    payload: DmsCreateCodedCopyRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsCreateCodedCopyResponse:
+    data = await dms_service.create_coded_copy_in_home(
+        db,
+        source_nas_path=payload.source_nas_path,
+        doc_code=payload.doc_code,
+        title=payload.title,
+        version=payload.version,
+        user=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsCreateCodedCopyResponse(**data)
+
+
+@router.post(
+    "/documents/{doc_id}/recode-copy",
+    response_model=DmsChangeRequestItem,
+    summary="对已发布受控文档改编码另存新份送审（原正式文档 100% 保留不动，绝不覆盖）",
+)
+async def recode_document_copy_endpoint(
+    doc_id: str,
+    payload: DmsRecodeCopyRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsChangeRequestItem:
+    item = await dms_service.recode_document_as_new_copy(
+        db,
+        doc_id=doc_id,
+        new_doc_code=payload.new_doc_code,
+        new_title=payload.new_title,
+        root_zone=payload.root_zone,
+        dept_name=payload.dept_name,
+        business_line=payload.business_line,
+        project_code=payload.project_code,
+        project_name=payload.project_name,
+        project_subdir=payload.project_subdir,
+        category=payload.category,
+        target_subpath=payload.target_subpath,
+        ai_category=payload.ai_category,
+        security_level=payload.security_level,
+        change_reason=payload.change_reason,
+        manager_id=payload.manager_id,
+        controller_id=payload.controller_id,
+        applicant=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsChangeRequestItem(**item)
+
+
+@router.post(
+    "/validate-transfer",
+    response_model=DmsTransferValidateResponse,
+    summary="移交前实时校验全域目标文件夹、源图禁传红线与文件名管理标准",
+)
+async def validate_transfer_endpoint(
+    payload: DmsTransferValidateRequest,
+    _user: dict[str, Any] = Depends(get_current_user),
+) -> DmsTransferValidateResponse:
+    res = dms_service.validate_transfer_and_build_paths(
+        action_type=payload.action_type,
+        title=payload.title,
+        doc_code=payload.doc_code,
+        root_zone=payload.root_zone,
+        dept_name=payload.dept_name,
+        business_line=payload.business_line,
+        project_code=payload.project_code,
+        project_name=payload.project_name,
+        project_subdir=payload.project_subdir,
+        category=payload.category,
+        target_subpath=payload.target_subpath,
+        ai_category=payload.ai_category,
+        current_version=payload.current_version,
+        version_bump=payload.version_bump,
+        source_nas_path=payload.source_nas_path,
+        original_file_name=payload.original_file_name,
+    )
+    return DmsTransferValidateResponse(**res)
+
+
+@router.post(
+    "/documents/{doc_id}/checkout-draft",
+    response_model=DmsDraftCheckoutItem,
+    summary="升版前置检出：保留正式区原版不断供，NAS 内部拷贝一份规范新版草稿到员工个人 home/待修订草稿/",
+)
+async def checkout_draft_endpoint(
+    doc_id: str,
+    payload: DmsCheckoutDraftRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsDraftCheckoutItem:
+    item = await dms_service.checkout_revision_draft(
+        db,
+        doc_id=doc_id,
+        version_bump=payload.version_bump,
+        user=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsDraftCheckoutItem(**item)
+
+
+@router.get(
+    "/checkouts",
+    response_model=DmsDraftCheckoutListResponse,
+    summary="获取当前用户从正式区检出到个人 home 的待修订草稿清单",
+)
+async def list_checkouts_endpoint(
+    include_all: bool = Query(default=False),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsDraftCheckoutListResponse:
+    items = await dms_service.list_user_checkouts(
+        db, user=user, include_all_status=include_all
+    )
+    return DmsDraftCheckoutListResponse(
+        items=[DmsDraftCheckoutItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.post(
+    "/checkouts/{checkout_id}/cancel",
+    summary="取消待修订草稿绑定（不删除个人 home 备份文件）",
+)
+async def cancel_checkout_endpoint(
+    checkout_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> dict[str, Any]:
+    return await dms_service.cancel_checkout_draft(db, checkout_id=checkout_id, user=user)
+
+
+@router.get(
+    "/documents",
+    response_model=DmsDocumentListResponse,
+    summary="检索受控文档（默认仅返现行唯一有效版；返回群晖跳转打开 URL）",
+)
+async def list_dms_documents_endpoint(
+    q: str | None = Query(default=None),
+    root_zone: str | None = Query(default=None),
+    status: str = Query(default="active"),
+    project_code: str | None = Query(default=None),
+    project_subdir: str | None = Query(default=None),
+    dept_name: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=300),
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsDocumentListResponse:
+    items = await dms_service.list_documents(
+        db,
+        q=q,
+        root_zone=root_zone,
+        status_filter=status,
+        project_code=project_code,
+        project_subdir=project_subdir,
+        dept_name=dept_name,
+        limit=limit,
+    )
+    return DmsDocumentListResponse(
+        items=[DmsDocumentItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.get(
+    "/documents/{doc_id}",
+    response_model=DmsDocumentDetailResponse,
+    summary="查看受控文档详情、全生命周期版本时间轴（含冷库历史版跳转 URL）、受控外发与审计流水",
+)
+async def get_dms_document_detail_endpoint(
+    doc_id: str,
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsDocumentDetailResponse:
+    detail = await dms_service.get_document_detail(db, doc_id)
+    return DmsDocumentDetailResponse(**detail)
+
+
+@router.get(
+    "/projects",
+    response_model=DmsProjectListResponse,
+    summary="按项目聚合 5 大标准子目录受控文档卡片",
+)
+async def list_dms_projects_endpoint(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsProjectListResponse:
+    items = await dms_service.list_project_summaries(db)
+    return DmsProjectListResponse(
+        items=[DmsProjectSummaryItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.get(
+    "/requests",
+    response_model=DmsChangeRequestListResponse,
+    summary="获取文控移交审批工单队列",
+)
+async def list_dms_requests_endpoint(
+    status: str | None = Query(default=None),
+    mine_only: bool = Query(default=False),
+    limit: int = Query(default=80, ge=1, le=200),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsChangeRequestListResponse:
+    items = await dms_service.list_change_requests(
+        db,
+        status_filter=status,
+        applicant_id=str(user.get("id")) if mine_only else None,
+        limit=limit,
+    )
+    return DmsChangeRequestListResponse(
+        items=[DmsChangeRequestItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.post(
+    "/requests",
+    response_model=DmsChangeRequestItem,
+    summary="提交纯 NAS 内部移交审批单（发布 / 检出升版 / 作废封存 / 移交 AI 语料库；零流量过平台）",
+)
+async def submit_dms_request_endpoint(
+    payload: DmsTransferRequestCreate,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsChangeRequestItem:
+    item = await dms_service.submit_transfer_request(
+        db,
+        action_type=payload.action_type,
+        title=payload.title,
+        doc_code=payload.doc_code,
+        root_zone=payload.root_zone,
+        dept_name=payload.dept_name,
+        business_line=payload.business_line,
+        project_code=payload.project_code,
+        project_name=payload.project_name,
+        project_subdir=payload.project_subdir,
+        category=payload.category,
+        target_subpath=payload.target_subpath,
+        ai_category=payload.ai_category,
+        security_level=payload.security_level,
+        version_bump=payload.version_bump,
+        change_reason=payload.change_reason,
+        document_id=payload.document_id,
+        checkout_id=payload.checkout_id,
+        source_nas_path=payload.source_nas_path,
+        auto_rename_to_standard=payload.auto_rename_to_standard,
+        manager_id=payload.manager_id,
+        controller_id=payload.controller_id,
+        applicant=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsChangeRequestItem(**item)
+
+
+@router.post(
+    "/requests/{req_id}/manager-decide",
+    response_model=DmsApproveActionResponse,
+    summary="部门主管审批（同意流转至文控核验台 / 退回修改）",
+)
+async def manager_decide_endpoint(
+    req_id: str,
+    payload: DmsApproveActionRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsApproveActionResponse:
+    res = await dms_service.manager_decide_request(
+        db,
+        req_id=req_id,
+        decision=payload.decision,
+        comment=payload.comment,
+        actor=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsApproveActionResponse(
+        request=DmsChangeRequestItem(**res["request"]),
+        document_id=res["document_id"],
+        message=res["message"],
+    )
+
+
+@router.post(
+    "/requests/{req_id}/controller-decide",
+    response_model=DmsApproveActionResponse,
+    summary="文控专员三项合规核验并触发 NAS 内部原子移交 / 升版归档 / 作废封存 / 移交 AI",
+)
+async def controller_decide_endpoint(
+    req_id: str,
+    payload: DmsApproveActionRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsApproveActionResponse:
+    res = await dms_service.controller_decide_and_execute(
+        db,
+        req_id=req_id,
+        decision=payload.decision,
+        comment=payload.comment,
+        naming_ok=payload.naming_ok,
+        version_ok=payload.version_ok,
+        security_ok=payload.security_ok,
+        actor=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsApproveActionResponse(
+        request=DmsChangeRequestItem(**res["request"]),
+        document_id=res["document_id"],
+        message=res["message"],
+    )
+
+
+@router.post(
+    "/documents/{doc_id}/share-links",
+    response_model=DmsShareLinkItem,
+    summary="为现行受控文档生成群晖受控外发链接（强制密码 + 有效期，下载直走群晖）",
+)
+async def create_share_link_endpoint(
+    doc_id: str,
+    payload: DmsShareLinkCreateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsShareLinkItem:
+    item = await dms_service.create_controlled_share_link(
+        db,
+        doc_id=doc_id,
+        recipient_org=payload.recipient_org,
+        expires_days=payload.expires_days,
+        password=payload.password,
+        remark=payload.remark,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsShareLinkItem(**item)
+
+
+@router.post(
+    "/share-links/{link_id}/revoke",
+    summary="提前吊销受控外发链接",
+)
+async def revoke_share_link_endpoint(
+    link_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> dict[str, Any]:
+    return await dms_service.revoke_share_link(
+        db,
+        link_id=link_id,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+
+
+@router.get(
+    "/audits",
+    response_model=list[DmsAuditLogItem],
+    summary="查询最近文控全生命周期移交与审批审计流水",
+)
+async def list_dms_audits_endpoint(
+    limit: int = Query(default=50, ge=1, le=200),
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> list[DmsAuditLogItem]:
+    items = await dms_service.list_recent_audits(db, limit=limit)
+    return [DmsAuditLogItem(**i) for i in items]

@@ -3,7 +3,6 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  Layers,
   Loader2,
   QrCode,
   RefreshCw,
@@ -43,13 +42,18 @@ export default function LoginPage() {
   const [searchParams] = useSearchParams();
 
   const stateFrom = (location.state as { from?: string } | null)?.from;
+  const queryNext = searchParams.get("next");
+  const rawCandidate = queryNext || stateFrom || "";
   const returnTo =
-    stateFrom &&
-    stateFrom.startsWith("/") &&
-    !stateFrom.startsWith("/login") &&
-    !stateFrom.startsWith("/auth/callback")
-      ? stateFrom
+    rawCandidate &&
+    rawCandidate.startsWith("/") &&
+    !rawCandidate.startsWith("//") &&
+    !rawCandidate.startsWith("/login") &&
+    !rawCandidate.startsWith("/auth/callback")
+      ? rawCandidate
       : "/";
+  const isOidcReturn =
+    returnTo.startsWith("/api/oidc/") || returnTo.startsWith("/oidc/");
 
   const requestedMode = searchParams.get("mode");
   const dingtalkReady = Boolean(config?.dingtalk_configured);
@@ -77,7 +81,13 @@ export default function LoginPage() {
   const [localSubmitting, setLocalSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  if (isLoading) {
+  useEffect(() => {
+    if (user && isOidcReturn) {
+      window.location.assign(returnTo);
+    }
+  }, [user, isOidcReturn, returnTo]);
+
+  if (isLoading || (user && isOidcReturn)) {
     return (
       <div className="flex min-h-svh items-center justify-center bg-background">
         <Loader2 className="size-6 animate-spin text-primary" />
@@ -125,7 +135,11 @@ export default function LoginPage() {
         password,
       });
       completeLogin(res.user);
-      navigate(returnTo, { replace: true });
+      if (isOidcReturn) {
+        window.location.assign(returnTo);
+      } else {
+        navigate(returnTo, { replace: true });
+      }
     } catch (err) {
       setLocalError(
         err instanceof Error ? err.message : "本地管理员登录失败，请检查账号密码",
@@ -139,15 +153,22 @@ export default function LoginPage() {
     <div className="flex min-h-svh items-center justify-center bg-[#f4f6f9] p-4 sm:p-6 dark:bg-background">
       <Card className="w-full max-w-md border-slate-200/90 shadow-md dark:border-border">
         <CardHeader className="space-y-1.5 text-center">
-          <div className="mx-auto mb-2 flex size-12 items-center justify-center rounded-xl bg-blue-700 text-white shadow-sm">
-            <Layers className="size-6" />
+          <div className="mx-auto mb-2 flex size-12 items-center justify-center rounded-xl border border-slate-200 bg-white p-2 shadow-sm dark:border-border dark:bg-slate-900">
+            <img src="/ironman-logo.svg" alt="铁人LOGO" className="size-full object-contain" />
           </div>
           <CardTitle className="text-xl font-bold tracking-tight">
-            企业统一数智平台
+            铁人统一数智平台
           </CardTitle>
           <CardDescription className="text-xs sm:text-sm">
             钉钉全员主身份源 · 本地管理员运维直登通道
           </CardDescription>
+          {isOidcReturn && (
+            <div className="pt-1">
+              <Badge variant="secondary" className="text-[11px]">
+                统一 OIDC 单点登录授权中 · 登录后将自动跳回原应用
+              </Badge>
+            </div>
+          )}
         </CardHeader>
 
         <CardContent className="flex flex-col gap-4">

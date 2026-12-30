@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Grid,
+  KeyRound,
   Loader2,
   Lock,
   RotateCcw,
@@ -30,6 +31,7 @@ import {
 import { useAuth } from "../../contexts/AuthContext";
 import { usePortalView } from "../../contexts/PortalViewContext";
 import { DingTalkDirectoryTab } from "../rbac/DingTalkDirectoryTab";
+import { OidcAppsTab } from "../rbac/OidcAppsTab";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
@@ -41,8 +43,13 @@ export default function RbacMatrixPage() {
   const { role, setRole } = usePortalView();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const tabParam = searchParams.get("tab");
   const currentTab =
-    searchParams.get("tab") === "matrix" ? "matrix" : "directory";
+    tabParam === "matrix"
+      ? "matrix"
+      : tabParam === "oidc"
+        ? "oidc"
+        : "directory";
 
   const canWrite = Boolean(user?.is_admin);
   const [showPlanned, setShowPlanned] = useState(false);
@@ -154,7 +161,11 @@ export default function RbacMatrixPage() {
         value={currentTab}
         onValueChange={(val) => {
           setSearchParams(
-            val === "matrix" ? { tab: "matrix" } : {},
+            val === "matrix"
+              ? { tab: "matrix" }
+              : val === "oidc"
+                ? { tab: "oidc" }
+                : {},
             { replace: true },
           );
         }}
@@ -174,6 +185,13 @@ export default function RbacMatrixPage() {
           >
             <Grid className="size-3.5" />
             12+1 部门默认菜单配置矩阵（可点击勾选）
+          </TabsTrigger>
+          <TabsTrigger
+            value="oidc"
+            className="gap-1.5 px-3 text-xs sm:text-sm"
+          >
+            <KeyRound className="size-3.5" />
+            公共 OIDC 单点登录与群晖同步
           </TabsTrigger>
         </TabsList>
 
@@ -452,6 +470,11 @@ export default function RbacMatrixPage() {
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        {/* Tab 3: 企业公共 OIDC 身份中台与群晖全拼账号/项目目录同步 */}
+        <TabsContent value="oidc">
+          <OidcAppsTab />
         </TabsContent>
       </Tabs>
     </div>

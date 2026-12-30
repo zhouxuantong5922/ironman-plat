@@ -50,6 +50,7 @@ export function SyncConfigTab() {
   const [workerPollSeconds, setWorkerPollSeconds] = useState("30");
   // [YS_SYNC_V4_CONFIG]
   const [freezeGraceDays, setFreezeGraceDays] = useState("7");
+  const [weekdayReconcileWindowDays, setWeekdayReconcileWindowDays] = useState("180");
   const [daytimeQpsLimit, setDaytimeQpsLimit] = useState("2");
   const [nightQpsLimit, setNightQpsLimit] = useState("5");
   const [nightReconcileEnabled, setNightReconcileEnabled] = useState(true);
@@ -82,6 +83,7 @@ export function SyncConfigTab() {
     setFastEndHour(String(s.fast_channel_end_hour ?? 8));
     setWorkerPollSeconds(String(s.worker_poll_seconds ?? 30));
     setFreezeGraceDays(String(s.freeze_grace_days ?? 7));
+    setWeekdayReconcileWindowDays(String(s.weekday_reconcile_window_days ?? 180));
     setDaytimeQpsLimit(String(s.daytime_qps_limit ?? 2));
     setNightQpsLimit(String(s.night_qps_limit ?? 5));
     setNightReconcileEnabled(s.night_reconcile_enabled ?? true);
@@ -110,6 +112,10 @@ export function SyncConfigTab() {
         fast_channel_end_hour: Math.min(24, Math.max(0, Number(fastEndHour) || 0)),
         worker_poll_seconds: Math.min(600, Math.max(10, Number(workerPollSeconds) || 30)),
         freeze_grace_days: Math.min(90, Math.max(0, Number(freezeGraceDays) || 0)),
+        weekday_reconcile_window_days: Math.min(
+          730,
+          Math.max(15, Number(weekdayReconcileWindowDays) || 180),
+        ),
         daytime_qps_limit: Math.min(10, Math.max(1, Number(daytimeQpsLimit) || 2)),
         night_qps_limit: Math.min(10, Math.max(1, Number(nightQpsLimit) || 5)),
         night_reconcile_enabled: nightReconcileEnabled,
@@ -324,7 +330,7 @@ export function SyncConfigTab() {
                 >
                   <option value="auto">auto（夜间18-08加速+对账 / 白天08-18核心慢速）</option>
                   <option value="fast">fast（强制全量拓扑加速模式）</option>
-                  <option value="slow">slow（强制仅 8 张核心表慢速保鲜）</option>
+                  <option value="slow">slow（强制仅 15 张业务闭环核心表慢速保鲜）</option>
                   <option value="paused">paused（安全暂停自动调度）</option>
                 </select>
               </label>
@@ -385,6 +391,23 @@ export function SyncConfigTab() {
                 />
                 <span className="block text-[10px] text-muted-foreground">
                   单据结案/关闭满该天数后自动冻结，不再重复扫描
+                </span>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-muted-foreground">
+                  平日大表滑动对账窗口（天 15~730，默认 180）
+                </span>
+                <Input
+                  type="number"
+                  min={15}
+                  max={730}
+                  className="h-8 text-xs"
+                  value={weekdayReconcileWindowDays}
+                  onChange={(e) => setWeekdayReconcileWindowDays(e.target.value)}
+                />
+                <span className="block text-[10px] text-muted-foreground">
+                  &gt;3 万行大表平日每晚核对该天数内删单，周六晚执行全历史深扫
                 </span>
               </label>
 

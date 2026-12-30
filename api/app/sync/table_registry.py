@@ -109,13 +109,20 @@ _LEDGER_PREFIXES = ("fin_",)
 _LEGACY_UNITS = {"sales_contracts", "purchase_orders", "cost_ledgers"}
 _DAYTIME_CORE_SET = {
     "sales_order",
-    "scm_purchase_order",
-    "mfg_bom",
     "sales_out",
+    "sales_invoice",
+    "fin_ar_event",
+    "fin_collection",
+    "scm_purchase_order",
     "scm_pur_in",
     "scm_material_out",
-    "fin_collection",
+    "scm_product_in",
     "scm_current_stock",
+    "mfg_bom",
+    "mfg_production_order",
+    "master_material",
+    "master_project",
+    "master_customer",
 }
 
 _OVERRIDES: dict[str, TableSyncMeta] = {
@@ -263,7 +270,7 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
             dependency_hint="依赖销售订单与 BOM，驱动材料出库与产品入库",
             lineage_tier="L2_execution",
             is_source=False,
-            daytime_core=False,
+            daytime_core=True,
         ),
     ),
     "sales_out": TableSyncMeta(

@@ -4,6 +4,9 @@ services:
     container_name: ironman-api
     env_file:
       - ./.env
+    volumes:
+      # 持久化 OIDC RS256 密钥与文控本地暂存/预览缓存，避免容器重建或多 Worker 启动导致密钥变动与附件丢失
+      - ./data/api:/app/data
     ports:
       # 外部 Nginx 与本机同主机时绑定 127.0.0.1；若外部 Nginx 在另一台服务器，在 .env 中将 BIND_IP 设为 0.0.0.0
       - "${BIND_IP:-127.0.0.1}:${API_HOST_PORT:-18000}:8000"

@@ -1,0 +1,3190 @@
+"""群晖 NAS 文控治理控制面核心服务（零大文件流量穿行平台 · 纯 NAS 内部移交/拷贝/审核编排）。
+
+设计原则：
+1. 平台不承载上传与下载流量：用户日常上传、编辑、查看、下载均直接跳转群晖 DSM / Drive（可配置 SYNOLOGY_WEB_URL）；
+2. 4 大纯 NAS 内部移交闭环（全流程调用群晖 FileStation CopyMove/Rename，代码级禁用 Delete）：
+   - 新发布 (publish)：用户浏览并选定自己 /homes/<全拼>/ 下的文件 -> 明确目标目录 + 文件名规范校验 -> NAS 内部 Copy 至 INBOX（保留个人 home 备份）-> 主管+文控审批 -> NAS 内部 Move 上架正式区；
+   - 升版修正 (upgrade)：点击「检出修订草稿」-> 正式区原版保留不断供，NAS 内部 Copy 一份规范新版至用户 /homes/<全拼>/待修订草稿/ -> 强制要求用该检出草稿修订后再 Copy 移交 INBOX -> 审批通过后 NAS 内部原子完成「旧版 Move 入冷库 _已替代_YYYYMMDD + 新版 Move 上架正式区」；
+   - 历史作废 (obsolete)：选中正式区文件 -> 审批通过 -> NAS 内部 Move 至 ARC_历史归档冷库/已作废文件/..._已作废_YYYYMMDD；
+   - 移交 AI 语料库 (to_ai)：选中脱敏正式文件（或个人 home 脱敏稿）+ AI 分类目录 -> 审批核验无涉密 -> NAS 内部 Copy 至 /AI_知识语料库/<分类>/ 供 WeKnora 只读摄取。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import re
+import secrets
+import uuid
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.security import utc_now_naive
+from app.integrations.synology_client import (
+    STANDARD_PROJECT_SUBDIRS,
+    SynologyClient,
+    build_synology_web_url,
+)
+from app.services.dingtalk_notify_service import send_dingtalk_work_card
+from app.services.nas_username_service import (
+    chinese_name_to_pinyin_account,
+    sanitize_account_token,
+)
+
+logger = logging.getLogger("ironman.dms")
+
+_BLOCKED_CAD_SOURCE_EXTS = frozenset({".sldprt", ".sldasm", ".slddrw", ".dwg", ".dxf"})
+_UNSAFE_FILENAME_RE = re.compile(r"[\\/:*?\"<>|\r\n\t]+")
+_TRAILING_VERSION_RE = re.compile(r"[_\-\s]*v\d+(?:\.\d+)?$", re.IGNORECASE)
+_VERSION_PARSE_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?$", re.IGNORECASE)
+_JUNK_WORDS_RE = re.compile(r"(最终版|修改版|定稿|副本|新建|草稿|copy|final|temp)", re.IGNORECASE)
+_STD_VERSION_SUFFIX_RE = re.compile(r"_V\d+\.\d+$")
+
+ALL_ROOT_ZONES: tuple[str, ...] = (
+    "PUB_公司制度与公共区",
+    "DEPT_部门受控区",
+    "PROJ_项目交付主库",
+    "LIB_研发标准件与通用库",
+    "SUB_摩世勒独立区",
+    "AI_知识语料库",
+)
+
+PUB_CATEGORIES: tuple[str, ...] = (
+    "公司制度",
+    "公文模板",
+    "正版软件白名单下载",
+)
+
+LIB_CATEGORIES: tuple[str, ...] = (
+    "SolidWorks_Toolbox",
+    "国标与外购件3D库",
+    "图框与标准模板",
+)
+
+SUB_DEPTS: tuple[str, ...] = (
+    "外贸部",
+    "工程技术中心",
+    "财务部",
+)
+
+STANDARD_IRONMAN_DEPTS: tuple[str, ...] = (
+    "工程技术中心",
+    "研发中心",
+    "采购部",
+    "质量管理部",
+    "生产车间",
+    "营销部",
+    "外贸部",
+    "客服部",
+    "项目部",
+    "财务部",
+    "行政人事部",
+    "数字化部",
+    "董事办",
+    "总经办",
+)
+
+AI_CATEGORIES: tuple[str, ...] = (
+    "国家与行业标准",
+    "脱敏标书与方案",
+    "3D装配SOP",
+    "常见问题库",
+)
+
+_DOC_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-]{2,63}$")
+
+PUB_CATEGORY_CODES: dict[str, str] = {
+    "公司制度": "ZD",
+    "公文模板": "MB",
+    "正版软件白名单下载": "SW",
+}
+
+DEPT_SHORT_CODES: dict[str, str] = {
+    "工程技术中心": "ENG",
+    "研发中心": "RD",
+    "采购部": "PUR",
+    "质量管理部": "QA",
+    "生产车间": "MFG",
+    "营销部": "SAL",
+    "外贸部": "EXP",
+    "客服部": "CS",
+    "项目部": "PM",
+    "财务部": "FIN",
+    "行政人事部": "HR",
+    "数字化部": "IT",
+    "董事办": "BOD",
+    "总经办": "GM",
+}
+
+PROJ_SUBDIR_CODES: dict[str, str] = {
+    "正式发布图纸_PDF": "DWG",
+    "BOM与采购清单": "BOM",
+    "商务与合同": "CON",
+    "质量与现场交付": "QA",
+    "工程源图_CAD与SW": "SRC",
+}
+
+LIB_CATEGORY_CODES: dict[str, str] = {
+    "SolidWorks_Toolbox": "TBX",
+    "国标与外购件3D库": "STD",
+    "图框与标准模板": "TPL",
+}
+
+AI_CATEGORY_CODES: dict[str, str] = {
+    "国家与行业标准": "STD",
+    "脱敏标书与方案": "BID",
+    "3D装配SOP": "SOP",
+    "常见问题库": "FAQ",
+}
+
+
+def get_coding_rules_catalog() -> list[dict[str, Any]]:
+    """返回全域 6 大受控区的标准文控编码规范（供界面直观指引与自动编排）。"""
+    year = (utc_now_naive() + timedelta(hours=8)).strftime("%Y")
+    return [
+        {
+            "root_zone": "PUB_公司制度与公共区",
+            "label": "公司制度与公共区",
+            "formula": "TR-PUB-{分类码}-{YYYY}-{NNN}",
+            "example": f"TR-PUB-ZD-{year}-001",
+            "description": "企业前缀 TR - 公共区 PUB - 分类码(ZD制度/MB模板/SW软件) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(PUB_CATEGORY_CODES),
+        },
+        {
+            "root_zone": "DEPT_部门受控区",
+            "label": "部门受控区",
+            "formula": "TR-DEPT-{部门码}-{YYYY}-{NNN}",
+            "example": f"TR-DEPT-FIN-{year}-001",
+            "description": "企业前缀 TR - 部门区 DEPT - 部门缩写(ENG/RD/PUR/QA/FIN/HR/IT等) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(DEPT_SHORT_CODES),
+        },
+        {
+            "root_zone": "PROJ_项目交付主库",
+            "label": "项目交付主库",
+            "formula": "{项目号}-{子目录码}-{NNN}",
+            "example": "IMA202601-DWG-001",
+            "description": "ERP项目编号 - 分区码(DWG图纸/BOM清单/CON商务/QA质检) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": {k: v for k, v in PROJ_SUBDIR_CODES.items() if k != "工程源图_CAD与SW"},
+        },
+        {
+            "root_zone": "LIB_研发标准件与通用库",
+            "label": "研发标准件与通用库",
+            "formula": "TR-LIB-{分类码}-{NNN}",
+            "example": "TR-LIB-TPL-001",
+            "description": "企业前缀 TR - 标准库 LIB - 分类码(TBX/STD/TPL) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(LIB_CATEGORY_CODES),
+        },
+        {
+            "root_zone": "SUB_摩世勒独立区",
+            "label": "摩世勒独立区",
+            "formula": "MSL-{部门码}-{YYYY}-{NNN}",
+            "example": f"MSL-EXP-{year}-001",
+            "description": "子公司前缀 MSL - 子公司部门码(EXP外贸/ENG工程/FIN财务) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": {k: DEPT_SHORT_CODES[k] for k in SUB_DEPTS if k in DEPT_SHORT_CODES},
+        },
+        {
+            "root_zone": "AI_知识语料库",
+            "label": "AI 知识语料库",
+            "formula": "TR-AI-{分类码}-{YYYY}-{NNN}",
+            "example": f"TR-AI-BID-{year}-001",
+            "description": "企业前缀 TR - AI语料 AI - 分类码(STD国标/BID标书/SOP装配/FAQ问答) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(AI_CATEGORY_CODES),
+        },
+    ]
+
+
+def _dept_to_short_code(dept_name: str | None) -> str:
+    dn = (dept_name or "").strip()
+    if dn in DEPT_SHORT_CODES:
+        return DEPT_SHORT_CODES[dn]
+    for k, v in DEPT_SHORT_CODES.items():
+        if k in dn or dn in k:
+            return v
+    token = sanitize_account_token(chinese_name_to_pinyin_account(dn, fallback="GEN")).upper()
+    return (token[:4] if token else "GEN")
+
+
+def normalize_doc_code(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    return re.sub(r"[\s_]+", "-", raw.strip().upper()).strip("-")
+
+
+async def _ensure_doc_code_unique(
+    db: AsyncSession,
+    doc_code: str,
+    *,
+    exclude_doc_id: str | None = None,
+) -> None:
+    if not _DOC_CODE_RE.match(doc_code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"文档编码格式不合规（{doc_code}）：仅允许大写字母、数字与连字符 -，长度 3~64 位，如 TR-PUB-ZD-2026-001",
+        )
+    doc_hit = (
+        await db.execute(
+            text(
+                "SELECT id, title FROM dms_documents WHERE UPPER(doc_code) = :code"
+                + (" AND id <> :excl" if exclude_doc_id else "")
+                + " LIMIT 1"
+            ),
+            {"code": doc_code.upper(), **({"excl": exclude_doc_id} if exclude_doc_id else {})},
+        )
+    ).mappings().first()
+    if doc_hit:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"文档编码 {doc_code} 已被受控文档「{doc_hit['title']}」占用，请修改流水号或点击自动生成新编码",
+        )
+    req_hit = (
+        await db.execute(
+            text(
+                """
+                SELECT req_no, title FROM dms_change_requests
+                WHERE UPPER(COALESCE(doc_code, '')) = :code
+                  AND status IN ('pending_manager', 'pending_controller')
+                LIMIT 1
+                """
+            ),
+            {"code": doc_code.upper()},
+        )
+    ).mappings().first()
+    if req_hit:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"文档编码 {doc_code} 正在审批单 {req_hit['req_no']}（{req_hit['title']}）审核中，请换用下一个流水号",
+        )
+
+
+def _build_code_prefix_and_segments(
+    *,
+    root_zone: str,
+    dept_name: str | None,
+    project_code: str | None,
+    project_subdir: str | None,
+    category: str | None,
+    ai_category: str | None,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    year = (utc_now_naive() + timedelta(hours=8)).strftime("%Y")
+    rules_by_zone = {r["root_zone"]: r for r in get_coding_rules_catalog()}
+    rule = rules_by_zone.get(root_zone) or rules_by_zone["PUB_公司制度与公共区"]
+    eff_cat = (category or project_subdir or "").strip()
+
+    if root_zone == "PUB_公司制度与公共区":
+        cat_code = PUB_CATEGORY_CODES.get(eff_cat, "ZD")
+        segs = [
+            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-PUB", "editable": True},
+            {"key": "cat", "label": "分类码", "value": cat_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+    elif root_zone == "DEPT_部门受控区":
+        d_code = _dept_to_short_code(dept_name)
+        segs = [
+            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-DEPT", "editable": True},
+            {"key": "dept", "label": "部门码", "value": d_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+    elif root_zone == "PROJ_项目交付主库":
+        p_code = normalize_doc_code(project_code) or f"IMA{year}01"
+        sub_code = PROJ_SUBDIR_CODES.get(eff_cat or "正式发布图纸_PDF", "DWG")
+        segs = [
+            {"key": "project", "label": "项目编号", "value": p_code, "editable": True},
+            {"key": "sub", "label": "分区码", "value": sub_code, "editable": True},
+        ]
+    elif root_zone == "LIB_研发标准件与通用库":
+        l_code = LIB_CATEGORY_CODES.get(eff_cat, "TPL")
+        segs = [
+            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-LIB", "editable": True},
+            {"key": "cat", "label": "库分类码", "value": l_code, "editable": True},
+        ]
+    elif root_zone == "SUB_摩世勒独立区":
+        d_code = _dept_to_short_code(dept_name or "外贸部")
+        segs = [
+            {"key": "org_zone", "label": "子公司前缀", "value": "MSL", "editable": True},
+            {"key": "dept", "label": "部门码", "value": d_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+    else:
+        a_code = AI_CATEGORY_CODES.get((ai_category or eff_cat or "脱敏标书与方案").strip(), "BID")
+        segs = [
+            {"key": "org_zone", "label": "AI区前缀", "value": "TR-AI", "editable": True},
+            {"key": "cat", "label": "语料分类码", "value": a_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+
+    prefix = "-".join(s["value"] for s in segs)
+    return prefix, segs, rule
+
+
+async def generate_next_doc_codes(
+    db: AsyncSession,
+    *,
+    root_zone: str,
+    dept_name: str | None = None,
+    project_code: str | None = None,
+    project_subdir: str | None = None,
+    category: str | None = None,
+    ai_category: str | None = None,
+    count: int = 1,
+    exclude_codes: list[str] | None = None,
+) -> dict[str, Any]:
+    """根据全域编码规则自动查询已用最大流水号并分配 N 个不冲突的标准编码（支持单文件与多文件逐一编排）。"""
+    prefix, base_segs, rule = _build_code_prefix_and_segments(
+        root_zone=root_zone,
+        dept_name=dept_name,
+        project_code=project_code,
+        project_subdir=project_subdir,
+        category=category,
+        ai_category=ai_category,
+    )
+    like_pat = f"{prefix.upper()}-%"
+    used_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT UPPER(doc_code) AS c FROM dms_documents WHERE UPPER(doc_code) LIKE :pat
+                UNION
+                SELECT UPPER(doc_code) AS c FROM dms_change_requests
+                WHERE doc_code IS NOT NULL AND UPPER(doc_code) LIKE :pat
+                  AND status IN ('pending_manager', 'pending_controller', 'executed')
+                """
+            ),
+            {"pat": like_pat},
+        )
+    ).scalars().all()
+
+    used_set = {str(c).upper() for c in used_rows if c}
+    for ex in exclude_codes or []:
+        norm_ex = normalize_doc_code(ex)
+        if norm_ex:
+            used_set.add(norm_ex.upper())
+
+    seq_re = re.compile(rf"^{re.escape(prefix.upper())}-(\d+)$")
+    max_seq = 0
+    for code in used_set:
+        m = seq_re.match(code)
+        if m:
+            max_seq = max(max_seq, int(m.group(1)))
+
+    items: list[dict[str, Any]] = []
+    next_seq = max_seq + 1
+    safe_count = max(1, min(50, int(count)))
+    while len(items) < safe_count:
+        seq_str = f"{next_seq:03d}"
+        cand = f"{prefix}-{seq_str}"
+        next_seq += 1
+        if cand.upper() in used_set:
+            continue
+        used_set.add(cand.upper())
+        items.append(
+            {
+                "doc_code": cand,
+                "segments": [
+                    *base_segs,
+                    {"key": "seq", "label": "流水号", "value": seq_str, "editable": True},
+                ],
+            }
+        )
+
+    return {
+        "root_zone": root_zone,
+        "formula": rule["formula"],
+        "example": rule["example"],
+        "description": rule["description"],
+        "prefix": prefix,
+        "items": items,
+    }
+
+
+def _zone_root_path(root_zone: str) -> str:
+    """按 .env 全局配置解析各顶层共享目录真实路径（与群晖实际共享名解耦）。"""
+    mapping = {
+        "PUB_公司制度与公共区": settings.SYNOLOGY_PUB_ROOT or "/PUB_公司制度与公共区",
+        "DEPT_部门受控区": settings.SYNOLOGY_DEPT_ROOT or "/DEPT_部门受控区",
+        "PROJ_项目交付主库": settings.SYNOLOGY_PROJECT_ROOT or "/PROJ_项目交付主库",
+        "LIB_研发标准件与通用库": settings.SYNOLOGY_LIB_ROOT or "/LIB_研发标准件与通用库",
+        "SUB_摩世勒独立区": settings.SYNOLOGY_SUB_ROOT or "/SUB_摩世勒独立区",
+        "AI_知识语料库": settings.SYNOLOGY_AI_ROOT or "/AI_知识语料库",
+    }
+    raw = (mapping.get(root_zone) or f"/{root_zone}").strip()
+    return "/" + raw.strip("/")
+
+
+def _clean_rel_subpath(raw: str | None) -> str:
+    """清洗相对子路径，阻断 .. 路径穿越。"""
+    if not raw:
+        return ""
+    parts: list[str] = []
+    for seg in raw.replace("\\", "/").split("/"):
+        s = seg.strip()
+        if not s or s == ".":
+            continue
+        if s == "..":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="目标子目录路径非法（禁止包含 .. 越权字符）",
+            )
+        cleaned = _UNSAFE_FILENAME_RE.sub("_", s).strip(". ")
+        if cleaned:
+            parts.append(cleaned[:80])
+    return "/".join(parts)
+
+
+def _safe_segment(raw: str | None, fallback: str = "未分类") -> str:
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", (raw or "").strip()).strip(". ")
+    return cleaned[:100] if cleaned else fallback
+
+
+async def resolve_user_nas_username(db: AsyncSession, user: dict[str, Any]) -> str:
+    uid = str(user.get("id") or "").strip()
+    if uid and uid != "dev-admin":
+        row = (
+            await db.execute(
+                text("SELECT nas_username, username, name, job_number FROM sys_users WHERE id = :id"),
+                {"id": uid},
+            )
+        ).mappings().first()
+        if row:
+            nu = str(row["nas_username"] or "").strip().lower()
+            if nu:
+                return nu
+            return chinese_name_to_pinyin_account(
+                str(row["name"] or ""),
+                fallback=str(row["username"] or row["job_number"] or uid),
+            )
+    return sanitize_account_token(str(user.get("username") or user.get("name") or "devadmin")) or "devadmin"
+
+
+def compute_next_version(
+    *,
+    action_type: str,
+    current_version: str | None,
+    version_bump: str,
+) -> str:
+    if action_type == "publish":
+        return "V1.0"
+    cur = (current_version or "V1.0").strip().upper()
+    if action_type in ("obsolete", "to_ai"):
+        return cur if cur.startswith("V") else f"V{cur}"
+    m = _VERSION_PARSE_RE.match(cur)
+    major, minor = (int(m.group(1)), int(m.group(2) or 0)) if m else (1, 0)
+    if version_bump == "major":
+        return f"V{major + 1}.0"
+    return f"V{major}.{minor + 1}"
+
+
+def validate_transfer_and_build_paths(
+    *,
+    action_type: str,
+    title: str,
+    root_zone: str,
+    dept_name: str | None,
+    business_line: str | None,
+    project_code: str | None,
+    project_name: str | None,
+    project_subdir: str | None,
+    ai_category: str | None,
+    current_version: str | None,
+    version_bump: str,
+    doc_code: str | None = None,
+    category: str | None = None,
+    target_subpath: str | None = None,
+    existing_formal_dir: str | None = None,
+    source_nas_path: str | None = None,
+    original_file_name: str | None = None,
+    req_no: str = "DMS-PREVIEW",
+) -> dict[str, Any]:
+    """实时校验全域 6 大受控区目标目录合规性、源图禁传红线与文件名管理标准，并计算 NAS 内部移交路径。"""
+    src_name = original_file_name or (Path(source_nas_path).name if source_nas_path else None)
+    ext = Path(src_name).suffix.lower() if src_name else ".pdf"
+    if not ext:
+        ext = ".pdf"
+
+    folder_issues: list[str] = []
+    naming_issues: list[str] = []
+    blocked_reason: str | None = None
+    eff_cat = (category or project_subdir or "").strip() or None
+    rel_sub = _clean_rel_subpath(target_subpath)
+
+    if action_type == "to_ai":
+        root_zone = "AI_知识语料库"
+        if not ai_category or ai_category not in AI_CATEGORIES:
+            folder_issues.append(f"请明确选择 AI 知识语料库目标分类（{' / '.join(AI_CATEGORIES)}）")
+    elif root_zone == "PROJ_项目交付主库":
+        if not (project_code and project_code.strip()):
+            folder_issues.append("目标为「项目交付主库」时必须明确项目编号（如 IMA202601）")
+        if not (project_subdir and project_subdir in STANDARD_PROJECT_SUBDIRS):
+            folder_issues.append("请明确选择项目下 5 大标准子目录之一")
+        if project_subdir == "工程源图_CAD与SW":
+            blocked_reason = (
+                "工程源图（.SLDPRT/.SLDASM/.DWG）严禁通过文控移交或 Drive 同步，"
+                "请直接在万兆 SMB 映射盘 P:\\ 原地编辑；下游发图请选「正式发布图纸_PDF」移交 PDF/STEP。"
+            )
+    elif root_zone == "PUB_公司制度与公共区":
+        if not eff_cat or eff_cat not in PUB_CATEGORIES:
+            folder_issues.append(
+                f"目标为「公司制度与公共区」时必须明确二级标准分类（{' / '.join(PUB_CATEGORIES)}）"
+            )
+    elif root_zone == "DEPT_部门受控区":
+        if not (dept_name and dept_name.strip()):
+            folder_issues.append("目标为「部门受控区」时必须明确归口部门文件夹（铁人 12 个一级部门）")
+    elif root_zone == "LIB_研发标准件与通用库":
+        if not eff_cat or eff_cat not in LIB_CATEGORIES:
+            folder_issues.append(
+                f"目标为「研发标准件与通用库」时必须明确标准分类（{' / '.join(LIB_CATEGORIES)}）"
+            )
+    elif root_zone == "SUB_摩世勒独立区" and not (dept_name and dept_name.strip() in SUB_DEPTS):
+        folder_issues.append(
+            f"目标为「摩世勒独立区」时必须明确子公司归口部门（{' / '.join(SUB_DEPTS)}）"
+        )
+
+    # 源图后缀硬拦截
+    if (
+        not blocked_reason
+        and src_name
+        and (
+            project_subdir == "正式发布图纸_PDF"
+            or root_zone in ("AI_知识语料库", "PUB_公司制度与公共区")
+        )
+        and ext in _BLOCKED_CAD_SOURCE_EXTS
+    ):
+        blocked_reason = (
+            f"检测到 CAD/SolidWorks 源图文件（{ext}）：正式发布图纸区、公司公共区与 AI 语料库严禁直接放入工程源图，"
+            "请先在本地导出带水印 PDF / STEP 轻量文件至个人 home 后再移交。"
+        )
+
+    proposed_version = compute_next_version(
+        action_type=action_type,
+        current_version=current_version,
+        version_bump=version_bump,
+    )
+
+    clean_title = _TRAILING_VERSION_RE.sub("", _safe_segment(title, "受控文档")).strip("_- ")
+    if not clean_title:
+        clean_title = "受控文档"
+
+    p_code = _safe_segment(project_code, "") if project_code else ""
+    p_name = _safe_segment(project_name, "") if project_name else ""
+    b_line = _safe_segment(business_line, "储能_宁德项目")
+    p_sub = _safe_segment(project_subdir, "正式发布图纸_PDF")
+    dept_seg = _safe_segment(dept_name, "通用部门")
+    ai_seg = _safe_segment(ai_category, "脱敏标书与方案")
+    cat_seg = _safe_segment(eff_cat, "")
+    zone_root = _zone_root_path(root_zone)
+    zone_rel_root = zone_root.lstrip("/")
+
+    if root_zone == "AI_知识语料库":
+        stem = clean_title
+        formal_dir = f"{zone_root}/{ai_seg}"
+        rel_dir = f"{zone_rel_root}/{ai_seg}"
+        smb_source_hint = None
+    elif root_zone == "PROJ_项目交付主库" and p_code:
+        stem = (
+            clean_title
+            if clean_title.upper().startswith(p_code.upper())
+            else f"{p_code}_{clean_title}"
+        )
+        proj_folder = f"{p_code}_{p_name}" if p_name else p_code
+        formal_dir = f"{zone_root}/{b_line}/{proj_folder}/{p_sub}"
+        rel_dir = f"{zone_rel_root}/{b_line}/{proj_folder}/{p_sub}"
+        smb_source_hint = f"P:\\{b_line}\\{proj_folder}\\工程源图_CAD与SW"
+    elif root_zone == "PUB_公司制度与公共区":
+        stem = clean_title
+        pub_cat = cat_seg or PUB_CATEGORIES[0]
+        formal_dir = f"{zone_root}/{pub_cat}"
+        rel_dir = f"{zone_rel_root}/{pub_cat}"
+        smb_source_hint = None
+    elif root_zone == "LIB_研发标准件与通用库":
+        stem = clean_title
+        lib_cat = cat_seg or LIB_CATEGORIES[0]
+        formal_dir = f"{zone_root}/{lib_cat}"
+        rel_dir = f"{zone_rel_root}/{lib_cat}"
+        smb_source_hint = f"Z:\\{lib_cat}"
+    elif root_zone in ("DEPT_部门受控区", "SUB_摩世勒独立区"):
+        stem = clean_title
+        formal_dir = f"{zone_root}/{dept_seg}"
+        rel_dir = f"{zone_rel_root}/{dept_seg}"
+        smb_source_hint = None
+    else:
+        stem = clean_title
+        formal_dir = zone_root
+        rel_dir = zone_rel_root
+        smb_source_hint = None
+
+    # 附加细分子目录（如 DEPT_部门受控区/财务部/税务制度 或 PUB_公司制度与公共区/公司制度/行政人事制度）
+    if rel_sub and root_zone != "PROJ_项目交付主库":
+        formal_dir = f"{formal_dir}/{rel_sub}"
+        rel_dir = f"{rel_dir}/{rel_sub}"
+
+    # 升版/作废时优先沿用原受控文档所在真实 NAS 目录，避免子目录漂移
+    if existing_formal_dir and action_type in ("upgrade", "obsolete"):
+        formal_dir = "/" + existing_formal_dir.strip("/")
+        rel_dir = formal_dir.lstrip("/")
+
+    norm_code = normalize_doc_code(doc_code)
+    if norm_code:
+        if not _DOC_CODE_RE.match(norm_code):
+            folder_issues.append(
+                f"文档编码「{norm_code}」格式不合规（仅允许大写字母、数字与连字符 -，如 TR-PUB-ZD-2026-001）"
+            )
+        elif not stem.upper().startswith(norm_code.upper()):
+            # 若原 stem 带项目号前缀且新编码已含项目号前缀，先去掉重复项目号避免双前缀
+            base_stem = stem
+            if p_code and base_stem.upper().startswith(f"{p_code.upper()}_") and norm_code.upper().startswith(p_code.upper()):
+                base_stem = base_stem[len(p_code) + 1 :]
+            stem = f"{norm_code}_{base_stem}"
+
+    standardized_file_name = f"{stem}_{proposed_version}{ext}"
+
+    # 文件名管理标准校验（针对用户从 home 选中的原文件名）
+    if src_name and action_type in ("publish", "upgrade", "to_ai"):
+        raw_stem = Path(src_name).stem
+        if _JUNK_WORDS_RE.search(raw_stem):
+            naming_issues.append("文件名包含不规范字样（如「最终版/修改版/副本/草稿」），请移除冗余后缀")
+        if " " in src_name:
+            naming_issues.append("文件名包含空格，规范要求使用下划线 _ 分隔")
+        if not _STD_VERSION_SUFFIX_RE.search(raw_stem):
+            naming_issues.append(f"文件名末尾缺少显性版本号（应以 _{proposed_version} 结尾，如 {standardized_file_name}）")
+        elif not raw_stem.endswith(f"_{proposed_version}"):
+            naming_issues.append(f"文件名版本号与本次目标版本不一致（应为 _{proposed_version}）")
+        if norm_code and not raw_stem.upper().startswith(norm_code.upper()):
+            naming_issues.append(
+                f"源文件名未以本次受控编码 {norm_code}_ 开头（标准名：{standardized_file_name}；移交将另存编码副本，绝不覆盖您的原文件）"
+            )
+        elif root_zone == "PROJ_项目交付主库" and p_code and not raw_stem.upper().startswith(p_code.upper()):
+            naming_issues.append(f"项目文档文件名应以项目编号 {p_code}_ 开头（标准名：{standardized_file_name}）")
+
+    # 子公司（摩世勒独立区）独立待审与归档隔离，与母公司互不穿透（对齐手册 §2.2）
+    if root_zone == "SUB_摩世勒独立区":
+        sub_root = _zone_root_path("SUB_摩世勒独立区")
+        inbox_root = f"{sub_root}/待审交稿箱"
+        archive_root = f"{sub_root}/历史归档"
+    else:
+        inbox_root = (settings.SYNOLOGY_INBOX_ROOT or "/INBOX_待审交稿箱").rstrip("/")
+        archive_root = (settings.SYNOLOGY_ARCHIVE_ROOT or "/ARC_历史归档冷库").rstrip("/")
+    today_tag = (utc_now_naive() + timedelta(hours=8)).strftime("%Y%m%d")
+
+    inbox_nas_path = f"{inbox_root}/{dept_seg}/{req_no}_{standardized_file_name}"
+    target_nas_path = f"{formal_dir}/{standardized_file_name}"
+    archive_nas_path: str | None = None
+
+    if action_type == "upgrade":
+        old_ver = (current_version or "V1.0").strip().upper()
+        archive_nas_path = (
+            f"{archive_root}/历史替代版/{rel_dir}/{stem}_{old_ver}_已替代_{today_tag}{ext}"
+        )
+    elif action_type == "obsolete":
+        old_ver = (current_version or "V1.0").strip().upper()
+        archive_nas_path = (
+            f"{archive_root}/已作废文件/{rel_dir}/{stem}_{old_ver}_已作废_{today_tag}{ext}"
+        )
+        target_nas_path = archive_nas_path
+
+    return {
+        "doc_code": norm_code,
+        "proposed_version": proposed_version,
+        "standardized_file_name": standardized_file_name,
+        "inbox_nas_path": inbox_nas_path,
+        "target_nas_path": target_nas_path,
+        "archive_nas_path": archive_nas_path,
+        "smb_source_hint": smb_source_hint,
+        "folder_valid": len(folder_issues) == 0,
+        "folder_issues": folder_issues,
+        "naming_compliant": len(naming_issues) == 0,
+        "naming_issues": naming_issues,
+        "blocked_reason": blocked_reason,
+    }
+
+
+def _parse_json_obj(raw: Any, default: Any) -> Any:
+    if isinstance(raw, type(default)):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, type(default)):
+                return parsed
+        except ValueError:
+            return default
+    return default
+
+
+def _iso(val: Any) -> str | None:
+    return val.isoformat() if val is not None else None
+
+
+def _serialize_doc(r: Any, *, version_count: int = 1) -> dict[str, Any]:
+    nas_path = str(r["nas_path"])
+    return {
+        "id": str(r["id"]),
+        "doc_code": str(r["doc_code"]),
+        "title": str(r["title"]),
+        "root_zone": str(r["root_zone"]),
+        "dept_name": r["dept_name"],
+        "business_line": r["business_line"],
+        "project_code": r["project_code"],
+        "project_name": r["project_name"],
+        "project_subdir": r["project_subdir"],
+        "current_version": str(r["current_version"]),
+        "status": str(r["status"]),
+        "security_level": str(r["security_level"]),
+        "file_name": str(r["file_name"]),
+        "file_ext": str(r["file_ext"] or ""),
+        "file_size": int(r["file_size"] or 0),
+        "mime_type": r["mime_type"],
+        "sha256": r["sha256"],
+        "nas_path": nas_path,
+        "synology_open_url": build_synology_web_url(nas_path=nas_path),
+        "smb_source_hint": r["smb_source_hint"],
+        "owner_user_id": r["owner_user_id"],
+        "owner_name": r["owner_name"],
+        "controller_user_id": r["controller_user_id"],
+        "controller_name": r["controller_name"],
+        "effective_at": _iso(r["effective_at"]) or "",
+        "obsoleted_at": _iso(r["obsoleted_at"]),
+        "obsolete_reason": r["obsolete_reason"],
+        "version_count": int(version_count),
+        "updated_at": _iso(r["updated_at"]) or "",
+    }
+
+
+def _serialize_request(r: Any) -> dict[str, Any]:
+    inbox_path = r["inbox_nas_path"]
+    target_path = r["target_nas_path"]
+    return {
+        "id": str(r["id"]),
+        "req_no": str(r["req_no"]),
+        "doc_code": r.get("doc_code"),
+        "action_type": str(r["action_type"]),
+        "document_id": r["document_id"],
+        "checkout_id": r.get("checkout_id"),
+        "title": str(r["title"]),
+        "root_zone": str(r["root_zone"]),
+        "dept_name": r["dept_name"],
+        "business_line": r["business_line"],
+        "project_code": r["project_code"],
+        "project_name": r["project_name"],
+        "project_subdir": r["project_subdir"],
+        "ai_category": r.get("ai_category"),
+        "security_level": str(r["security_level"]),
+        "current_version": r["current_version"],
+        "proposed_version": str(r["proposed_version"]),
+        "version_bump": str(r["version_bump"]),
+        "change_reason": str(r["change_reason"]),
+        "source_nas_path": r.get("source_nas_path"),
+        "original_file_name": r["original_file_name"],
+        "standardized_file_name": r["standardized_file_name"],
+        "file_size": int(r["file_size"] or 0),
+        "mime_type": r["mime_type"],
+        "inbox_nas_path": inbox_path,
+        "target_nas_path": target_path,
+        "synology_inbox_url": build_synology_web_url(nas_path=str(inbox_path)) if inbox_path else None,
+        "synology_target_url": build_synology_web_url(nas_path=str(target_path)) if target_path else None,
+        "applicant_id": str(r["applicant_id"]),
+        "applicant_name": str(r["applicant_name"]),
+        "manager_id": r["manager_id"],
+        "manager_name": r["manager_name"],
+        "manager_status": str(r["manager_status"]),
+        "manager_comment": r["manager_comment"],
+        "manager_decided_at": _iso(r["manager_decided_at"]),
+        "controller_id": r["controller_id"],
+        "controller_name": r["controller_name"],
+        "controller_status": str(r["controller_status"]),
+        "controller_comment": r["controller_comment"],
+        "checklist_json": _parse_json_obj(r["checklist_json"], {}),
+        "controller_decided_at": _iso(r["controller_decided_at"]),
+        "dingtalk_notify_log": _parse_json_obj(r["dingtalk_notify_log"], []),
+        "status": str(r["status"]),
+        "execution_summary": r["execution_summary"],
+        "created_at": _iso(r["created_at"]) or "",
+        "updated_at": _iso(r["updated_at"]) or "",
+    }
+
+
+def _serialize_checkout(r: Any) -> dict[str, Any]:
+    draft_path = str(r["draft_nas_path"])
+    return {
+        "id": str(r["id"]),
+        "document_id": str(r["document_id"]),
+        "document_title": str(r.get("document_title") or ""),
+        "doc_code": str(r.get("doc_code") or ""),
+        "base_version": str(r["base_version"]),
+        "target_version": str(r["target_version"]),
+        "version_bump": str(r["version_bump"]),
+        "user_id": str(r["user_id"]),
+        "user_name": str(r["user_name"]),
+        "nas_username": str(r["nas_username"]),
+        "source_formal_nas_path": str(r["source_formal_nas_path"]),
+        "draft_nas_path": draft_path,
+        "draft_file_name": str(r["draft_file_name"]),
+        "synology_open_url": build_synology_web_url(nas_path=draft_path),
+        "status": str(r["status"]),
+        "request_id": r["request_id"],
+        "created_at": _iso(r["created_at"]) or "",
+    }
+
+
+async def _write_audit(
+    db: AsyncSession,
+    *,
+    action: str,
+    summary: str,
+    actor: dict[str, Any],
+    document_id: str | None = None,
+    request_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+    client_ip: str | None = None,
+) -> None:
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_audit_logs (
+                id, document_id, request_id, actor_id, actor_name,
+                action, summary, detail_json, client_ip, created_at
+            ) VALUES (
+                :id, :document_id, :request_id, :actor_id, :actor_name,
+                :action, :summary, CAST(:detail AS jsonb), :client_ip, :now
+            )
+            """
+        ),
+        {
+            "id": f"dmsa-{uuid.uuid4().hex[:20]}",
+            "document_id": document_id,
+            "request_id": request_id,
+            "actor_id": str(actor.get("id") or ""),
+            "actor_name": str(actor.get("name") or actor.get("username") or "系统"),
+            "action": action[:32],
+            "summary": summary[:500],
+            "detail": json.dumps(detail or {}, ensure_ascii=False),
+            "client_ip": (client_ip or "")[:64] or None,
+            "now": utc_now_naive(),
+        },
+    )
+
+
+async def _lookup_user_info(
+    db: AsyncSession, user_id: str | None
+) -> dict[str, str | None]:
+    if not user_id:
+        return {"id": None, "name": None, "dingtalk_userid": None}
+    row = (
+        await db.execute(
+            text("SELECT id, name, dingtalk_userid FROM sys_users WHERE id = :uid LIMIT 1"),
+            {"uid": user_id},
+        )
+    ).mappings().first()
+    if row is None:
+        return {"id": user_id, "name": user_id, "dingtalk_userid": None}
+    return {
+        "id": str(row["id"]),
+        "name": str(row["name"]),
+        "dingtalk_userid": str(row["dingtalk_userid"]) if row["dingtalk_userid"] else None,
+    }
+
+
+def _platform_action_url(base_url: str, req_no: str) -> str:
+    root = (settings.PLATFORM_PUBLIC_URL or "").strip().rstrip("/") or base_url.rstrip("/")
+    return f"{root}/assets/nas?tab=approvals&req={req_no}"
+
+
+# ==================== 1. 个人 home 目录浏览 & 检出修订草稿 ====================
+
+async def browse_user_home_files(
+    db: AsyncSession,
+    *,
+    user: dict[str, Any],
+    subpath: str | None = None,
+) -> dict[str, Any]:
+    """只读浏览当前登录员工自己的群晖 /homes/<全拼>/ 目录（严禁跨人越权）。"""
+    nas_username = await resolve_user_nas_username(db, user)
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    user_root = f"{homes_root}/{nas_username}"
+
+    clean_sub = (subpath or "").strip().strip("/")
+    if ".." in clean_sub.split("/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="非法的相对路径，严禁跨目录越权访问",
+        )
+    current_path = f"{user_root}/{clean_sub}" if clean_sub else user_root
+    parent_path: str | None = None
+    if clean_sub:
+        parent_sub = "/".join(clean_sub.split("/")[:-1])
+        parent_path = f"{user_root}/{parent_sub}" if parent_sub else user_root
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    async with SynologyClient(mode=eff_mode) as syno:
+        raw_items = await syno.list_folder(folder_path=current_path)
+
+    # 在 mock 模式下，若浏览「待修订草稿」目录，自动把本用户已检出的真实修订草稿展示出来
+    if eff_mode != "live" and current_path.endswith("/待修订草稿"):
+        co_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT draft_file_name, draft_nas_path
+                    FROM dms_draft_checkouts
+                    WHERE user_id = :uid AND status = 'checked_out'
+                    ORDER BY created_at DESC
+                    """
+                ),
+                {"uid": str(user.get("id") or "")},
+            )
+        ).mappings().all()
+        existing_paths = {str(i["path"]) for i in raw_items}
+        for cr in co_rows:
+            dp = str(cr["draft_nas_path"])
+            if dp not in existing_paths:
+                raw_items.append(
+                    {
+                        "name": str(cr["draft_file_name"]),
+                        "path": dp,
+                        "isdir": False,
+                        "size": 1024000,
+                        "mtime": int(utc_now_naive().timestamp()),
+                    }
+                )
+
+    items = [
+        {
+            "name": str(it["name"]),
+            "path": str(it["path"]),
+            "isdir": bool(it["isdir"]),
+            "size": int(it.get("size") or 0),
+            "mtime": int(it.get("mtime") or 0),
+            "synology_open_url": build_synology_web_url(nas_path=str(it["path"])),
+        }
+        for it in raw_items
+    ]
+    return {
+        "nas_username": nas_username,
+        "home_root": user_root,
+        "current_path": current_path,
+        "parent_path": parent_path,
+        "synology_home_url": build_synology_web_url(nas_path=current_path),
+        "synology_mode": eff_mode,
+        "items": items,
+    }
+
+
+async def browse_zone_folders(
+    *,
+    root_zone: str,
+    subpath: str | None = None,
+) -> dict[str, Any]:
+    """只读浏览 6 大正式受控区内的真实群晖子目录（供员工精准点选目标存放目录，禁止越权访问 SYS_IT）。"""
+    if root_zone not in ALL_ROOT_ZONES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的正式受控区：{root_zone}",
+        )
+    zone_root = _zone_root_path(root_zone)
+    clean_sub = _clean_rel_subpath(subpath)
+    current_path = f"{zone_root}/{clean_sub}" if clean_sub else zone_root
+    parent_path: str | None = None
+    if clean_sub:
+        parent_sub = "/".join(clean_sub.split("/")[:-1])
+        parent_path = f"{zone_root}/{parent_sub}" if parent_sub else zone_root
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    async with SynologyClient(mode=eff_mode) as syno:
+        raw_items = await syno.list_folder(folder_path=current_path)
+
+    hidden_reserved = {"待审交稿箱", "历史归档"}
+    folders = [
+        {
+            "name": str(it["name"]),
+            "path": str(it["path"]),
+            "isdir": True,
+            "size": 0,
+            "mtime": int(it.get("mtime") or 0),
+            "synology_open_url": build_synology_web_url(nas_path=str(it["path"])),
+        }
+        for it in raw_items
+        if bool(it.get("isdir"))
+        and not (root_zone == "SUB_摩世勒独立区" and not clean_sub and str(it["name"]) in hidden_reserved)
+    ]
+    return {
+        "root_zone": root_zone,
+        "zone_root": zone_root,
+        "current_path": current_path,
+        "parent_path": parent_path,
+        "relative_subpath": clean_sub,
+        "synology_open_url": build_synology_web_url(nas_path=current_path),
+        "synology_mode": eff_mode,
+        "folders": folders,
+    }
+
+
+async def create_coded_copy_in_home(
+    db: AsyncSession,
+    *,
+    source_nas_path: str,
+    doc_code: str,
+    title: str,
+    version: str = "V1.0",
+    user: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """在员工个人 /homes/<全拼>/已编码规范副本/ 下按新编码另存一份副本（绝不覆盖或修改用户原文件）。"""
+    nas_username = await resolve_user_nas_username(db, user)
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    my_home_prefix = f"{homes_root}/{nas_username}/"
+    src = source_nas_path.strip()
+    if not src.startswith(my_home_prefix) or ".." in src.split("/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"仅允许对自己个人 home 目录（{my_home_prefix}）下的文件生成规范编码副本",
+        )
+
+    norm_code = normalize_doc_code(doc_code)
+    if not norm_code:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文档编码不能为空")
+    await _ensure_doc_code_unique(db, norm_code)
+
+    src_name = Path(src).name
+    ext = Path(src_name).suffix.lower() or ".pdf"
+    clean_title = _TRAILING_VERSION_RE.sub("", _safe_segment(title, "受控文档")).strip("_- ") or "受控文档"
+    if clean_title.upper().startswith(f"{norm_code.upper()}_"):
+        clean_title = clean_title[len(norm_code) + 1 :]
+    ver_clean = (version or "V1.0").strip().upper()
+    if not ver_clean.startswith("V"):
+        ver_clean = f"V{ver_clean}"
+
+    copy_dir = f"{homes_root}/{nas_username}/已编码规范副本"
+    copy_file_name = f"{norm_code}_{clean_title}_{ver_clean}{ext}"
+    copy_nas_path = f"{copy_dir}/{copy_file_name}"
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    async with SynologyClient(mode=eff_mode) as syno:
+        finfo = await syno.get_file_info(path=src)
+        if finfo is None or finfo.get("isdir"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"源路径不存在或不是文件：{src}",
+            )
+        if eff_mode == "live":
+            existing_target = await syno.get_file_info(path=copy_nas_path)
+            if existing_target is not None:
+                ts_tag = (utc_now_naive() + timedelta(hours=8)).strftime("%H%M%S")
+                copy_file_name = f"{norm_code}_{clean_title}_{ver_clean}_副本{ts_tag}{ext}"
+                copy_nas_path = f"{copy_dir}/{copy_file_name}"
+        await syno.copy_file(
+            src_path=src,
+            dest_folder_path=copy_dir,
+            overwrite=False,
+        )
+        if src_name != copy_file_name:
+            await syno.rename_file(
+                path=f"{copy_dir}/{src_name}",
+                new_name=copy_file_name,
+            )
+
+    await _write_audit(
+        db,
+        action="create_coded_copy",
+        summary=f"按编码 {norm_code} 在个人 home 另存规范副本 {copy_nas_path}（原文件 {src} 保留不动）",
+        actor=user,
+        detail={"source": src, "copy": copy_nas_path, "doc_code": norm_code},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    return {
+        "source_nas_path": src,
+        "copy_nas_path": copy_nas_path,
+        "copy_file_name": copy_file_name,
+        "doc_code": norm_code,
+        "synology_open_url": build_synology_web_url(nas_path=copy_nas_path),
+        "source_preserved": True,
+        "message": f"已在您的 home 另存新编码副本：{copy_file_name}（原文件 {src_name} 完整保留，未被覆盖）。",
+    }
+
+
+async def recode_document_as_new_copy(
+    db: AsyncSession,
+    *,
+    doc_id: str,
+    new_doc_code: str,
+    new_title: str | None,
+    root_zone: str | None,
+    dept_name: str | None,
+    business_line: str | None,
+    project_code: str | None,
+    project_name: str | None,
+    project_subdir: str | None,
+    category: str | None,
+    target_subpath: str | None,
+    ai_category: str | None,
+    security_level: str | None,
+    change_reason: str,
+    manager_id: str | None,
+    controller_id: str | None,
+    applicant: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """对已发布受控文档修改编码：绝不覆盖原正式文档，由 NAS 内部拷贝生成全新编码的独立文档送审上架。"""
+    old_doc = (
+        await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+    ).mappings().first()
+    if old_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="源受控文档不存在")
+    if str(old_doc["status"]) != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅允许对现行有效正式文档另存新编码副本",
+        )
+
+    norm_code = normalize_doc_code(new_doc_code)
+    if not norm_code:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="新文档编码不能为空")
+    if norm_code.upper() == str(old_doc["doc_code"]).upper():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="新编码不能与原文档编码相同，请修改编码或点击自动生成新编码",
+        )
+    await _ensure_doc_code_unique(db, norm_code)
+
+    eff_zone = root_zone or str(old_doc["root_zone"])
+    eff_title = (new_title or "").strip() or str(old_doc["title"])
+    eff_dept = (dept_name or old_doc["dept_name"] or applicant.get("dept_name") or "通用部门").strip()
+    eff_bline = business_line or old_doc["business_line"]
+    eff_pcode = project_code if project_code is not None else old_doc["project_code"]
+    eff_pname = project_name if project_name is not None else old_doc["project_name"]
+    eff_subdir = (category or project_subdir or old_doc["project_subdir"] or "").strip() or None
+    eff_sec = security_level or str(old_doc["security_level"] or "internal")
+    orig_nas_path = str(old_doc["nas_path"])
+    orig_file_name = str(old_doc["file_name"])
+
+    now = utc_now_naive()
+    day_tag = (now + timedelta(hours=8)).strftime("%Y%m%d")
+    req_no = f"DMS-{day_tag}-{secrets.token_hex(3).upper()}"
+    req_id = f"dmsr-{uuid.uuid4().hex[:20]}"
+
+    check = validate_transfer_and_build_paths(
+        action_type="publish",
+        title=eff_title,
+        doc_code=norm_code,
+        root_zone=eff_zone,
+        dept_name=eff_dept,
+        business_line=eff_bline,
+        project_code=eff_pcode,
+        project_name=eff_pname,
+        project_subdir=eff_subdir,
+        category=category or (eff_subdir if eff_zone in ("PUB_公司制度与公共区", "LIB_研发标准件与通用库") else None),
+        target_subpath=target_subpath,
+        ai_category=ai_category or (eff_subdir if eff_zone == "AI_知识语料库" else None),
+        current_version=None,
+        version_bump="initial",
+        source_nas_path=orig_nas_path,
+        original_file_name=orig_file_name,
+        req_no=req_no,
+    )
+    if check["blocked_reason"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=check["blocked_reason"])
+    if not check["folder_valid"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="目标目录校验未通过：" + "；".join(check["folder_issues"]),
+        )
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    inbox_nas_path = check["inbox_nas_path"]
+    inbox_folder = str(Path(inbox_nas_path).parent)
+    inbox_target_name = Path(inbox_nas_path).name
+    async with SynologyClient(mode=eff_mode) as syno:
+        await syno.copy_file(
+            src_path=orig_nas_path,
+            dest_folder_path=inbox_folder,
+            overwrite=True,
+        )
+        if orig_file_name != inbox_target_name:
+            await syno.rename_file(
+                path=f"{inbox_folder.rstrip('/')}/{orig_file_name}",
+                new_name=inbox_target_name,
+            )
+
+    mgr_info = await _lookup_user_info(db, manager_id)
+    ctrl_info = await _lookup_user_info(db, controller_id)
+    full_reason = f"[由 {old_doc['doc_code']} 改编码另存新份，原文档保留] {change_reason.strip()}"
+    notify_receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[mgr_info["dingtalk_userid"]] if mgr_info["dingtalk_userid"] else [],
+        title=f"[文控待审] 改编码另存新份：{eff_title} ({norm_code})",
+        markdown_body=(
+            f"### 改编码另存新份待办（原文档 `{old_doc['doc_code']}` 保留不动）\n"
+            f"- **单号**：{req_no}\n"
+            f"- **新编码**：`{norm_code}`\n"
+            f"- **目标路径**：`{check['target_nas_path']}`\n"
+            f"- **说明**：{change_reason.strip()}\n"
+        ),
+        action_title="前往平台一键审批",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_change_requests (
+                id, req_no, doc_code, action_type, document_id, checkout_id, title, root_zone, dept_name,
+                business_line, project_code, project_name, project_subdir, ai_category, security_level,
+                current_version, proposed_version, version_bump, change_reason,
+                source_nas_path, original_file_name, standardized_file_name, file_size, mime_type,
+                inbox_nas_path, target_nas_path,
+                applicant_id, applicant_name,
+                manager_id, manager_name, manager_status,
+                controller_id, controller_name, controller_status,
+                dingtalk_notify_log, status, created_at, updated_at
+            ) VALUES (
+                :id, :req_no, :doc_code, 'publish', NULL, NULL, :title, :root_zone, :dept_name,
+                :business_line, :project_code, :project_name, :project_subdir, :ai_category, :security_level,
+                NULL, 'V1.0', 'initial', :change_reason,
+                :src_path, :orig_fn, :std_fn, :file_size, :mime_type,
+                :inbox_path, :target_path,
+                :app_id, :app_name,
+                :mgr_id, :mgr_name, 'pending',
+                :ctrl_id, :ctrl_name, 'pending',
+                CAST(:notify_log AS jsonb), 'pending_manager', :now, :now
+            )
+            """
+        ),
+        {
+            "id": req_id,
+            "req_no": req_no,
+            "doc_code": norm_code,
+            "title": eff_title,
+            "root_zone": eff_zone,
+            "dept_name": eff_dept,
+            "business_line": eff_bline,
+            "project_code": eff_pcode,
+            "project_name": eff_pname,
+            "project_subdir": eff_subdir,
+            "ai_category": ai_category,
+            "security_level": eff_sec,
+            "change_reason": full_reason,
+            "src_path": orig_nas_path,
+            "orig_fn": orig_file_name,
+            "std_fn": check["standardized_file_name"],
+            "file_size": int(old_doc["file_size"] or 0),
+            "mime_type": old_doc["mime_type"],
+            "inbox_path": inbox_nas_path,
+            "target_path": check["target_nas_path"],
+            "app_id": str(applicant.get("id") or "unknown"),
+            "app_name": str(applicant.get("name") or applicant.get("username") or "员工"),
+            "mgr_id": mgr_info["id"],
+            "mgr_name": mgr_info["name"],
+            "ctrl_id": ctrl_info["id"],
+            "ctrl_name": ctrl_info["name"],
+            "notify_log": json.dumps([notify_receipt], ensure_ascii=False),
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="recode_copy",
+        summary=f"基于 {old_doc['doc_code']} 另存新编码 {norm_code} 副本送审（{req_no}，原正式文档完整保留）",
+        actor=applicant,
+        document_id=doc_id,
+        request_id=req_id,
+        detail={"old_doc_code": old_doc["doc_code"], "new_doc_code": norm_code, "req_no": req_no},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return _serialize_request(row)
+
+
+async def checkout_revision_draft(
+    db: AsyncSession,
+    *,
+    doc_id: str,
+    version_bump: str,
+    user: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """升版前置动作：保留正式区原版不断供，NAS 内部拷贝一份规范新版草稿到员工个人 home/待修订草稿/。"""
+    doc = (
+        await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+    ).mappings().first()
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标正式受控文档不存在")
+    if str(doc["status"]) != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="已作废文档无法检出修订草稿",
+        )
+
+    nas_username = await resolve_user_nas_username(db, user)
+    base_version = str(doc["current_version"])
+    target_version = compute_next_version(
+        action_type="upgrade",
+        current_version=base_version,
+        version_bump=version_bump,
+    )
+    old_fn = str(doc["file_name"])
+    old_ext = Path(old_fn).suffix or ".pdf"
+    stem = _TRAILING_VERSION_RE.sub("", Path(old_fn).stem).strip("_- ") or _safe_segment(doc["title"])
+    draft_file_name = f"{stem}_{target_version}{old_ext}"
+
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    draft_dir = f"{homes_root}/{nas_username}/待修订草稿"
+    draft_nas_path = f"{draft_dir}/{draft_file_name}"
+    source_formal_path = str(doc["nas_path"])
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    if eff_mode == "live":
+        async with SynologyClient(mode="live") as syno:
+            # 正式区原版保留，NAS 内部拷贝至个人 home/待修订草稿 并规范重命名为目标新版本号
+            await syno.copy_file(
+                src_path=source_formal_path,
+                dest_folder_path=draft_dir,
+                overwrite=True,
+            )
+            if old_fn != draft_file_name:
+                await syno.rename_file(
+                    path=f"{draft_dir}/{old_fn}",
+                    new_name=draft_file_name,
+                )
+
+    checkout_id = f"dmsco-{uuid.uuid4().hex[:20]}"
+    now = utc_now_naive()
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_draft_checkouts (
+                id, document_id, base_version, target_version, version_bump,
+                user_id, user_name, nas_username, source_formal_nas_path,
+                draft_nas_path, draft_file_name, status, created_at, updated_at
+            ) VALUES (
+                :id, :doc_id, :base_v, :target_v, :bump,
+                :uid, :uname, :nu, :src_path,
+                :draft_path, :draft_fn, 'checked_out', :now, :now
+            )
+            """
+        ),
+        {
+            "id": checkout_id,
+            "doc_id": doc_id,
+            "base_v": base_version,
+            "target_v": target_version,
+            "bump": version_bump,
+            "uid": str(user.get("id") or ""),
+            "uname": str(user.get("name") or user.get("username") or "员工"),
+            "nu": nas_username,
+            "src_path": source_formal_path,
+            "draft_path": draft_nas_path,
+            "draft_fn": draft_file_name,
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="checkout_draft",
+        summary=(
+            f"检出升版草稿（{base_version}→{target_version}）：NAS 内部拷贝至 {draft_nas_path}，正式区原版保留"
+        ),
+        actor=user,
+        document_id=doc_id,
+        detail={"checkout_id": checkout_id, "draft_nas_path": draft_nas_path},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    row = (
+        await db.execute(
+            text(
+                """
+                SELECT c.*, d.title AS document_title, d.doc_code
+                FROM dms_draft_checkouts c
+                JOIN dms_documents d ON d.id = c.document_id
+                WHERE c.id = :id
+                """
+            ),
+            {"id": checkout_id},
+        )
+    ).mappings().one()
+    return _serialize_checkout(row)
+
+
+async def list_user_checkouts(
+    db: AsyncSession,
+    *,
+    user: dict[str, Any],
+    include_all_status: bool = False,
+) -> list[dict[str, Any]]:
+    st_clause = "" if include_all_status else "AND c.status = 'checked_out'"
+    rows = (
+        await db.execute(
+            text(
+                f"""
+                SELECT c.*, d.title AS document_title, d.doc_code
+                FROM dms_draft_checkouts c
+                JOIN dms_documents d ON d.id = c.document_id
+                WHERE c.user_id = :uid {st_clause}
+                ORDER BY c.created_at DESC
+                LIMIT 50
+                """
+            ),
+            {"uid": str(user.get("id") or "")},
+        )
+    ).mappings().all()
+    return [_serialize_checkout(r) for r in rows]
+
+
+async def cancel_checkout_draft(
+    db: AsyncSession,
+    *,
+    checkout_id: str,
+    user: dict[str, Any],
+) -> dict[str, Any]:
+    res = await db.execute(
+        text(
+            """
+            UPDATE dms_draft_checkouts
+            SET status = 'cancelled', updated_at = :now
+            WHERE id = :id AND user_id = :uid AND status = 'checked_out'
+            """
+        ),
+        {"id": checkout_id, "uid": str(user.get("id") or ""), "now": utc_now_naive()},
+    )
+    if not res.rowcount:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="待修订草稿不存在或已提交")
+    await db.commit()
+    return {"ok": True, "message": "已取消该修订草稿绑定（个人 home 备份文件未被删除）"}
+
+
+# ==================== 2. 概览、检索、项目视图 ====================
+
+async def get_dms_overview(
+    db: AsyncSession, *, user: dict[str, Any]
+) -> dict[str, Any]:
+    doc_stats = (
+        await db.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'active') AS active_docs,
+                    COUNT(*) FILTER (WHERE status = 'obsolete') AS obsolete_docs
+                FROM dms_documents
+                """
+            )
+        )
+    ).mappings().one()
+
+    archived_versions = int(
+        (
+            await db.execute(
+                text(
+                    "SELECT COUNT(*) FROM dms_document_versions WHERE status IN ('superseded', 'obsolete')"
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    req_stats = (
+        await db.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'pending_manager') AS pm,
+                    COUNT(*) FILTER (WHERE status = 'pending_controller') AS pc
+                FROM dms_change_requests
+                """
+            )
+        )
+    ).mappings().one()
+
+    now = utc_now_naive()
+    active_shares = int(
+        (
+            await db.execute(
+                text(
+                    "SELECT COUNT(*) FROM dms_share_links WHERE revoked_at IS NULL AND expires_at > :now"
+                ),
+                {"now": now},
+            )
+        ).scalar_one()
+        or 0
+    )
+    my_checkouts = int(
+        (
+            await db.execute(
+                text(
+                    "SELECT COUNT(*) FROM dms_draft_checkouts WHERE user_id = :uid AND status = 'checked_out'"
+                ),
+                {"uid": str(user.get("id") or "")},
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    zone_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT root_zone, COUNT(*) AS cnt
+                FROM dms_documents
+                WHERE status = 'active'
+                GROUP BY root_zone
+                """
+            )
+        )
+    ).mappings().all()
+    zone_counts = {z: 0 for z in ALL_ROOT_ZONES}
+    for zr in zone_rows:
+        zone_counts[str(zr["root_zone"])] = int(zr["cnt"] or 0)
+
+    reviewer_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT u.id, u.name, u.title, d.name AS dept_name,
+                       COALESCE(
+                           ARRAY_AGG(r.role_code ORDER BY r.role_code)
+                           FILTER (WHERE r.role_code IS NOT NULL),
+                           ARRAY[]::text[]
+                       ) AS roles
+                FROM sys_users u
+                LEFT JOIN sys_departments d ON d.id = u.primary_dept_id
+                LEFT JOIN sys_user_roles r ON r.user_id = u.id
+                WHERE u.is_active = true
+                GROUP BY u.id, u.name, u.title, d.name
+                ORDER BY u.name ASC
+                LIMIT 200
+                """
+            )
+        )
+    ).mappings().all()
+    reviewers = [
+        {
+            "id": str(r["id"]),
+            "name": str(r["name"]),
+            "dept_name": str(r["dept_name"]) if r["dept_name"] else None,
+            "title": str(r["title"]) if r["title"] else None,
+            "roles": [str(x) for x in (r["roles"] or [])],
+        }
+        for r in reviewer_rows
+    ]
+
+    eff_roles = {str(r).lower() for r in (user.get("effective_role_codes") or user.get("roles") or [])}
+    is_admin = bool(user.get("is_admin")) or "admin" in eff_roles or "it_admin" in eff_roles
+    can_view_smb = is_admin or bool(eff_roles & {"eng_tech", "rd_center"})
+    my_nas_username = await resolve_user_nas_username(db, user)
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    synology_web_url = (
+        settings.SYNOLOGY_WEB_URL.strip()
+        or settings.SYNOLOGY_BASE_URL.strip()
+        or "http://192.168.60.205:5000"
+    ).rstrip("/")
+
+    dept_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT DISTINCT name
+                FROM sys_departments
+                WHERE name IS NOT NULL AND name <> ''
+                ORDER BY name ASC
+                LIMIT 100
+                """
+            )
+        )
+    ).scalars().all()
+    departments: list[str] = list(STANDARD_IRONMAN_DEPTS)
+    for dname in dept_rows:
+        dn = str(dname).strip()
+        if dn and dn not in departments and "摩世勒" not in dn and "公司" not in dn:
+            departments.append(dn)
+
+    zone_meta_defs = [
+        (
+            "PUB_公司制度与公共区",
+            "公司制度与公共区",
+            "公司级规章制度、公文模板、正版软件白名单（全员只读）",
+            list(PUB_CATEGORIES),
+        ),
+        (
+            "DEPT_部门受控区",
+            "部门受控区",
+            "按铁人 12 个一级部门隔离的部门 SOP、台账与受控规范",
+            departments,
+        ),
+        (
+            "PROJ_项目交付主库",
+            "项目交付主库",
+            "按 4 大业务线与项目号归档的图纸、BOM、合同与验收资料",
+            list(STANDARD_PROJECT_SUBDIRS),
+        ),
+        (
+            "LIB_研发标准件与通用库",
+            "研发标准件与通用库",
+            "SolidWorks 标准件库、国标外购件 3D 库与图框模板（Z:\\）",
+            list(LIB_CATEGORIES),
+        ),
+        (
+            "SUB_摩世勒独立区",
+            "摩世勒独立区",
+            "子公司独立核算隔离区（含独立待审交稿箱与独立历史归档）",
+            list(SUB_DEPTS),
+        ),
+        (
+            "AI_知识语料库",
+            "AI 知识语料库",
+            "脱敏后面向 WeKnora 本地知识库只读供数的标准与案例语料",
+            list(AI_CATEGORIES),
+        ),
+    ]
+    zones_catalog = [
+        {
+            "key": zkey,
+            "label": zlabel,
+            "description": zdesc,
+            "nas_root": _zone_root_path(zkey),
+            "synology_open_url": build_synology_web_url(nas_path=_zone_root_path(zkey)),
+            "doc_count": zone_counts.get(zkey, 0),
+            "categories": zcats,
+        }
+        for zkey, zlabel, zdesc, zcats in zone_meta_defs
+    ]
+
+    return {
+        "active_documents": int(doc_stats["active_docs"] or 0),
+        "obsolete_documents": int(doc_stats["obsolete_docs"] or 0),
+        "archived_versions": archived_versions,
+        "pending_manager_count": int(req_stats["pm"] or 0),
+        "pending_controller_count": int(req_stats["pc"] or 0),
+        "active_share_links": active_shares,
+        "my_checked_out_count": my_checkouts,
+        "synology_mode": (settings.SYNOLOGY_MODE or "mock").strip().lower(),
+        "synology_base_url": settings.SYNOLOGY_BASE_URL.strip(),
+        "synology_web_url": synology_web_url,
+        "synology_home_url": build_synology_web_url(nas_path=f"{homes_root}/{my_nas_username}"),
+        "my_nas_username": my_nas_username,
+        "dingtalk_notify_mode": (settings.DINGTALK_SYNC_MODE or "mock").strip().lower(),
+        "can_view_smb_source": can_view_smb,
+        "zone_counts": zone_counts,
+        "zones": zones_catalog,
+        "coding_rules": get_coding_rules_catalog(),
+        "departments": departments,
+        "reviewers": reviewers,
+    }
+
+
+async def list_documents(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    root_zone: str | None = None,
+    status_filter: str = "active",
+    project_code: str | None = None,
+    project_subdir: str | None = None,
+    dept_name: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    conds = ["1=1"]
+    params: dict[str, Any] = {"lim": max(1, min(300, int(limit)))}
+    if status_filter in ("active", "obsolete"):
+        conds.append("d.status = :st")
+        params["st"] = status_filter
+    if root_zone:
+        conds.append("d.root_zone = :rz")
+        params["rz"] = root_zone
+    if project_code:
+        conds.append("d.project_code = :pc")
+        params["pc"] = project_code
+    if project_subdir:
+        conds.append("d.project_subdir = :ps")
+        params["ps"] = project_subdir
+    if dept_name:
+        conds.append("d.dept_name = :dn")
+        params["dn"] = dept_name
+    if q and q.strip():
+        conds.append(
+            "(d.title ILIKE :q OR d.doc_code ILIKE :q OR d.file_name ILIKE :q "
+            "OR COALESCE(d.project_code, '') ILIKE :q OR COALESCE(d.project_name, '') ILIKE :q)"
+        )
+        params["q"] = f"%{q.strip()}%"
+
+    rows = (
+        await db.execute(
+            text(
+                f"""
+                SELECT d.*,
+                       (SELECT COUNT(*) FROM dms_document_versions v WHERE v.document_id = d.id) AS version_count
+                FROM dms_documents d
+                WHERE {' AND '.join(conds)}
+                ORDER BY d.updated_at DESC, d.created_at DESC
+                LIMIT :lim
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+    return [_serialize_doc(r, version_count=int(r["version_count"] or 1)) for r in rows]
+
+
+async def get_document_detail(db: AsyncSession, doc_id: str) -> dict[str, Any]:
+    doc_row = (
+        await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+    ).mappings().first()
+    if doc_row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="受控文档不存在")
+
+    ver_rows = (
+        await db.execute(
+            text(
+                "SELECT * FROM dms_document_versions WHERE document_id = :id ORDER BY published_at DESC, id DESC"
+            ),
+            {"id": doc_id},
+        )
+    ).mappings().all()
+    share_rows = (
+        await db.execute(
+            text(
+                "SELECT * FROM dms_share_links WHERE document_id = :id ORDER BY created_at DESC LIMIT 30"
+            ),
+            {"id": doc_id},
+        )
+    ).mappings().all()
+    audit_rows = (
+        await db.execute(
+            text(
+                "SELECT * FROM dms_audit_logs WHERE document_id = :id ORDER BY created_at DESC LIMIT 40"
+            ),
+            {"id": doc_id},
+        )
+    ).mappings().all()
+
+    now = utc_now_naive()
+    return {
+        "document": _serialize_doc(doc_row, version_count=len(ver_rows)),
+        "versions": [
+            {
+                "id": str(v["id"]),
+                "document_id": str(v["document_id"]),
+                "version_no": str(v["version_no"]),
+                "version_type": str(v["version_type"]),
+                "change_summary": v["change_summary"],
+                "file_name": str(v["file_name"]),
+                "file_size": int(v["file_size"] or 0),
+                "mime_type": v["mime_type"],
+                "sha256": v["sha256"],
+                "nas_path": str(v["nas_path"]),
+                "synology_open_url": build_synology_web_url(nas_path=str(v["nas_path"])),
+                "status": str(v["status"]),
+                "author_name": v["author_name"],
+                "manager_name": v["manager_name"],
+                "controller_name": v["controller_name"],
+                "request_id": v["request_id"],
+                "published_at": _iso(v["published_at"]) or "",
+                "archived_at": _iso(v["archived_at"]),
+            }
+            for v in ver_rows
+        ],
+        "share_links": [
+            {
+                "id": str(s["id"]),
+                "document_id": str(s["document_id"]),
+                "version_no": str(s["version_no"]),
+                "recipient_org": str(s["recipient_org"]),
+                "share_url": str(s["share_url"]),
+                "share_password": str(s["share_password"]),
+                "expires_at": _iso(s["expires_at"]) or "",
+                "remark": s["remark"],
+                "created_by_name": s["created_by_name"],
+                "revoked_at": _iso(s["revoked_at"]),
+                "is_active": bool(s["revoked_at"] is None and s["expires_at"] > now),
+                "created_at": _iso(s["created_at"]) or "",
+            }
+            for s in share_rows
+        ],
+        "audits": [
+            {
+                "id": str(a["id"]),
+                "document_id": a["document_id"],
+                "request_id": a["request_id"],
+                "actor_id": a["actor_id"],
+                "actor_name": a["actor_name"],
+                "action": str(a["action"]),
+                "summary": a["summary"],
+                "client_ip": a["client_ip"],
+                "created_at": _iso(a["created_at"]) or "",
+            }
+            for a in audit_rows
+        ],
+    }
+
+
+async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(
+            text(
+                """
+                SELECT project_code,
+                       MAX(COALESCE(project_name, project_code)) AS project_name,
+                       MAX(COALESCE(business_line, '储能_宁德项目')) AS business_line,
+                       COALESCE(project_subdir, '正式发布图纸_PDF') AS project_subdir,
+                       COUNT(*) AS cnt
+                FROM dms_documents
+                WHERE root_zone = 'PROJ_项目交付主库'
+                  AND status = 'active'
+                  AND project_code IS NOT NULL
+                  AND project_code <> ''
+                GROUP BY project_code, COALESCE(project_subdir, '正式发布图纸_PDF')
+                ORDER BY project_code DESC
+                """
+            )
+        )
+    ).mappings().all()
+
+    proj_root = (settings.SYNOLOGY_PROJECT_ROOT or "/PROJ_项目交付主库").rstrip("/")
+    by_proj: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        pcode = str(r["project_code"]).strip()
+        pname = str(r["project_name"] or pcode).strip()
+        bline = str(r["business_line"] or "储能_宁德项目").strip()
+        sub = str(r["project_subdir"] or "正式发布图纸_PDF").strip()
+        cnt = int(r["cnt"] or 0)
+        nas_proj_dir = f"{proj_root}/{bline}/{pcode}_{pname}"
+        entry = by_proj.setdefault(
+            pcode,
+            {
+                "project_code": pcode,
+                "project_name": pname,
+                "business_line": bline,
+                "smb_source_hint": f"P:\\{bline}\\{pcode}_{pname}\\工程源图_CAD与SW",
+                "synology_folder_url": build_synology_web_url(nas_path=nas_proj_dir),
+                "total_active_docs": 0,
+                "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
+            },
+        )
+        entry["subdir_counts"][sub] = entry["subdir_counts"].get(sub, 0) + cnt
+        entry["total_active_docs"] += cnt
+
+    try:
+        erp_rows = (
+            await db.execute(
+                text(
+                    """
+                    SELECT DISTINCT doc_code, material_name
+                    FROM sync_ys_records
+                    WHERE unit_key = 'master_project'
+                      AND is_mock = false
+                      AND COALESCE(sync_status, 'active') = 'active'
+                      AND doc_code IS NOT NULL
+                      AND doc_code <> ''
+                    ORDER BY doc_code DESC
+                    LIMIT 12
+                    """
+                )
+            )
+        ).mappings().all()
+        for er in erp_rows:
+            pcode = str(er["doc_code"]).strip()
+            if pcode and pcode not in by_proj:
+                pname = str(er["material_name"] or pcode).strip()
+                nas_proj_dir = f"{proj_root}/储能_宁德项目/{pcode}_{pname}"
+                by_proj[pcode] = {
+                    "project_code": pcode,
+                    "project_name": pname,
+                    "business_line": "储能_宁德项目",
+                    "smb_source_hint": f"P:\\储能_宁德项目\\{pcode}_{pname}\\工程源图_CAD与SW",
+                    "synology_folder_url": build_synology_web_url(nas_path=nas_proj_dir),
+                    "total_active_docs": 0,
+                    "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
+                }
+    except Exception:
+        logger.debug("跳过补充 ERP 项目列表至文控项目视图", exc_info=True)
+
+    return sorted(
+        by_proj.values(),
+        key=lambda item: (-int(item["total_active_docs"]), item["project_code"]),
+    )
+
+
+# ==================== 3. 提交纯 NAS 内部移交申请 & 两级审批执行 ====================
+
+async def submit_transfer_request(
+    db: AsyncSession,
+    *,
+    action_type: str,
+    title: str,
+    doc_code: str | None = None,
+    root_zone: str,
+    dept_name: str | None,
+    business_line: str | None,
+    project_code: str | None,
+    project_name: str | None,
+    project_subdir: str | None,
+    category: str | None = None,
+    target_subpath: str | None = None,
+    ai_category: str | None,
+    security_level: str,
+    version_bump: str,
+    change_reason: str,
+    document_id: str | None,
+    checkout_id: str | None,
+    source_nas_path: str | None,
+    auto_rename_to_standard: bool,
+    manager_id: str | None,
+    controller_id: str | None,
+    applicant: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """提交 NAS 内部移交审核单（零文件上传至平台；从个人 home 移交至 INBOX 保留个人备份）。"""
+    nas_username = await resolve_user_nas_username(db, applicant)
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    my_home_prefix = f"{homes_root}/{nas_username}/"
+
+    existing_doc: Any = None
+    checkout_row: Any = None
+    current_version: str | None = None
+    eff_source_path = (source_nas_path or "").strip() or None
+
+    if action_type == "upgrade":
+        # 强约束：升版必须基于从正式区检出到个人 home 的修订草稿！
+        if not checkout_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="升版必须先对正式文件点击「检出修订草稿」拷贝至个人 home 修改后再移交，严禁绕过正式版基线直接覆盖",
+            )
+        checkout_row = (
+            await db.execute(
+                text("SELECT * FROM dms_draft_checkouts WHERE id = :cid AND status = 'checked_out'"),
+                {"cid": checkout_id},
+            )
+        ).mappings().first()
+        if checkout_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="关联的修订草稿检出记录不存在或已提交",
+            )
+        document_id = str(checkout_row["document_id"])
+        version_bump = str(checkout_row["version_bump"])
+        eff_source_path = str(checkout_row["draft_nas_path"])
+        if source_nas_path and source_nas_path.strip() != eff_source_path:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"升版必须提交检出的指定草稿文件：{eff_source_path}",
+            )
+
+    if document_id:
+        existing_doc = (
+            await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": document_id})
+        ).mappings().first()
+        if existing_doc is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标受控文档不存在")
+        if str(existing_doc["status"]) != "active":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="该文档已处于作废状态，无法继续升版、作废或移交 AI",
+            )
+        title = title.strip() or str(existing_doc["title"])
+        current_version = str(existing_doc["current_version"])
+        if action_type in ("upgrade", "obsolete"):
+            root_zone = str(existing_doc["root_zone"])
+            dept_name = dept_name or existing_doc["dept_name"]
+            business_line = business_line or existing_doc["business_line"]
+            project_code = project_code or existing_doc["project_code"]
+            project_name = project_name or existing_doc["project_name"]
+            project_subdir = project_subdir or existing_doc["project_subdir"]
+            security_level = security_level or str(existing_doc["security_level"])
+        if action_type == "obsolete":
+            eff_source_path = str(existing_doc["nas_path"])
+        elif action_type == "to_ai":
+            if str(existing_doc["security_level"]) == "confidential":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="核心机密文档严禁直接移交至 AI 知识语料库，请先脱敏处理并保存至个人 home 后再提审",
+                )
+            eff_source_path = str(existing_doc["nas_path"])
+            root_zone = "AI_知识语料库"
+
+    if action_type == "publish":
+        if not eff_source_path or not eff_source_path.startswith(my_home_prefix):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"首次发布必须从您个人 home 目录（{my_home_prefix}）选择文件移交",
+            )
+    elif action_type == "to_ai":
+        root_zone = "AI_知识语料库"
+        if not existing_doc and (
+            not eff_source_path or not eff_source_path.startswith(my_home_prefix)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="移交 AI 语料库请选择已有脱敏正式文件，或从个人 home 选择脱敏文件",
+            )
+    elif action_type == "obsolete" and not existing_doc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="作废申请必须选择目标正式受控文档",
+        )
+
+    orig_file_name = Path(eff_source_path).name if eff_source_path else None
+    req_id = f"dmsr-{uuid.uuid4().hex[:20]}"
+    now = utc_now_naive()
+    day_tag = (now + timedelta(hours=8)).strftime("%Y%m%d")
+    req_no = f"DMS-{day_tag}-{secrets.token_hex(3).upper()}"
+
+    eff_dept = (dept_name or applicant.get("dept_name") or "通用部门").strip()
+    eff_subdir = (category or project_subdir or "").strip() or None
+    existing_formal_dir = (
+        str(Path(str(existing_doc["nas_path"])).parent)
+        if existing_doc is not None and action_type in ("upgrade", "obsolete")
+        else None
+    )
+    explicit_doc_code = normalize_doc_code(doc_code)
+    if action_type in ("publish", "to_ai"):
+        if explicit_doc_code:
+            await _ensure_doc_code_unique(db, explicit_doc_code)
+            final_doc_code = explicit_doc_code
+        else:
+            gen = await generate_next_doc_codes(
+                db,
+                root_zone="AI_知识语料库" if action_type == "to_ai" else root_zone,
+                dept_name=eff_dept,
+                project_code=project_code,
+                project_subdir=eff_subdir,
+                category=category,
+                ai_category=ai_category,
+                count=1,
+            )
+            final_doc_code = str(gen["items"][0]["doc_code"])
+    else:
+        final_doc_code = str(existing_doc["doc_code"]) if existing_doc is not None else explicit_doc_code
+
+    check = validate_transfer_and_build_paths(
+        action_type=action_type,
+        title=title,
+        doc_code=explicit_doc_code,
+        root_zone=root_zone,
+        dept_name=eff_dept,
+        business_line=business_line,
+        project_code=project_code,
+        project_name=project_name,
+        project_subdir=eff_subdir,
+        category=category,
+        target_subpath=target_subpath,
+        existing_formal_dir=existing_formal_dir,
+        ai_category=ai_category,
+        current_version=current_version,
+        version_bump=version_bump,
+        source_nas_path=eff_source_path,
+        original_file_name=orig_file_name,
+        req_no=req_no,
+    )
+    if check["blocked_reason"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=check["blocked_reason"])
+    if not check["folder_valid"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="目标目录校验未通过：" + "；".join(check["folder_issues"]),
+        )
+    if action_type in ("publish", "upgrade", "to_ai") and not check["naming_compliant"] and not auto_rename_to_standard:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "文件名不符合文控管理标准："
+                + "；".join(check["naming_issues"])
+                + f"（建议在群晖改为 {check['standardized_file_name']}，或勾选「移交时自动按规范重命名副本」）"
+            ),
+        )
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    file_size = 0
+    mime_type = mimetypes.guess_type(orig_file_name or "")[0] or "application/octet-stream"
+    inbox_nas_path: str | None = None
+
+    # 纯 NAS 内部 Copy：home -> INBOX_待审交稿箱（保留个人 home 备份！）
+    needs_inbox_copy = action_type in ("publish", "upgrade") or (
+        action_type == "to_ai" and not existing_doc
+    )
+    if needs_inbox_copy and eff_source_path:
+        inbox_folder = str(Path(check["inbox_nas_path"]).parent)
+        inbox_target_name = Path(check["inbox_nas_path"]).name
+        async with SynologyClient(mode=eff_mode) as syno:
+            finfo = await syno.get_file_info(path=eff_source_path)
+            if finfo is None or finfo.get("isdir"):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"群晖源路径不存在或不是文件：{eff_source_path}",
+                )
+            file_size = int(finfo.get("size") or 0)
+            await syno.copy_file(
+                src_path=eff_source_path,
+                dest_folder_path=inbox_folder,
+                overwrite=True,
+            )
+            src_bn = Path(eff_source_path).name
+            if src_bn != inbox_target_name:
+                await syno.rename_file(
+                    path=f"{inbox_folder.rstrip('/')}/{src_bn}",
+                    new_name=inbox_target_name,
+                )
+        inbox_nas_path = check["inbox_nas_path"]
+    elif existing_doc:
+        file_size = int(existing_doc["file_size"] or 0)
+        mime_type = existing_doc["mime_type"] or mime_type
+
+    mgr_info = await _lookup_user_info(db, manager_id)
+    ctrl_info = await _lookup_user_info(db, controller_id)
+
+    action_label = {
+        "publish": "新文件发布移交",
+        "upgrade": "修订稿升版移交",
+        "obsolete": "文件作废封存",
+        "to_ai": "移交 AI 知识语料库",
+    }.get(action_type, action_type)
+
+    notify_receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[mgr_info["dingtalk_userid"]] if mgr_info["dingtalk_userid"] else [],
+        title=f"[文控待审] {action_label}：{title}",
+        markdown_body=(
+            f"### 文控移交待办（主管把关）\n"
+            f"- **单号**：{req_no}\n"
+            f"- **文档**：{title}（`{check['proposed_version']}`）\n"
+            f"- **发起人**：{applicant.get('name') or '员工'}\n"
+            f"- **NAS 目标路径**：`{check['target_nas_path']}`\n"
+            f"- **说明**：{change_reason}\n"
+        ),
+        action_title="前往平台一键审批",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_change_requests (
+                id, req_no, doc_code, action_type, document_id, checkout_id, title, root_zone, dept_name,
+                business_line, project_code, project_name, project_subdir, ai_category, security_level,
+                current_version, proposed_version, version_bump, change_reason,
+                source_nas_path, original_file_name, standardized_file_name, file_size, mime_type,
+                inbox_nas_path, target_nas_path,
+                applicant_id, applicant_name,
+                manager_id, manager_name, manager_status,
+                controller_id, controller_name, controller_status,
+                dingtalk_notify_log, status, created_at, updated_at
+            ) VALUES (
+                :id, :req_no, :doc_code, :action_type, :document_id, :checkout_id, :title, :root_zone, :dept_name,
+                :business_line, :project_code, :project_name, :project_subdir, :ai_category, :security_level,
+                :current_version, :proposed_version, :version_bump, :change_reason,
+                :src_path, :orig_fn, :std_fn, :file_size, :mime_type,
+                :inbox_path, :target_path,
+                :app_id, :app_name,
+                :mgr_id, :mgr_name, 'pending',
+                :ctrl_id, :ctrl_name, 'pending',
+                CAST(:notify_log AS jsonb), 'pending_manager', :now, :now
+            )
+            """
+        ),
+        {
+            "id": req_id,
+            "req_no": req_no,
+            "doc_code": final_doc_code,
+            "action_type": action_type,
+            "document_id": document_id,
+            "checkout_id": checkout_id,
+            "title": title.strip(),
+            "root_zone": root_zone,
+            "dept_name": eff_dept,
+            "business_line": business_line,
+            "project_code": project_code,
+            "project_name": project_name,
+            "project_subdir": eff_subdir,
+            "ai_category": ai_category,
+            "security_level": security_level,
+            "current_version": current_version,
+            "proposed_version": check["proposed_version"],
+            "version_bump": version_bump,
+            "change_reason": change_reason.strip(),
+            "src_path": eff_source_path,
+            "orig_fn": orig_file_name,
+            "std_fn": check["standardized_file_name"],
+            "file_size": file_size,
+            "mime_type": mime_type,
+            "inbox_path": inbox_nas_path,
+            "target_path": check["target_nas_path"],
+            "app_id": str(applicant.get("id") or "unknown"),
+            "app_name": str(applicant.get("name") or applicant.get("username") or "员工"),
+            "mgr_id": mgr_info["id"],
+            "mgr_name": mgr_info["name"],
+            "ctrl_id": ctrl_info["id"],
+            "ctrl_name": ctrl_info["name"],
+            "notify_log": json.dumps([notify_receipt], ensure_ascii=False),
+            "now": now,
+        },
+    )
+    if checkout_id:
+        await db.execute(
+            text(
+                """
+                UPDATE dms_draft_checkouts
+                SET status = 'submitted', request_id = :rid, updated_at = :now
+                WHERE id = :cid
+                """
+            ),
+            {"rid": req_id, "now": now, "cid": checkout_id},
+        )
+    await _write_audit(
+        db,
+        action="submit_transfer",
+        summary=(
+            f"提交{action_label} {req_no}：{eff_source_path} -> "
+            f"{inbox_nas_path or check['target_nas_path']}（个人home备份保留）"
+        ),
+        actor=applicant,
+        document_id=document_id,
+        request_id=req_id,
+        detail={"req_no": req_no, "action_type": action_type, "source": eff_source_path},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return _serialize_request(row)
+
+
+async def list_change_requests(
+    db: AsyncSession,
+    *,
+    status_filter: str | None = None,
+    applicant_id: str | None = None,
+    limit: int = 80,
+) -> list[dict[str, Any]]:
+    conds = ["1=1"]
+    params: dict[str, Any] = {"lim": max(1, min(200, int(limit)))}
+    if status_filter and status_filter != "all":
+        conds.append("status = :st")
+        params["st"] = status_filter
+    if applicant_id:
+        conds.append("applicant_id = :aid")
+        params["aid"] = applicant_id
+    rows = (
+        await db.execute(
+            text(
+                f"""
+                SELECT * FROM dms_change_requests
+                WHERE {' AND '.join(conds)}
+                ORDER BY
+                    CASE status
+                        WHEN 'pending_controller' THEN 0
+                        WHEN 'pending_manager' THEN 1
+                        ELSE 2
+                    END ASC,
+                    created_at DESC
+                LIMIT :lim
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+    return [_serialize_request(r) for r in rows]
+
+
+async def manager_decide_request(
+    db: AsyncSession,
+    *,
+    req_id: str,
+    decision: str,
+    comment: str | None,
+    actor: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文控审批单不存在")
+    if str(row["status"]) != "pending_manager":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"当前工单状态为 {row['status']}，不在部门主管审批阶段",
+        )
+
+    now = utc_now_naive()
+    notify_log = _parse_json_obj(row["dingtalk_notify_log"], [])
+    req_no = str(row["req_no"])
+    title = str(row["title"])
+
+    if decision == "reject":
+        # 退回修改时，若关联了升版草稿检出记录，将其恢复为 checked_out 方便员工继续修订重提
+        if row.get("checkout_id"):
+            await db.execute(
+                text(
+                    "UPDATE dms_draft_checkouts SET status = 'checked_out', request_id = NULL, updated_at = :now WHERE id = :cid"
+                ),
+                {"now": now, "cid": str(row["checkout_id"])},
+            )
+        app_info = await _lookup_user_info(db, str(row["applicant_id"]))
+        receipt = await send_dingtalk_work_card(
+            dingtalk_userids=[app_info["dingtalk_userid"]] if app_info["dingtalk_userid"] else [],
+            title=f"[文控退回] {title}",
+            markdown_body=f"部门主管 {actor.get('name')} 退回了 `{req_no}`：{comment or '请在个人 home 修订后重新移交'}",
+            action_title="查看退回原因",
+            action_url=_platform_action_url(base_url, req_no),
+        )
+        notify_log.append(receipt)
+        await db.execute(
+            text(
+                """
+                UPDATE dms_change_requests
+                SET manager_id = COALESCE(manager_id, :mid),
+                    manager_name = :mname,
+                    manager_status = 'rejected',
+                    manager_comment = :comment,
+                    manager_decided_at = :now,
+                    dingtalk_notify_log = CAST(:nlog AS jsonb),
+                    status = 'rejected',
+                    updated_at = :now
+                WHERE id = :id
+                """
+            ),
+            {
+                "id": req_id,
+                "mid": str(actor.get("id") or ""),
+                "mname": str(actor.get("name") or "部门主管"),
+                "comment": (comment or "").strip() or None,
+                "nlog": json.dumps(notify_log, ensure_ascii=False),
+                "now": now,
+            },
+        )
+        await _write_audit(
+            db,
+            action="manager_reject",
+            summary=f"部门主管退回 {req_no}：{comment or '请修订后重新移交'}",
+            actor=actor,
+            document_id=row["document_id"],
+            request_id=req_id,
+            client_ip=client_ip,
+        )
+        await db.commit()
+        updated = (
+            await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+        ).mappings().one()
+        return {
+            "request": _serialize_request(updated),
+            "document_id": updated["document_id"],
+            "message": f"已退回 {req_no}（若为升版已自动恢复草稿检出状态，员工可继续修订重提）。",
+        }
+
+    ctrl_info = await _lookup_user_info(db, row["controller_id"])
+    receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[ctrl_info["dingtalk_userid"]] if ctrl_info["dingtalk_userid"] else [],
+        title=f"[待文控NAS移交] {title} ({row['proposed_version']})",
+        markdown_body=(
+            f"部门主管已审批通过 `{req_no}`，请文控专员三项合规核验后触发 NAS 自动原子移交。\n"
+            f"- 目标目录：`{row['target_nas_path']}`"
+        ),
+        action_title="进入文控核验台",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+    notify_log.append(receipt)
+    await db.execute(
+        text(
+            """
+            UPDATE dms_change_requests
+            SET manager_id = COALESCE(manager_id, :mid),
+                manager_name = :mname,
+                manager_status = 'approved',
+                manager_comment = :comment,
+                manager_decided_at = :now,
+                dingtalk_notify_log = CAST(:nlog AS jsonb),
+                status = 'pending_controller',
+                updated_at = :now
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": req_id,
+            "mid": str(actor.get("id") or ""),
+            "mname": str(actor.get("name") or "部门主管"),
+            "comment": (comment or "业务内容核验通过").strip(),
+            "nlog": json.dumps(notify_log, ensure_ascii=False),
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="manager_approve",
+        summary=f"部门主管审批通过 {req_no}，流转至文控专员核验执行 NAS 移交",
+        actor=actor,
+        document_id=row["document_id"],
+        request_id=req_id,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    updated = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return {
+        "request": _serialize_request(updated),
+        "document_id": updated["document_id"],
+        "message": f"主管审批已通过，{req_no} 已转入文控专员待核验队列。",
+    }
+
+
+async def controller_decide_and_execute(
+    db: AsyncSession,
+    *,
+    req_id: str,
+    decision: str,
+    comment: str | None,
+    naming_ok: bool,
+    version_ok: bool,
+    security_ok: bool,
+    actor: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """文控专员三项合规核验 + 纯 NAS 内部原子移交（发布 / 升版替换 / 作废封存 / 移交 AI 语料库）。"""
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文控审批单不存在")
+    if str(row["status"]) != "pending_controller":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"当前工单状态为 {row['status']}，尚未进入文控核验阶段",
+        )
+
+    now = utc_now_naive()
+    notify_log = _parse_json_obj(row["dingtalk_notify_log"], [])
+    req_no = str(row["req_no"])
+    title = str(row["title"])
+    checklist = {
+        "naming_ok": bool(naming_ok),
+        "version_ok": bool(version_ok),
+        "security_ok": bool(security_ok),
+    }
+
+    if decision == "reject":
+        if row.get("checkout_id"):
+            await db.execute(
+                text(
+                    "UPDATE dms_draft_checkouts SET status = 'checked_out', request_id = NULL, updated_at = :now WHERE id = :cid"
+                ),
+                {"now": now, "cid": str(row["checkout_id"])},
+            )
+        app_info = await _lookup_user_info(db, str(row["applicant_id"]))
+        receipt = await send_dingtalk_work_card(
+            dingtalk_userids=[app_info["dingtalk_userid"]] if app_info["dingtalk_userid"] else [],
+            title=f"[文控核验退回] {title}",
+            markdown_body=f"文控专员 {actor.get('name')} 退回了 `{req_no}`：{comment or '请按命名/目录规范修订'}",
+            action_title="查看退回说明",
+            action_url=_platform_action_url(base_url, req_no),
+        )
+        notify_log.append(receipt)
+        await db.execute(
+            text(
+                """
+                UPDATE dms_change_requests
+                SET controller_id = COALESCE(controller_id, :cid),
+                    controller_name = :cname,
+                    controller_status = 'rejected',
+                    controller_comment = :comment,
+                    checklist_json = CAST(:chk AS jsonb),
+                    controller_decided_at = :now,
+                    dingtalk_notify_log = CAST(:nlog AS jsonb),
+                    status = 'rejected',
+                    updated_at = :now
+                WHERE id = :id
+                """
+            ),
+            {
+                "id": req_id,
+                "cid": str(actor.get("id") or ""),
+                "cname": str(actor.get("name") or "文控专员"),
+                "comment": (comment or "").strip() or None,
+                "chk": json.dumps(checklist, ensure_ascii=False),
+                "nlog": json.dumps(notify_log, ensure_ascii=False),
+                "now": now,
+            },
+        )
+        await _write_audit(
+            db,
+            action="controller_reject",
+            summary=f"文控专员退回 {req_no}：{comment or '未通过合规核验'}",
+            actor=actor,
+            document_id=row["document_id"],
+            request_id=req_id,
+            client_ip=client_ip,
+        )
+        await db.commit()
+        updated = (
+            await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+        ).mappings().one()
+        return {
+            "request": _serialize_request(updated),
+            "document_id": updated["document_id"],
+            "message": f"文控专员已退回申请 {req_no}。",
+        }
+
+    if not (naming_ok and version_ok and security_ok):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先勾选「命名规范、版本号递增、密级与目录归属」三项合规核验后再执行 NAS 移交",
+        )
+
+    action_type = str(row["action_type"])
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    today_tag = (now + timedelta(hours=8)).strftime("%Y%m%d")
+    if str(row["root_zone"]) == "SUB_摩世勒独立区":
+        archive_root = f"{_zone_root_path('SUB_摩世勒独立区')}/历史归档"
+    else:
+        archive_root = (settings.SYNOLOGY_ARCHIVE_ROOT or "/ARC_历史归档冷库").rstrip("/")
+
+    result_doc_id: str | None = row["document_id"]
+    exec_summary = ""
+
+    if action_type == "publish":
+        doc_id = f"dmsd-{uuid.uuid4().hex[:20]}"
+        p_code = str(row["project_code"] or "").strip()
+        code_prefix = p_code or _safe_segment(row["root_zone"].split("_", 1)[0], "DOC")
+        doc_code = normalize_doc_code(row.get("doc_code")) or f"{code_prefix}-{secrets.token_hex(3).upper()}"
+        std_fn = str(row["standardized_file_name"] or row["original_file_name"] or f"{title}_V1.0.pdf")
+        target_path = str(row["target_nas_path"])
+        target_folder = str(Path(target_path).parent)
+
+        if eff_mode == "live" and row["inbox_nas_path"]:
+            async with SynologyClient(mode="live") as syno:
+                await syno.move_file(
+                    src_path=str(row["inbox_nas_path"]),
+                    dest_folder_path=target_folder,
+                    overwrite=True,
+                )
+                moved_name = Path(str(row["inbox_nas_path"])).name
+                if moved_name != std_fn:
+                    await syno.rename_file(
+                        path=f"{target_folder.rstrip('/')}/{moved_name}",
+                        new_name=std_fn,
+                    )
+
+        smb_hint = None
+        if str(row["root_zone"]) == "PROJ_项目交付主库" and p_code:
+            bline = str(row["business_line"] or "储能_宁德项目")
+            pname = str(row["project_name"] or "")
+            pfolder = f"{p_code}_{pname}" if pname else p_code
+            smb_hint = f"P:\\{bline}\\{pfolder}\\工程源图_CAD与SW"
+
+        await db.execute(
+            text(
+                """
+                INSERT INTO dms_documents (
+                    id, doc_code, title, root_zone, dept_name, business_line,
+                    project_code, project_name, project_subdir, current_version,
+                    status, security_level, file_name, file_ext, file_size, mime_type,
+                    nas_path, smb_source_hint,
+                    owner_user_id, owner_name, controller_user_id, controller_name,
+                    effective_at, created_at, updated_at
+                ) VALUES (
+                    :id, :doc_code, :title, :root_zone, :dept_name, :business_line,
+                    :project_code, :project_name, :project_subdir, :ver,
+                    'active', :sec, :fn, :ext, :fsize, :mime,
+                    :nas_path, :smb_hint,
+                    :owner_id, :owner_name, :ctrl_id, :ctrl_name,
+                    :now, :now, :now
+                )
+                """
+            ),
+            {
+                "id": doc_id,
+                "doc_code": doc_code,
+                "title": title,
+                "root_zone": str(row["root_zone"]),
+                "dept_name": row["dept_name"],
+                "business_line": row["business_line"],
+                "project_code": row["project_code"],
+                "project_name": row["project_name"],
+                "project_subdir": row["project_subdir"],
+                "ver": str(row["proposed_version"]),
+                "sec": str(row["security_level"]),
+                "fn": std_fn,
+                "ext": Path(std_fn).suffix.lower(),
+                "fsize": int(row["file_size"] or 0),
+                "mime": row["mime_type"],
+                "nas_path": target_path,
+                "smb_hint": smb_hint,
+                "owner_id": str(row["applicant_id"]),
+                "owner_name": str(row["applicant_name"]),
+                "ctrl_id": str(actor.get("id") or ""),
+                "ctrl_name": str(actor.get("name") or "文控专员"),
+                "now": now,
+            },
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO dms_document_versions (
+                    id, document_id, version_no, version_type, change_summary,
+                    file_name, file_size, mime_type, nas_path,
+                    status, author_id, author_name, manager_id, manager_name,
+                    controller_id, controller_name, request_id, published_at
+                ) VALUES (
+                    :vid, :doc_id, :ver, 'initial', :summary,
+                    :fn, :fsize, :mime, :nas_path,
+                    'current', :aid, :aname, :mid, :mname,
+                    :cid, :cname, :rid, :now
+                )
+                """
+            ),
+            {
+                "vid": f"dmsv-{uuid.uuid4().hex[:20]}",
+                "doc_id": doc_id,
+                "ver": str(row["proposed_version"]),
+                "summary": str(row["change_reason"]),
+                "fn": std_fn,
+                "fsize": int(row["file_size"] or 0),
+                "mime": row["mime_type"],
+                "nas_path": target_path,
+                "aid": str(row["applicant_id"]),
+                "aname": str(row["applicant_name"]),
+                "mid": row["manager_id"],
+                "mname": row["manager_name"],
+                "cid": str(actor.get("id") or ""),
+                "cname": str(actor.get("name") or "文控专员"),
+                "rid": req_id,
+                "now": now,
+            },
+        )
+        result_doc_id = doc_id
+        exec_summary = f"[{eff_mode.upper()}] NAS 内部移交上架成功：{std_fn} -> {target_path}"
+
+    elif action_type == "upgrade":
+        doc_id = str(row["document_id"])
+        old_doc = (
+            await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+        ).mappings().one()
+        old_nas_path = str(old_doc["nas_path"])
+        old_fn = str(old_doc["file_name"])
+        old_stem = Path(old_fn).stem
+        old_ext = Path(old_fn).suffix
+        rel_dir = str(Path(old_nas_path).parent).lstrip("/")
+        archived_old_name = f"{old_stem}_已替代_{today_tag}{old_ext}"
+        archive_folder = f"{archive_root}/历史替代版/{rel_dir}"
+        archive_full_path = f"{archive_folder}/{archived_old_name}"
+
+        new_std_fn = str(row["standardized_file_name"])
+        new_target_path = str(row["target_nas_path"])
+        new_target_folder = str(Path(new_target_path).parent)
+
+        if eff_mode == "live":
+            async with SynologyClient(mode="live") as syno:
+                await syno.move_file(
+                    src_path=old_nas_path,
+                    dest_folder_path=archive_folder,
+                    overwrite=True,
+                )
+                await syno.rename_file(
+                    path=f"{archive_folder.rstrip('/')}/{old_fn}",
+                    new_name=archived_old_name,
+                )
+                try:
+                    await syno.move_file(
+                        src_path=str(row["inbox_nas_path"]),
+                        dest_folder_path=new_target_folder,
+                        overwrite=True,
+                    )
+                    moved_new = Path(str(row["inbox_nas_path"])).name
+                    if moved_new != new_std_fn:
+                        await syno.rename_file(
+                            path=f"{new_target_folder.rstrip('/')}/{moved_new}",
+                            new_name=new_std_fn,
+                        )
+                except Exception:
+                    await syno.move_file(
+                        src_path=archive_full_path,
+                        dest_folder_path=str(Path(old_nas_path).parent),
+                        overwrite=True,
+                    )
+                    await syno.rename_file(
+                        path=f"{str(Path(old_nas_path).parent).rstrip('/')}/{archived_old_name}",
+                        new_name=old_fn,
+                    )
+                    raise
+
+        await db.execute(
+            text(
+                """
+                UPDATE dms_document_versions
+                SET status = 'superseded',
+                    nas_path = :arc_path,
+                    file_name = :arc_fn,
+                    archived_at = :now
+                WHERE document_id = :doc_id AND status = 'current'
+                """
+            ),
+            {"arc_path": archive_full_path, "arc_fn": archived_old_name, "now": now, "doc_id": doc_id},
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO dms_document_versions (
+                    id, document_id, version_no, version_type, change_summary,
+                    file_name, file_size, mime_type, nas_path,
+                    status, author_id, author_name, manager_id, manager_name,
+                    controller_id, controller_name, request_id, published_at
+                ) VALUES (
+                    :vid, :doc_id, :ver, :vtype, :summary,
+                    :fn, :fsize, :mime, :nas_path,
+                    'current', :aid, :aname, :mid, :mname,
+                    :cid, :cname, :rid, :now
+                )
+                """
+            ),
+            {
+                "vid": f"dmsv-{uuid.uuid4().hex[:20]}",
+                "doc_id": doc_id,
+                "ver": str(row["proposed_version"]),
+                "vtype": str(row["version_bump"] or "minor"),
+                "summary": str(row["change_reason"]),
+                "fn": new_std_fn,
+                "fsize": int(row["file_size"] or 0),
+                "mime": row["mime_type"],
+                "nas_path": new_target_path,
+                "aid": str(row["applicant_id"]),
+                "aname": str(row["applicant_name"]),
+                "mid": row["manager_id"],
+                "mname": row["manager_name"],
+                "cid": str(actor.get("id") or ""),
+                "cname": str(actor.get("name") or "文控专员"),
+                "rid": req_id,
+                "now": now,
+            },
+        )
+        await db.execute(
+            text(
+                """
+                UPDATE dms_documents
+                SET current_version = :ver,
+                    file_name = :fn,
+                    file_ext = :ext,
+                    file_size = :fsize,
+                    mime_type = :mime,
+                    nas_path = :nas_path,
+                    controller_user_id = :ctrl_id,
+                    controller_name = :ctrl_name,
+                    effective_at = :now,
+                    updated_at = :now
+                WHERE id = :doc_id
+                """
+            ),
+            {
+                "ver": str(row["proposed_version"]),
+                "fn": new_std_fn,
+                "ext": Path(new_std_fn).suffix.lower(),
+                "fsize": int(row["file_size"] or 0),
+                "mime": row["mime_type"],
+                "nas_path": new_target_path,
+                "ctrl_id": str(actor.get("id") or ""),
+                "ctrl_name": str(actor.get("name") or "文控专员"),
+                "now": now,
+                "doc_id": doc_id,
+            },
+        )
+        result_doc_id = doc_id
+        exec_summary = (
+            f"[{eff_mode.upper()}] NAS 内部原子升版完成：旧版 {old_doc['current_version']} 已退入冷库 ({archived_old_name})，"
+            f"新版 {row['proposed_version']} ({new_std_fn}) 已上架正式区"
+        )
+
+    elif action_type == "to_ai":
+        # 移交 AI 知识语料库：NAS 内部 Copy（原正式区或个人 home 备份保留），在 AI_知识语料库 建立受控台账供 WeKnora 只读摄取
+        ai_doc_id = f"dmsd-{uuid.uuid4().hex[:20]}"
+        ai_doc_code = normalize_doc_code(row.get("doc_code")) or f"AI-{secrets.token_hex(3).upper()}"
+        std_fn = str(row["standardized_file_name"] or row["original_file_name"] or f"{title}_V1.0.pdf")
+        target_path = str(row["target_nas_path"])
+        target_folder = str(Path(target_path).parent)
+        src_for_ai = str(row["inbox_nas_path"] or row["source_nas_path"] or "")
+
+        if eff_mode == "live" and src_for_ai:
+            async with SynologyClient(mode="live") as syno:
+                if row["inbox_nas_path"]:
+                    await syno.move_file(
+                        src_path=str(row["inbox_nas_path"]),
+                        dest_folder_path=target_folder,
+                        overwrite=True,
+                    )
+                else:
+                    await syno.copy_file(
+                        src_path=src_for_ai,
+                        dest_folder_path=target_folder,
+                        overwrite=True,
+                    )
+                moved_name = Path(src_for_ai).name
+                if moved_name != std_fn:
+                    await syno.rename_file(
+                        path=f"{target_folder.rstrip('/')}/{moved_name}",
+                        new_name=std_fn,
+                    )
+
+        await db.execute(
+            text(
+                """
+                INSERT INTO dms_documents (
+                    id, doc_code, title, root_zone, dept_name, project_subdir,
+                    current_version, status, security_level, file_name, file_ext,
+                    file_size, mime_type, nas_path,
+                    owner_user_id, owner_name, controller_user_id, controller_name,
+                    effective_at, created_at, updated_at
+                ) VALUES (
+                    :id, :doc_code, :title, 'AI_知识语料库', :dept_name, :ai_cat,
+                    :ver, 'active', 'public', :fn, :ext,
+                    :fsize, :mime, :nas_path,
+                    :owner_id, :owner_name, :ctrl_id, :ctrl_name,
+                    :now, :now, :now
+                )
+                """
+            ),
+            {
+                "id": ai_doc_id,
+                "doc_code": ai_doc_code,
+                "title": title,
+                "dept_name": row["dept_name"],
+                "ai_cat": row.get("ai_category") or "脱敏标书与方案",
+                "ver": str(row["proposed_version"]),
+                "fn": std_fn,
+                "ext": Path(std_fn).suffix.lower(),
+                "fsize": int(row["file_size"] or 0),
+                "mime": row["mime_type"],
+                "nas_path": target_path,
+                "owner_id": str(row["applicant_id"]),
+                "owner_name": str(row["applicant_name"]),
+                "ctrl_id": str(actor.get("id") or ""),
+                "ctrl_name": str(actor.get("name") or "文控专员"),
+                "now": now,
+            },
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO dms_document_versions (
+                    id, document_id, version_no, version_type, change_summary,
+                    file_name, file_size, mime_type, nas_path,
+                    status, author_id, author_name, manager_id, manager_name,
+                    controller_id, controller_name, request_id, published_at
+                ) VALUES (
+                    :vid, :doc_id, :ver, 'ai_copy', :summary,
+                    :fn, :fsize, :mime, :nas_path,
+                    'current', :aid, :aname, :mid, :mname,
+                    :cid, :cname, :rid, :now
+                )
+                """
+            ),
+            {
+                "vid": f"dmsv-{uuid.uuid4().hex[:20]}",
+                "doc_id": ai_doc_id,
+                "ver": str(row["proposed_version"]),
+                "summary": f"脱敏核验移交 AI 语料库：{row['change_reason']}",
+                "fn": std_fn,
+                "fsize": int(row["file_size"] or 0),
+                "mime": row["mime_type"],
+                "nas_path": target_path,
+                "aid": str(row["applicant_id"]),
+                "aname": str(row["applicant_name"]),
+                "mid": row["manager_id"],
+                "mname": row["manager_name"],
+                "cid": str(actor.get("id") or ""),
+                "cname": str(actor.get("name") or "文控专员"),
+                "rid": req_id,
+                "now": now,
+            },
+        )
+        result_doc_id = ai_doc_id
+        exec_summary = (
+            f"[{eff_mode.upper()}] NAS 内部移交 AI 知识语料库完成：{target_path}（原正式文件保留，供 WeKnora 只读摄取）"
+        )
+
+    else:
+        # obsolete：只移不删，NAS 内部直接移入 ARC_历史归档冷库/已作废文件 并追加 _已作废_YYYYMMDD
+        doc_id = str(row["document_id"])
+        old_doc = (
+            await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+        ).mappings().one()
+        old_nas_path = str(old_doc["nas_path"])
+        old_fn = str(old_doc["file_name"])
+        old_stem = Path(old_fn).stem
+        old_ext = Path(old_fn).suffix
+        rel_dir = str(Path(old_nas_path).parent).lstrip("/")
+        obs_fn = f"{old_stem}_已作废_{today_tag}{old_ext}"
+        obs_folder = f"{archive_root}/已作废文件/{rel_dir}"
+        obs_full_path = f"{obs_folder}/{obs_fn}"
+
+        if eff_mode == "live":
+            async with SynologyClient(mode="live") as syno:
+                await syno.move_file(
+                    src_path=old_nas_path,
+                    dest_folder_path=obs_folder,
+                    overwrite=True,
+                )
+                await syno.rename_file(
+                    path=f"{obs_folder.rstrip('/')}/{old_fn}",
+                    new_name=obs_fn,
+                )
+
+        await db.execute(
+            text(
+                """
+                UPDATE dms_document_versions
+                SET status = 'obsolete',
+                    nas_path = :obs_path,
+                    file_name = :obs_fn,
+                    archived_at = :now
+                WHERE document_id = :doc_id AND status = 'current'
+                """
+            ),
+            {"obs_path": obs_full_path, "obs_fn": obs_fn, "now": now, "doc_id": doc_id},
+        )
+        await db.execute(
+            text(
+                """
+                UPDATE dms_documents
+                SET status = 'obsolete',
+                    nas_path = :obs_path,
+                    file_name = :obs_fn,
+                    obsoleted_at = :now,
+                    obsolete_reason = :reason,
+                    updated_at = :now
+                WHERE id = :doc_id
+                """
+            ),
+            {
+                "obs_path": obs_full_path,
+                "obs_fn": obs_fn,
+                "reason": str(row["change_reason"]),
+                "now": now,
+                "doc_id": doc_id,
+            },
+        )
+        result_doc_id = doc_id
+        exec_summary = f"[{eff_mode.upper()}] NAS 内部作废封存完成（未物理删除）：移入 {obs_full_path}"
+
+    app_info = await _lookup_user_info(db, str(row["applicant_id"]))
+    done_receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[app_info["dingtalk_userid"]] if app_info["dingtalk_userid"] else [],
+        title=f"[文控移交完成] {title} ({row['proposed_version']})",
+        markdown_body=f"文控申请 `{req_no}` 已由 {actor.get('name')} 核验并在群晖 NAS 内完成移交：\n\n{exec_summary}",
+        action_title="查看受控文档",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+    notify_log.append(done_receipt)
+
+    await db.execute(
+        text(
+            """
+            UPDATE dms_change_requests
+            SET document_id = :doc_id,
+                controller_id = COALESCE(controller_id, :cid),
+                controller_name = :cname,
+                controller_status = 'approved',
+                controller_comment = :comment,
+                checklist_json = CAST(:chk AS jsonb),
+                controller_decided_at = :now,
+                dingtalk_notify_log = CAST(:nlog AS jsonb),
+                status = 'executed',
+                execution_summary = :exec_sum,
+                updated_at = :now
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": req_id,
+            "doc_id": result_doc_id,
+            "cid": str(actor.get("id") or ""),
+            "cname": str(actor.get("name") or "文控专员"),
+            "comment": (comment or "三项合规核验通过，NAS 内部移交完成").strip(),
+            "chk": json.dumps(checklist, ensure_ascii=False),
+            "nlog": json.dumps(notify_log, ensure_ascii=False),
+            "exec_sum": exec_summary,
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action=f"execute_{action_type}",
+        summary=exec_summary,
+        actor=actor,
+        document_id=result_doc_id,
+        request_id=req_id,
+        detail={"checklist": checklist},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    updated = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return {
+        "request": _serialize_request(updated),
+        "document_id": result_doc_id,
+        "message": exec_summary,
+    }
+
+
+async def create_controlled_share_link(
+    db: AsyncSession,
+    *,
+    doc_id: str,
+    recipient_org: str,
+    expires_days: int,
+    password: str | None,
+    remark: str | None,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    doc_row = (
+        await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+    ).mappings().first()
+    if doc_row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    if str(doc_row["status"]) != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="已作废文档严禁对外分享，请仅外发最新现行受控版",
+        )
+
+    now = utc_now_naive()
+    expires_at = now + timedelta(days=max(1, min(30, int(expires_days))))
+    date_exp_str = (expires_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+    eff_pwd = (password or "").strip() or f"{secrets.randbelow(900000) + 100000}"
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    async with SynologyClient(mode=eff_mode) as syno:
+        share_url = await syno.create_share_link(
+            path=str(doc_row["nas_path"]),
+            password=eff_pwd,
+            date_expired=date_exp_str,
+        )
+
+    link_id = f"dmss-{uuid.uuid4().hex[:20]}"
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_share_links (
+                id, document_id, version_no, recipient_org, share_url, share_password,
+                expires_at, remark, created_by, created_by_name, created_at
+            ) VALUES (
+                :id, :doc_id, :ver, :org, :url, :pwd,
+                :exp, :remark, :uid, :uname, :now
+            )
+            """
+        ),
+        {
+            "id": link_id,
+            "doc_id": doc_id,
+            "ver": str(doc_row["current_version"]),
+            "org": recipient_org.strip(),
+            "url": share_url,
+            "pwd": eff_pwd,
+            "exp": expires_at,
+            "remark": (remark or "").strip() or None,
+            "uid": str(actor.get("id") or ""),
+            "uname": str(actor.get("name") or "员工"),
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="share_create",
+        summary=f"生成群晖受控外发链接：{doc_row['file_name']} -> {recipient_org}（有效至 {date_exp_str}）",
+        actor=actor,
+        document_id=doc_id,
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    return {
+        "id": link_id,
+        "document_id": doc_id,
+        "version_no": str(doc_row["current_version"]),
+        "recipient_org": recipient_org.strip(),
+        "share_url": share_url,
+        "share_password": eff_pwd,
+        "expires_at": expires_at.isoformat(),
+        "remark": (remark or "").strip() or None,
+        "created_by_name": str(actor.get("name") or "员工"),
+        "revoked_at": None,
+        "is_active": True,
+        "created_at": now.isoformat(),
+    }
+
+
+async def revoke_share_link(
+    db: AsyncSession,
+    *,
+    link_id: str,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    now = utc_now_naive()
+    row = (
+        await db.execute(
+            text(
+                """
+                UPDATE dms_share_links
+                SET revoked_at = :now
+                WHERE id = :id AND revoked_at IS NULL
+                RETURNING id, document_id, recipient_org
+                """
+            ),
+            {"id": link_id, "now": now},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="分享链接不存在或已吊销")
+    await _write_audit(
+        db,
+        action="share_revoke",
+        summary=f"提前吊销受控外发链接（接收方：{row['recipient_org']}）",
+        actor=actor,
+        document_id=str(row["document_id"]),
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return {"ok": True, "message": "已吊销该外发分享链接"}
+
+
+async def list_recent_audits(db: AsyncSession, *, limit: int = 50) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(
+            text(
+                """
+                SELECT id, document_id, request_id, actor_id, actor_name,
+                       action, summary, client_ip, created_at
+                FROM dms_audit_logs
+                ORDER BY created_at DESC
+                LIMIT :lim
+                """
+            ),
+            {"lim": max(1, min(200, int(limit)))},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "document_id": r["document_id"],
+            "request_id": r["request_id"],
+            "actor_id": r["actor_id"],
+            "actor_name": r["actor_name"],
+            "action": str(r["action"]),
+            "summary": r["summary"],
+            "client_ip": r["client_ip"],
+            "created_at": _iso(r["created_at"]) or "",
+        }
+        for r in rows
+    ]

@@ -12,6 +12,8 @@ dependencies = [
     "httpx>=0.28.0",
     "alembic>=1.14.0",
     "pyjwt[crypto]>=2.10.0",
+    "pypinyin>=0.56.0",
+    "python-multipart>=0.0.37",
 ]
 
 [tool.ruff]

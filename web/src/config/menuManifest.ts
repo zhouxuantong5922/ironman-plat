@@ -411,7 +411,7 @@ export const PRIORITY_META: Readonly<
 /**
  * 全局唯一的【平台界面设计与菜单分域规范提示词】（忽略各子步骤过程提示词，统一收敛至此，防止后续开发分散）
  */
-export const PLATFORM_UI_DESIGN_PROMPT = `【企业统一数智平台 · 界面设计与菜单分域总体规范提示词】
+export const PLATFORM_UI_DESIGN_PROMPT = `【铁人统一数智平台 · 界面设计与菜单分域总体规范提示词】
 
 1. 总体分域架构（严格对标用友 YonSuite 业务云 + 真实 135 人 / 13 一级部门职责）：
    - 门户入口（总览与权限蓝图）：重构总图·部门角色赋权（/blueprint）、角色工作台首页（/）
@@ -1081,20 +1081,20 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
     items: [
       {
         id: "asset_nas",
-        title: "NAS 七级文控与 30s 水印",
-        simpleTitle: "查项目图纸（在线看图）",
+        title: "群晖 NAS 受控文控中心",
+        simpleTitle: "查项目图纸（文控与看图）",
         icon: FolderLock,
         route: "/assets/nas",
-        status: "PLANNED",
+        status: "LIVE",
         erpTag: "UNSTR",
-        priority: "P1",
-        roles: ["it_admin"],
-        imVisible: false,
-        desc: "规划对接工程技术中心（48 人）与研发中心（6 人）：群晖 NAS 七级受控目录代理预览 + 姓名/部门/时间动态水印防外泄。",
+        priority: "P0",
+        roles: [...ALL_ROLE_PERSPECTIVE_KEYS],
+        imVisible: true,
+        desc: "全员 137 人受控文档与图纸治理控制面：上传/编辑/查看/下载直跳群晖零流量穿行平台，内置个人 home 选稿校验移交（保留个人备份）、升版强制检出草稿、旧版自动退冷库、历史作废封存与 AI 语料移交。",
         steps: [
-          "按项目号与受控版本定位最新工程图纸",
-          "带动态安全水印在线预览（禁止直连下载）",
-          "会话超时后点击重新鉴权继续查阅",
+          "按项目 5 大标准分区或关键词检索唯一有效版，一键直跳群晖查看或下载",
+          "点「发起 NAS 移交」浏览个人 home 选稿、校验目标目录与命名标准后提交主管与文控审批",
+          "升版先点「检出修订草稿」拷贝至个人 home 修订再移交，审批通过后 NAS 内部自动归档旧版并上架新版",
         ],
       },
       {
