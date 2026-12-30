@@ -416,6 +416,19 @@ export function SubmitRequestWizardDialog({
     selectedCheckout,
   ]);
 
+  // 检验多选编码是否有重复或为空（必须放在早退 return null 之前，严格遵守 React Hooks 调用顺序）
+  const duplicateCodes = useMemo(() => {
+    const seen = new Set<string>();
+    const dups = new Set<string>();
+    for (const f of selectedFiles) {
+      const c = f.docCode.trim().toUpperCase();
+      if (!c) continue;
+      if (seen.has(c)) dups.add(c);
+      seen.add(c);
+    }
+    return Array.from(dups);
+  }, [selectedFiles]);
+
   if (!open) return null;
 
   const filteredActiveDocs = activeDocuments.filter((d) => {
@@ -586,19 +599,6 @@ export function SubmitRequestWizardDialog({
     parts.pop();
     setHomeSubpath(parts.join("/"));
   };
-
-  // 检验多选编码是否有重复或为空
-  const duplicateCodes = useMemo(() => {
-    const seen = new Set<string>();
-    const dups = new Set<string>();
-    for (const f of selectedFiles) {
-      const c = f.docCode.trim().toUpperCase();
-      if (!c) continue;
-      if (seen.has(c)) dups.add(c);
-      seen.add(c);
-    }
-    return Array.from(dups);
-  }, [selectedFiles]);
 
   const canGoStep2 =
     actionType === "publish" ||
@@ -1449,6 +1449,13 @@ export function SubmitRequestWizardDialog({
                       <div className="flex items-center justify-center gap-2 py-5 text-muted-foreground">
                         <Loader2 className="size-4 animate-spin" />
                         正在读取您的群晖 home 目录...
+                      </div>
+                    ) : homeQuery.isError ? (
+                      <div className="px-3 py-4 text-center text-rose-600">
+                        读取群晖 home 目录失败：
+                        {homeQuery.error instanceof Error
+                          ? homeQuery.error.message
+                          : "请检查群晖 API 账号配置与网络连通性"}
                       </div>
                     ) : (homeQuery.data?.items ?? []).length === 0 ? (
                       <div className="py-5 text-center text-muted-foreground">
