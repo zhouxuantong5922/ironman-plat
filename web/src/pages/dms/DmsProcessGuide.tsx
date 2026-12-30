@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   CopyPlus,
+  ExternalLink,
   FilePlus2,
   Search,
   Send,
@@ -355,21 +356,25 @@ const CONTROLLER_SCENARIOS: readonly FlowScenarioDef<ControllerScenarioKey>[] = 
 
 interface DmsProcessGuideProps {
   readonly myNasUsername: string;
+  readonly synologyHomeUrl?: string;
   readonly myCheckoutCount: number;
   readonly pendingManagerCount: number;
   readonly pendingControllerCount: number;
   readonly isControllerOrAdmin: boolean;
   readonly onStartAction: (action: DmsActionType) => void;
+  readonly onToggleCodingRules: () => void;
   readonly onJumpTab: (tab: "formal" | "approvals" | "archive") => void;
 }
 
 export function DmsProcessGuide({
   myNasUsername,
+  synologyHomeUrl,
   myCheckoutCount,
   pendingManagerCount,
   pendingControllerCount,
   isControllerOrAdmin,
   onStartAction,
+  onToggleCodingRules,
   onJumpTab,
 }: DmsProcessGuideProps) {
   // 默认展示「普通用户」操作流程 Tab
@@ -410,6 +415,129 @@ export function DmsProcessGuide({
         return <ShieldCheck className="size-3.5" />;
       case "controller_obsolete":
         return <Archive className="size-3.5" />;
+    }
+  };
+
+  const getStepAction = (
+    stepNum: number,
+  ): {
+    readonly hint: string;
+    readonly externalHref?: string;
+    readonly onClick?: () => void;
+  } => {
+    if (roleTab === "controller") {
+      if (controllerScenario === "controller_obsolete" && stepNum === 4) {
+        return {
+          hint: "点击查看历史归档冷库 →",
+          onClick: () => onJumpTab("archive"),
+        };
+      }
+      return {
+        hint: "点击进入审核与文控移交台 →",
+        onClick: () => onJumpTab("approvals"),
+      };
+    }
+
+    switch (userScenario) {
+      case "publish":
+        if (stepNum === 1) {
+          return synologyHomeUrl
+            ? { hint: "点击直接打开群晖 home ↗", externalHref: synologyHomeUrl }
+            : { hint: "点击发起移交选稿 →", onClick: () => onStartAction("publish") };
+        }
+        if (stepNum === 2) {
+          return {
+            hint: "点击打开发布移交向导 →",
+            onClick: () => onStartAction("publish"),
+          };
+        }
+        if (stepNum === 3) {
+          return {
+            hint: "点击展开/收起编码规范 →",
+            onClick: onToggleCodingRules,
+          };
+        }
+        return {
+          hint: "点击查看审批进度 →",
+          onClick: () => onJumpTab("approvals"),
+        };
+
+      case "upgrade":
+        if (stepNum === 1) {
+          return {
+            hint: "点击去下方找正式文件检出 →",
+            onClick: () => onJumpTab("formal"),
+          };
+        }
+        if (stepNum === 2) {
+          return synologyHomeUrl
+            ? { hint: "点击打开群晖 home 改稿 ↗", externalHref: synologyHomeUrl }
+            : { hint: "点击打开升版送审 →", onClick: () => onStartAction("upgrade") };
+        }
+        if (stepNum === 3) {
+          return {
+            hint: "点击传递修订草稿送审 →",
+            onClick: () => onStartAction("upgrade"),
+          };
+        }
+        return {
+          hint: "点击查看审批与冷库进度 →",
+          onClick: () => onJumpTab("approvals"),
+        };
+
+      case "recode":
+        if (stepNum === 1) {
+          return {
+            hint: "点击去正式文件列表 →",
+            onClick: () => onJumpTab("formal"),
+          };
+        }
+        if (stepNum === 2) {
+          return {
+            hint: "点击查看 6 大区编码规范 →",
+            onClick: onToggleCodingRules,
+          };
+        }
+        if (stepNum === 3) {
+          return {
+            hint: "点击从 home 选稿改码另存 →",
+            onClick: () => onStartAction("publish"),
+          };
+        }
+        return {
+          hint: "点击查看审批与上架进度 →",
+          onClick: () => onJumpTab("approvals"),
+        };
+
+      case "to_ai":
+        if (stepNum <= 2) {
+          return {
+            hint: "点击发起移交 AI 语料库 →",
+            onClick: () => onStartAction("to_ai"),
+          };
+        }
+        return {
+          hint: "点击查看审批进度 →",
+          onClick: () => onJumpTab("approvals"),
+        };
+
+      case "obsolete":
+        if (stepNum <= 2) {
+          return {
+            hint: "点击发起作废封存申请 →",
+            onClick: () => onStartAction("obsolete"),
+          };
+        }
+        if (stepNum === 3) {
+          return {
+            hint: "点击查看审批台 →",
+            onClick: () => onJumpTab("approvals"),
+          };
+        }
+        return {
+          hint: "点击查看历史归档与废弃冷库 →",
+          onClick: () => onJumpTab("archive"),
+        };
     }
   };
 
@@ -569,11 +697,12 @@ export function DmsProcessGuide({
           </span>
         </div>
 
-        {/* 第三层：4 步可视化横排流程图 */}
+        {/* 第三层：4 步可视化横排流程图（每张步骤卡片均可直接点击响应对应操作） */}
         <div className="grid gap-2 md:grid-cols-4">
-          {activeDef.steps.map((st, idx) => (
-            <div key={st.step} className="relative flex items-stretch gap-1.5">
-              <div className="flex flex-1 flex-col justify-between rounded-xl border bg-background p-3 shadow-2xs">
+          {activeDef.steps.map((st, idx) => {
+            const act = getStepAction(st.step);
+            const cardInner = (
+              <>
                 <div>
                   <div className="flex items-center justify-between gap-1.5">
                     <span
@@ -589,21 +718,49 @@ export function DmsProcessGuide({
                       {st.who}
                     </span>
                   </div>
-                  <div className="mt-2 text-xs font-semibold text-foreground">
+                  <div className="mt-2 text-xs font-semibold text-foreground group-hover:text-primary">
                     {st.title}
                   </div>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
                     {st.desc}
                   </p>
                 </div>
-              </div>
-              {idx < activeDef.steps.length - 1 && (
-                <div className="hidden items-center justify-center text-muted-foreground/70 md:flex">
-                  <ArrowRight className="size-4 shrink-0" />
+                <div className="mt-2.5 flex items-center justify-end gap-1 border-t border-dashed pt-1.5 text-[10px] font-medium text-primary/85 group-hover:text-primary">
+                  {act.externalHref && <ExternalLink className="size-3" />}
+                  <span>{act.hint}</span>
                 </div>
-              )}
-            </div>
-          ))}
+              </>
+            );
+            const cardClass =
+              "group flex flex-1 cursor-pointer flex-col justify-between rounded-xl border bg-background p-3 text-left shadow-2xs transition hover:border-primary/60 hover:bg-primary/[0.03] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40";
+            return (
+              <div key={st.step} className="relative flex items-stretch gap-1.5">
+                {act.externalHref ? (
+                  <a
+                    href={act.externalHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={cardClass}
+                  >
+                    {cardInner}
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={act.onClick}
+                    className={cardClass}
+                  >
+                    {cardInner}
+                  </button>
+                )}
+                {idx < activeDef.steps.length - 1 && (
+                  <div className="hidden items-center justify-center text-muted-foreground/70 md:flex">
+                    <ArrowRight className="size-4 shrink-0" />
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {/* 第四层：底部合规保障标签 + 仅保留与顶栏不重复的场景直达入口 */}

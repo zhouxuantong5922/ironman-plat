@@ -435,7 +435,7 @@ export default function DmsWorkspacePage() {
               <ChevronDown className="size-3.5" />
             )}
           </Button>
-          {ov?.synology_home_url && (
+          {ov?.synology_home_url ? (
             <a
               href={ov.synology_home_url}
               target="_blank"
@@ -445,6 +445,16 @@ export default function DmsWorkspacePage() {
               <ExternalLink className="size-3.5 text-sky-600" />
               打开我的群晖 home
             </a>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled
+              title="正在读取群晖目录地址；若接口报错请先查看下方红色提示"
+            >
+              <ExternalLink className="size-3.5 text-muted-foreground" />
+              打开我的群晖 home
+            </Button>
           )}
           <Button size="sm" onClick={() => openWizard("publish")}>
             <FilePlus2 className="size-4" />
@@ -453,8 +463,33 @@ export default function DmsWorkspacePage() {
         </div>
       </div>
 
+      {/* 概览接口异常醒目提示（避免静默白板、按钮无响应） */}
+      {overviewQuery.isError && (
+        <Alert variant="destructive">
+          <AlertTriangle className="size-4" />
+          <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
+            <span>文控中心初始化数据加载失败</span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => void refreshAll()}
+            >
+              重新加载
+            </Button>
+          </AlertTitle>
+          <AlertDescription className="text-xs">
+            {overviewQuery.error instanceof Error
+              ? overviewQuery.error.message
+              : "请求 /api/dms/overview 异常"}
+            。若刚刚发版升级，请确认生产环境已执行数据库迁移（
+            <code>./deploy_prod.sh --db-only</code> 或{" "}
+            <code>alembic upgrade head</code>）。
+          </AlertDescription>
+        </Alert>
+      )}
+
       {/* 全域 6 大受控区标准编码规范速查表 */}
-      {showCodingRules && (ov?.coding_rules ?? []).length > 0 && (
+      {showCodingRules && (
         <Card size="sm" className="border-sky-200 bg-sky-50/40 dark:border-sky-900 dark:bg-sky-950/20">
           <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
             <CardTitle className="flex items-center gap-1.5 text-sm text-sky-900 dark:text-sky-200">
@@ -472,22 +507,32 @@ export default function DmsWorkspacePage() {
             </Button>
           </CardHeader>
           <CardContent className="grid gap-2 text-xs md:grid-cols-2 xl:grid-cols-3">
-            {(ov?.coding_rules ?? []).map((r) => (
-              <div key={r.root_zone} className="rounded-lg border bg-background p-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">{r.label}</span>
-                  <Badge variant="outline" className="font-mono text-[10px]">
-                    {r.example}
-                  </Badge>
-                </div>
-                <div className="mt-1 font-mono text-[11px] text-primary">
-                  {r.formula}
-                </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                  {r.description}
-                </p>
+            {overviewQuery.isLoading ? (
+              <div className="col-span-full py-4 text-center text-muted-foreground">
+                正在加载 6 大受控区标准编码规范...
               </div>
-            ))}
+            ) : (ov?.coding_rules ?? []).length === 0 ? (
+              <div className="col-span-full py-4 text-center text-rose-600">
+                暂未获取到编码规范数据（请确认后端接口与数据库迁移已就绪后点此刷新）。
+              </div>
+            ) : (
+              (ov?.coding_rules ?? []).map((r) => (
+                <div key={r.root_zone} className="rounded-lg border bg-background p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">{r.label}</span>
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {r.example}
+                    </Badge>
+                  </div>
+                  <div className="mt-1 font-mono text-[11px] text-primary">
+                    {r.formula}
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    {r.description}
+                  </p>
+                </div>
+              ))
+            )}
           </CardContent>
         </Card>
       )}
@@ -496,6 +541,7 @@ export default function DmsWorkspacePage() {
       {showGuide && (
         <DmsProcessGuide
           myNasUsername={ov?.my_nas_username || ""}
+          synologyHomeUrl={ov?.synology_home_url}
           myCheckoutCount={myCheckouts.length}
           pendingManagerCount={ov?.my_pending_manager_count ?? 0}
           pendingControllerCount={ov?.my_pending_controller_count ?? 0}
@@ -503,6 +549,7 @@ export default function DmsWorkspacePage() {
             ov?.is_dms_controller || ov?.is_dms_manager || ov?.is_dms_admin,
           )}
           onStartAction={(act) => openWizard(act)}
+          onToggleCodingRules={() => setShowCodingRules((v) => !v)}
           onJumpTab={(t) => {
             if (t === "approvals" && myPendingTotal > 0) {
               setReqFilter("assigned_to_me");

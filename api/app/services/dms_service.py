@@ -908,21 +908,30 @@ def _is_platform_admin(user: dict[str, Any]) -> bool:
 
 async def get_governance_settings(db: AsyncSession) -> dict[str, Any]:
     """读取文控审批流程开关配置（历史作废强制锁死必须经部门主管审批）。"""
-    row = (
-        await db.execute(
-            text("SELECT * FROM dms_governance_settings WHERE id = 'default' LIMIT 1")
+    default_cfg: dict[str, Any] = {
+        "require_manager_for_publish": False,
+        "require_manager_for_upgrade": False,
+        "require_manager_for_to_ai": False,
+        "require_manager_for_obsolete": True,
+        "allow_self_approve": True,
+        "updated_by": None,
+        "updated_at": None,
+    }
+    try:
+        async with db.begin_nested():
+            row = (
+                await db.execute(
+                    text("SELECT * FROM dms_governance_settings WHERE id = 'default' LIMIT 1")
+                )
+            ).mappings().first()
+    except Exception:
+        logger.warning(
+            "读取 dms_governance_settings 失败（请确认已执行 alembic upgrade head 迁移 d4e5f6a7b8c0），已临时降级为默认配置",
+            exc_info=True,
         )
-    ).mappings().first()
+        return default_cfg
     if row is None:
-        return {
-            "require_manager_for_publish": False,
-            "require_manager_for_upgrade": False,
-            "require_manager_for_to_ai": False,
-            "require_manager_for_obsolete": True,
-            "allow_self_approve": True,
-            "updated_by": None,
-            "updated_at": None,
-        }
+        return default_cfg
     return {
         "require_manager_for_publish": bool(row["require_manager_for_publish"]),
         "require_manager_for_upgrade": bool(row["require_manager_for_upgrade"]),
