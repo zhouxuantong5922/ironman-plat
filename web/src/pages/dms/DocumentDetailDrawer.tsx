@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Copy,
+  CopyPlus,
   ExternalLink,
   FileUp,
   FolderOpen,
@@ -13,15 +14,20 @@ import {
   Link2,
   Loader2,
   ShieldCheck,
+  Sparkles,
   X,
 } from "lucide-react";
 import { useState } from "react";
 import {
   checkoutDmsDraftApi,
   createDmsShareLinkApi,
+  type DmsCodeSegment,
   type DmsDocumentItem,
   type DmsDraftCheckoutItem,
+  type DmsRootZone,
   fetchDmsDocumentDetail,
+  generateDmsDocCodesApi,
+  recodeDmsDocumentCopyApi,
   revokeDmsShareLinkApi,
 } from "../../api/dms";
 import { Badge } from "#components/ui/badge";
@@ -57,6 +63,16 @@ export function DocumentDetailDrawer({
   const [expiresDays, setExpiresDays] = useState("7");
   const [shareRemark, setShareRemark] = useState("");
   const [shareBusy, setShareBusy] = useState(false);
+
+  // 改编码另存新份（不覆盖原正式文档）
+  const [showRecodePanel, setShowRecodePanel] = useState(false);
+  const [recodeCode, setRecodeCode] = useState("");
+  const [recodeSegments, setRecodeSegments] = useState<readonly DmsCodeSegment[]>([]);
+  const [recodeFormula, setRecodeFormula] = useState("");
+  const [recodeTitle, setRecodeTitle] = useState("");
+  const [recodeReason, setRecodeReason] = useState("");
+  const [recodeBusy, setRecodeBusy] = useState(false);
+
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -130,6 +146,64 @@ export function DocumentDetailDrawer({
       await queryClient.invalidateQueries({ queryKey: ["dms"] });
     } finally {
       setShareBusy(false);
+    }
+  };
+
+  const handleGenerateRecode = async () => {
+    if (!doc) return;
+    setRecodeBusy(true);
+    setMsg(null);
+    try {
+      const res = await generateDmsDocCodesApi({
+        root_zone: doc.root_zone as DmsRootZone,
+        dept_name: doc.dept_name || undefined,
+        project_code: doc.project_code || undefined,
+        project_subdir: doc.project_subdir || undefined,
+        category: doc.project_subdir || undefined,
+        ai_category: doc.root_zone === "AI_知识语料库" ? doc.project_subdir || undefined : undefined,
+        count: 1,
+        exclude_codes: [doc.doc_code],
+      });
+      if (res.items[0]) {
+        setRecodeCode(res.items[0].doc_code);
+        setRecodeSegments(res.items[0].segments);
+        setRecodeFormula(res.formula);
+      }
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "自动生成新编码失败");
+    } finally {
+      setRecodeBusy(false);
+    }
+  };
+
+  const updateRecodeSegment = (idx: number, val: string) => {
+    const next = recodeSegments.map((s, i) =>
+      i === idx ? { ...s, value: val.toUpperCase().replace(/[^A-Z0-9-]/g, "") } : s,
+    );
+    setRecodeSegments(next);
+    setRecodeCode(next.map((s) => s.value).filter(Boolean).join("-"));
+  };
+
+  const handleSubmitRecodeCopy = async () => {
+    if (!doc || !recodeCode.trim() || !recodeReason.trim()) return;
+    setRecodeBusy(true);
+    setMsg(null);
+    try {
+      const req = await recodeDmsDocumentCopyApi(doc.id, {
+        new_doc_code: recodeCode.trim(),
+        new_title: recodeTitle.trim() || undefined,
+        change_reason: recodeReason.trim(),
+      });
+      setShowRecodePanel(false);
+      setRecodeReason("");
+      setMsg(
+        `已按新编码 ${req.doc_code} 另存新份并提交审批单 ${req.req_no}！原正式文档（${doc.doc_code}）完整保留，未被覆盖。`,
+      );
+      await queryClient.invalidateQueries({ queryKey: ["dms"] });
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "改编码另存新份失败");
+    } finally {
+      setRecodeBusy(false);
     }
   };
 
@@ -232,6 +306,21 @@ export function DocumentDetailDrawer({
                       <FileUp className="size-3.5" />
                       检出修订草稿 (升版)
                     </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const opening = !showRecodePanel;
+                        setShowRecodePanel(opening);
+                        if (opening && !recodeCode) {
+                          setRecodeTitle(doc.title);
+                          void handleGenerateRecode();
+                        }
+                      }}
+                    >
+                      <CopyPlus className="size-3.5" />
+                      改编码另存新份
+                    </Button>
                     {doc.root_zone !== "AI_知识语料库" && (
                       <Button
                         size="sm"
@@ -314,6 +403,88 @@ export function DocumentDetailDrawer({
                     >
                       {checkoutBusy && <Loader2 className="size-3 animate-spin" />}
                       立即拷贝新版草稿到我的 home
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* 改编码另存新份面板（不覆盖原正式文档） */}
+              {showRecodePanel && doc.status === "active" && (
+                <div className="space-y-2.5 rounded-xl border border-violet-300 bg-violet-50/50 p-3.5 dark:border-violet-800 dark:bg-violet-950/25">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-violet-900 dark:text-violet-200">
+                      修改编码 · 另存一份全新受控文档（原文档 {doc.doc_code} 保留不动，绝不覆盖）
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={recodeBusy}
+                      onClick={() => void handleGenerateRecode()}
+                    >
+                      <Sparkles className="size-3 text-amber-500" />
+                      自动生成新编码
+                    </Button>
+                  </div>
+                  {recodeFormula && (
+                    <div className="text-[11px] text-muted-foreground">
+                      编码规则：<code>{recodeFormula}</code>
+                    </div>
+                  )}
+                  {recodeSegments.length > 0 && (
+                    <div className="flex flex-wrap items-end gap-1.5">
+                      {recodeSegments.map((seg, idx) => (
+                        <label key={seg.key} className="space-y-0.5">
+                          <span className="block text-[10px] text-muted-foreground">
+                            {seg.label}
+                          </span>
+                          <Input
+                            className="h-7 w-24 font-mono text-xs"
+                            value={seg.value}
+                            onChange={(e) => updateRecodeSegment(idx, e.target.value)}
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-muted-foreground">最终新文档编码 *</span>
+                      <Input
+                        className="h-8 font-mono text-xs font-semibold"
+                        value={recodeCode}
+                        onChange={(e) => setRecodeCode(e.target.value.toUpperCase())}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-muted-foreground">新副本标题（可微调）</span>
+                      <Input
+                        className="h-8 text-xs"
+                        value={recodeTitle}
+                        onChange={(e) => setRecodeTitle(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <Input
+                    className="h-8 text-xs"
+                    placeholder="改编码另存说明 *（如：归口分类调整，另存新编码副本）"
+                    value={recodeReason}
+                    onChange={(e) => setRecodeReason(e.target.value)}
+                  />
+                  <div className="flex justify-end gap-2">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setShowRecodePanel(false)}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      size="xs"
+                      disabled={recodeBusy || !recodeCode.trim() || !recodeReason.trim()}
+                      onClick={() => void handleSubmitRecodeCopy()}
+                    >
+                      {recodeBusy && <Loader2 className="size-3 animate-spin" />}
+                      按新编码另存新份并送审
                     </Button>
                   </div>
                 </div>

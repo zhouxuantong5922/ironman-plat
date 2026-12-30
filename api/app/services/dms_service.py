@@ -98,6 +98,310 @@ AI_CATEGORIES: tuple[str, ...] = (
     "常见问题库",
 )
 
+_DOC_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-]{2,63}$")
+
+PUB_CATEGORY_CODES: dict[str, str] = {
+    "公司制度": "ZD",
+    "公文模板": "MB",
+    "正版软件白名单下载": "SW",
+}
+
+DEPT_SHORT_CODES: dict[str, str] = {
+    "工程技术中心": "ENG",
+    "研发中心": "RD",
+    "采购部": "PUR",
+    "质量管理部": "QA",
+    "生产车间": "MFG",
+    "营销部": "SAL",
+    "外贸部": "EXP",
+    "客服部": "CS",
+    "项目部": "PM",
+    "财务部": "FIN",
+    "行政人事部": "HR",
+    "数字化部": "IT",
+    "董事办": "BOD",
+    "总经办": "GM",
+}
+
+PROJ_SUBDIR_CODES: dict[str, str] = {
+    "正式发布图纸_PDF": "DWG",
+    "BOM与采购清单": "BOM",
+    "商务与合同": "CON",
+    "质量与现场交付": "QA",
+    "工程源图_CAD与SW": "SRC",
+}
+
+LIB_CATEGORY_CODES: dict[str, str] = {
+    "SolidWorks_Toolbox": "TBX",
+    "国标与外购件3D库": "STD",
+    "图框与标准模板": "TPL",
+}
+
+AI_CATEGORY_CODES: dict[str, str] = {
+    "国家与行业标准": "STD",
+    "脱敏标书与方案": "BID",
+    "3D装配SOP": "SOP",
+    "常见问题库": "FAQ",
+}
+
+
+def get_coding_rules_catalog() -> list[dict[str, Any]]:
+    """返回全域 6 大受控区的标准文控编码规范（供界面直观指引与自动编排）。"""
+    year = (utc_now_naive() + timedelta(hours=8)).strftime("%Y")
+    return [
+        {
+            "root_zone": "PUB_公司制度与公共区",
+            "label": "公司制度与公共区",
+            "formula": "TR-PUB-{分类码}-{YYYY}-{NNN}",
+            "example": f"TR-PUB-ZD-{year}-001",
+            "description": "企业前缀 TR - 公共区 PUB - 分类码(ZD制度/MB模板/SW软件) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(PUB_CATEGORY_CODES),
+        },
+        {
+            "root_zone": "DEPT_部门受控区",
+            "label": "部门受控区",
+            "formula": "TR-DEPT-{部门码}-{YYYY}-{NNN}",
+            "example": f"TR-DEPT-FIN-{year}-001",
+            "description": "企业前缀 TR - 部门区 DEPT - 部门缩写(ENG/RD/PUR/QA/FIN/HR/IT等) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(DEPT_SHORT_CODES),
+        },
+        {
+            "root_zone": "PROJ_项目交付主库",
+            "label": "项目交付主库",
+            "formula": "{项目号}-{子目录码}-{NNN}",
+            "example": "IMA202601-DWG-001",
+            "description": "ERP项目编号 - 分区码(DWG图纸/BOM清单/CON商务/QA质检) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": {k: v for k, v in PROJ_SUBDIR_CODES.items() if k != "工程源图_CAD与SW"},
+        },
+        {
+            "root_zone": "LIB_研发标准件与通用库",
+            "label": "研发标准件与通用库",
+            "formula": "TR-LIB-{分类码}-{NNN}",
+            "example": "TR-LIB-TPL-001",
+            "description": "企业前缀 TR - 标准库 LIB - 分类码(TBX/STD/TPL) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(LIB_CATEGORY_CODES),
+        },
+        {
+            "root_zone": "SUB_摩世勒独立区",
+            "label": "摩世勒独立区",
+            "formula": "MSL-{部门码}-{YYYY}-{NNN}",
+            "example": f"MSL-EXP-{year}-001",
+            "description": "子公司前缀 MSL - 子公司部门码(EXP外贸/ENG工程/FIN财务) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": {k: DEPT_SHORT_CODES[k] for k in SUB_DEPTS if k in DEPT_SHORT_CODES},
+        },
+        {
+            "root_zone": "AI_知识语料库",
+            "label": "AI 知识语料库",
+            "formula": "TR-AI-{分类码}-{YYYY}-{NNN}",
+            "example": f"TR-AI-BID-{year}-001",
+            "description": "企业前缀 TR - AI语料 AI - 分类码(STD国标/BID标书/SOP装配/FAQ问答) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(AI_CATEGORY_CODES),
+        },
+    ]
+
+
+def _dept_to_short_code(dept_name: str | None) -> str:
+    dn = (dept_name or "").strip()
+    if dn in DEPT_SHORT_CODES:
+        return DEPT_SHORT_CODES[dn]
+    for k, v in DEPT_SHORT_CODES.items():
+        if k in dn or dn in k:
+            return v
+    token = sanitize_account_token(chinese_name_to_pinyin_account(dn, fallback="GEN")).upper()
+    return (token[:4] if token else "GEN")
+
+
+def normalize_doc_code(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    return re.sub(r"[\s_]+", "-", raw.strip().upper()).strip("-")
+
+
+async def _ensure_doc_code_unique(
+    db: AsyncSession,
+    doc_code: str,
+    *,
+    exclude_doc_id: str | None = None,
+) -> None:
+    if not _DOC_CODE_RE.match(doc_code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"文档编码格式不合规（{doc_code}）：仅允许大写字母、数字与连字符 -，长度 3~64 位，如 TR-PUB-ZD-2026-001",
+        )
+    doc_hit = (
+        await db.execute(
+            text(
+                "SELECT id, title FROM dms_documents WHERE UPPER(doc_code) = :code"
+                + (" AND id <> :excl" if exclude_doc_id else "")
+                + " LIMIT 1"
+            ),
+            {"code": doc_code.upper(), **({"excl": exclude_doc_id} if exclude_doc_id else {})},
+        )
+    ).mappings().first()
+    if doc_hit:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"文档编码 {doc_code} 已被受控文档「{doc_hit['title']}」占用，请修改流水号或点击自动生成新编码",
+        )
+    req_hit = (
+        await db.execute(
+            text(
+                """
+                SELECT req_no, title FROM dms_change_requests
+                WHERE UPPER(COALESCE(doc_code, '')) = :code
+                  AND status IN ('pending_manager', 'pending_controller')
+                LIMIT 1
+                """
+            ),
+            {"code": doc_code.upper()},
+        )
+    ).mappings().first()
+    if req_hit:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"文档编码 {doc_code} 正在审批单 {req_hit['req_no']}（{req_hit['title']}）审核中，请换用下一个流水号",
+        )
+
+
+def _build_code_prefix_and_segments(
+    *,
+    root_zone: str,
+    dept_name: str | None,
+    project_code: str | None,
+    project_subdir: str | None,
+    category: str | None,
+    ai_category: str | None,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    year = (utc_now_naive() + timedelta(hours=8)).strftime("%Y")
+    rules_by_zone = {r["root_zone"]: r for r in get_coding_rules_catalog()}
+    rule = rules_by_zone.get(root_zone) or rules_by_zone["PUB_公司制度与公共区"]
+    eff_cat = (category or project_subdir or "").strip()
+
+    if root_zone == "PUB_公司制度与公共区":
+        cat_code = PUB_CATEGORY_CODES.get(eff_cat, "ZD")
+        segs = [
+            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-PUB", "editable": True},
+            {"key": "cat", "label": "分类码", "value": cat_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+    elif root_zone == "DEPT_部门受控区":
+        d_code = _dept_to_short_code(dept_name)
+        segs = [
+            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-DEPT", "editable": True},
+            {"key": "dept", "label": "部门码", "value": d_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+    elif root_zone == "PROJ_项目交付主库":
+        p_code = normalize_doc_code(project_code) or f"IMA{year}01"
+        sub_code = PROJ_SUBDIR_CODES.get(eff_cat or "正式发布图纸_PDF", "DWG")
+        segs = [
+            {"key": "project", "label": "项目编号", "value": p_code, "editable": True},
+            {"key": "sub", "label": "分区码", "value": sub_code, "editable": True},
+        ]
+    elif root_zone == "LIB_研发标准件与通用库":
+        l_code = LIB_CATEGORY_CODES.get(eff_cat, "TPL")
+        segs = [
+            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-LIB", "editable": True},
+            {"key": "cat", "label": "库分类码", "value": l_code, "editable": True},
+        ]
+    elif root_zone == "SUB_摩世勒独立区":
+        d_code = _dept_to_short_code(dept_name or "外贸部")
+        segs = [
+            {"key": "org_zone", "label": "子公司前缀", "value": "MSL", "editable": True},
+            {"key": "dept", "label": "部门码", "value": d_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+    else:
+        a_code = AI_CATEGORY_CODES.get((ai_category or eff_cat or "脱敏标书与方案").strip(), "BID")
+        segs = [
+            {"key": "org_zone", "label": "AI区前缀", "value": "TR-AI", "editable": True},
+            {"key": "cat", "label": "语料分类码", "value": a_code, "editable": True},
+            {"key": "year", "label": "年份", "value": year, "editable": True},
+        ]
+
+    prefix = "-".join(s["value"] for s in segs)
+    return prefix, segs, rule
+
+
+async def generate_next_doc_codes(
+    db: AsyncSession,
+    *,
+    root_zone: str,
+    dept_name: str | None = None,
+    project_code: str | None = None,
+    project_subdir: str | None = None,
+    category: str | None = None,
+    ai_category: str | None = None,
+    count: int = 1,
+    exclude_codes: list[str] | None = None,
+) -> dict[str, Any]:
+    """根据全域编码规则自动查询已用最大流水号并分配 N 个不冲突的标准编码（支持单文件与多文件逐一编排）。"""
+    prefix, base_segs, rule = _build_code_prefix_and_segments(
+        root_zone=root_zone,
+        dept_name=dept_name,
+        project_code=project_code,
+        project_subdir=project_subdir,
+        category=category,
+        ai_category=ai_category,
+    )
+    like_pat = f"{prefix.upper()}-%"
+    used_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT UPPER(doc_code) AS c FROM dms_documents WHERE UPPER(doc_code) LIKE :pat
+                UNION
+                SELECT UPPER(doc_code) AS c FROM dms_change_requests
+                WHERE doc_code IS NOT NULL AND UPPER(doc_code) LIKE :pat
+                  AND status IN ('pending_manager', 'pending_controller', 'executed')
+                """
+            ),
+            {"pat": like_pat},
+        )
+    ).scalars().all()
+
+    used_set = {str(c).upper() for c in used_rows if c}
+    for ex in exclude_codes or []:
+        norm_ex = normalize_doc_code(ex)
+        if norm_ex:
+            used_set.add(norm_ex.upper())
+
+    seq_re = re.compile(rf"^{re.escape(prefix.upper())}-(\d+)$")
+    max_seq = 0
+    for code in used_set:
+        m = seq_re.match(code)
+        if m:
+            max_seq = max(max_seq, int(m.group(1)))
+
+    items: list[dict[str, Any]] = []
+    next_seq = max_seq + 1
+    safe_count = max(1, min(50, int(count)))
+    while len(items) < safe_count:
+        seq_str = f"{next_seq:03d}"
+        cand = f"{prefix}-{seq_str}"
+        next_seq += 1
+        if cand.upper() in used_set:
+            continue
+        used_set.add(cand.upper())
+        items.append(
+            {
+                "doc_code": cand,
+                "segments": [
+                    *base_segs,
+                    {"key": "seq", "label": "流水号", "value": seq_str, "editable": True},
+                ],
+            }
+        )
+
+    return {
+        "root_zone": root_zone,
+        "formula": rule["formula"],
+        "example": rule["example"],
+        "description": rule["description"],
+        "prefix": prefix,
+        "items": items,
+    }
+
 
 def _zone_root_path(root_zone: str) -> str:
     """按 .env 全局配置解析各顶层共享目录真实路径（与群晖实际共享名解耦）。"""
@@ -189,6 +493,7 @@ def validate_transfer_and_build_paths(
     ai_category: str | None,
     current_version: str | None,
     version_bump: str,
+    doc_code: str | None = None,
     category: str | None = None,
     target_subpath: str | None = None,
     existing_formal_dir: str | None = None,
@@ -323,6 +628,19 @@ def validate_transfer_and_build_paths(
         formal_dir = "/" + existing_formal_dir.strip("/")
         rel_dir = formal_dir.lstrip("/")
 
+    norm_code = normalize_doc_code(doc_code)
+    if norm_code:
+        if not _DOC_CODE_RE.match(norm_code):
+            folder_issues.append(
+                f"文档编码「{norm_code}」格式不合规（仅允许大写字母、数字与连字符 -，如 TR-PUB-ZD-2026-001）"
+            )
+        elif not stem.upper().startswith(norm_code.upper()):
+            # 若原 stem 带项目号前缀且新编码已含项目号前缀，先去掉重复项目号避免双前缀
+            base_stem = stem
+            if p_code and base_stem.upper().startswith(f"{p_code.upper()}_") and norm_code.upper().startswith(p_code.upper()):
+                base_stem = base_stem[len(p_code) + 1 :]
+            stem = f"{norm_code}_{base_stem}"
+
     standardized_file_name = f"{stem}_{proposed_version}{ext}"
 
     # 文件名管理标准校验（针对用户从 home 选中的原文件名）
@@ -336,7 +654,11 @@ def validate_transfer_and_build_paths(
             naming_issues.append(f"文件名末尾缺少显性版本号（应以 _{proposed_version} 结尾，如 {standardized_file_name}）")
         elif not raw_stem.endswith(f"_{proposed_version}"):
             naming_issues.append(f"文件名版本号与本次目标版本不一致（应为 _{proposed_version}）")
-        if root_zone == "PROJ_项目交付主库" and p_code and not raw_stem.upper().startswith(p_code.upper()):
+        if norm_code and not raw_stem.upper().startswith(norm_code.upper()):
+            naming_issues.append(
+                f"源文件名未以本次受控编码 {norm_code}_ 开头（标准名：{standardized_file_name}；移交将另存编码副本，绝不覆盖您的原文件）"
+            )
+        elif root_zone == "PROJ_项目交付主库" and p_code and not raw_stem.upper().startswith(p_code.upper()):
             naming_issues.append(f"项目文档文件名应以项目编号 {p_code}_ 开头（标准名：{standardized_file_name}）")
 
     # 子公司（摩世勒独立区）独立待审与归档隔离，与母公司互不穿透（对齐手册 §2.2）
@@ -366,6 +688,7 @@ def validate_transfer_and_build_paths(
         target_nas_path = archive_nas_path
 
     return {
+        "doc_code": norm_code,
         "proposed_version": proposed_version,
         "standardized_file_name": standardized_file_name,
         "inbox_nas_path": inbox_nas_path,
@@ -438,6 +761,7 @@ def _serialize_request(r: Any) -> dict[str, Any]:
     return {
         "id": str(r["id"]),
         "req_no": str(r["req_no"]),
+        "doc_code": r.get("doc_code"),
         "action_type": str(r["action_type"]),
         "document_id": r["document_id"],
         "checkout_id": r.get("checkout_id"),
@@ -697,6 +1021,287 @@ async def browse_zone_folders(
         "synology_mode": eff_mode,
         "folders": folders,
     }
+
+
+async def create_coded_copy_in_home(
+    db: AsyncSession,
+    *,
+    source_nas_path: str,
+    doc_code: str,
+    title: str,
+    version: str = "V1.0",
+    user: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """在员工个人 /homes/<全拼>/已编码规范副本/ 下按新编码另存一份副本（绝不覆盖或修改用户原文件）。"""
+    nas_username = await resolve_user_nas_username(db, user)
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    my_home_prefix = f"{homes_root}/{nas_username}/"
+    src = source_nas_path.strip()
+    if not src.startswith(my_home_prefix) or ".." in src.split("/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"仅允许对自己个人 home 目录（{my_home_prefix}）下的文件生成规范编码副本",
+        )
+
+    norm_code = normalize_doc_code(doc_code)
+    if not norm_code:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文档编码不能为空")
+    await _ensure_doc_code_unique(db, norm_code)
+
+    src_name = Path(src).name
+    ext = Path(src_name).suffix.lower() or ".pdf"
+    clean_title = _TRAILING_VERSION_RE.sub("", _safe_segment(title, "受控文档")).strip("_- ") or "受控文档"
+    if clean_title.upper().startswith(f"{norm_code.upper()}_"):
+        clean_title = clean_title[len(norm_code) + 1 :]
+    ver_clean = (version or "V1.0").strip().upper()
+    if not ver_clean.startswith("V"):
+        ver_clean = f"V{ver_clean}"
+
+    copy_dir = f"{homes_root}/{nas_username}/已编码规范副本"
+    copy_file_name = f"{norm_code}_{clean_title}_{ver_clean}{ext}"
+    copy_nas_path = f"{copy_dir}/{copy_file_name}"
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    async with SynologyClient(mode=eff_mode) as syno:
+        finfo = await syno.get_file_info(path=src)
+        if finfo is None or finfo.get("isdir"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"源路径不存在或不是文件：{src}",
+            )
+        if eff_mode == "live":
+            existing_target = await syno.get_file_info(path=copy_nas_path)
+            if existing_target is not None:
+                ts_tag = (utc_now_naive() + timedelta(hours=8)).strftime("%H%M%S")
+                copy_file_name = f"{norm_code}_{clean_title}_{ver_clean}_副本{ts_tag}{ext}"
+                copy_nas_path = f"{copy_dir}/{copy_file_name}"
+        await syno.copy_file(
+            src_path=src,
+            dest_folder_path=copy_dir,
+            overwrite=False,
+        )
+        if src_name != copy_file_name:
+            await syno.rename_file(
+                path=f"{copy_dir}/{src_name}",
+                new_name=copy_file_name,
+            )
+
+    await _write_audit(
+        db,
+        action="create_coded_copy",
+        summary=f"按编码 {norm_code} 在个人 home 另存规范副本 {copy_nas_path}（原文件 {src} 保留不动）",
+        actor=user,
+        detail={"source": src, "copy": copy_nas_path, "doc_code": norm_code},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    return {
+        "source_nas_path": src,
+        "copy_nas_path": copy_nas_path,
+        "copy_file_name": copy_file_name,
+        "doc_code": norm_code,
+        "synology_open_url": build_synology_web_url(nas_path=copy_nas_path),
+        "source_preserved": True,
+        "message": f"已在您的 home 另存新编码副本：{copy_file_name}（原文件 {src_name} 完整保留，未被覆盖）。",
+    }
+
+
+async def recode_document_as_new_copy(
+    db: AsyncSession,
+    *,
+    doc_id: str,
+    new_doc_code: str,
+    new_title: str | None,
+    root_zone: str | None,
+    dept_name: str | None,
+    business_line: str | None,
+    project_code: str | None,
+    project_name: str | None,
+    project_subdir: str | None,
+    category: str | None,
+    target_subpath: str | None,
+    ai_category: str | None,
+    security_level: str | None,
+    change_reason: str,
+    manager_id: str | None,
+    controller_id: str | None,
+    applicant: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """对已发布受控文档修改编码：绝不覆盖原正式文档，由 NAS 内部拷贝生成全新编码的独立文档送审上架。"""
+    old_doc = (
+        await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+    ).mappings().first()
+    if old_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="源受控文档不存在")
+    if str(old_doc["status"]) != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅允许对现行有效正式文档另存新编码副本",
+        )
+
+    norm_code = normalize_doc_code(new_doc_code)
+    if not norm_code:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="新文档编码不能为空")
+    if norm_code.upper() == str(old_doc["doc_code"]).upper():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="新编码不能与原文档编码相同，请修改编码或点击自动生成新编码",
+        )
+    await _ensure_doc_code_unique(db, norm_code)
+
+    eff_zone = root_zone or str(old_doc["root_zone"])
+    eff_title = (new_title or "").strip() or str(old_doc["title"])
+    eff_dept = (dept_name or old_doc["dept_name"] or applicant.get("dept_name") or "通用部门").strip()
+    eff_bline = business_line or old_doc["business_line"]
+    eff_pcode = project_code if project_code is not None else old_doc["project_code"]
+    eff_pname = project_name if project_name is not None else old_doc["project_name"]
+    eff_subdir = (category or project_subdir or old_doc["project_subdir"] or "").strip() or None
+    eff_sec = security_level or str(old_doc["security_level"] or "internal")
+    orig_nas_path = str(old_doc["nas_path"])
+    orig_file_name = str(old_doc["file_name"])
+
+    now = utc_now_naive()
+    day_tag = (now + timedelta(hours=8)).strftime("%Y%m%d")
+    req_no = f"DMS-{day_tag}-{secrets.token_hex(3).upper()}"
+    req_id = f"dmsr-{uuid.uuid4().hex[:20]}"
+
+    check = validate_transfer_and_build_paths(
+        action_type="publish",
+        title=eff_title,
+        doc_code=norm_code,
+        root_zone=eff_zone,
+        dept_name=eff_dept,
+        business_line=eff_bline,
+        project_code=eff_pcode,
+        project_name=eff_pname,
+        project_subdir=eff_subdir,
+        category=category or (eff_subdir if eff_zone in ("PUB_公司制度与公共区", "LIB_研发标准件与通用库") else None),
+        target_subpath=target_subpath,
+        ai_category=ai_category or (eff_subdir if eff_zone == "AI_知识语料库" else None),
+        current_version=None,
+        version_bump="initial",
+        source_nas_path=orig_nas_path,
+        original_file_name=orig_file_name,
+        req_no=req_no,
+    )
+    if check["blocked_reason"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=check["blocked_reason"])
+    if not check["folder_valid"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="目标目录校验未通过：" + "；".join(check["folder_issues"]),
+        )
+
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    inbox_nas_path = check["inbox_nas_path"]
+    inbox_folder = str(Path(inbox_nas_path).parent)
+    inbox_target_name = Path(inbox_nas_path).name
+    async with SynologyClient(mode=eff_mode) as syno:
+        await syno.copy_file(
+            src_path=orig_nas_path,
+            dest_folder_path=inbox_folder,
+            overwrite=True,
+        )
+        if orig_file_name != inbox_target_name:
+            await syno.rename_file(
+                path=f"{inbox_folder.rstrip('/')}/{orig_file_name}",
+                new_name=inbox_target_name,
+            )
+
+    mgr_info = await _lookup_user_info(db, manager_id)
+    ctrl_info = await _lookup_user_info(db, controller_id)
+    full_reason = f"[由 {old_doc['doc_code']} 改编码另存新份，原文档保留] {change_reason.strip()}"
+    notify_receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[mgr_info["dingtalk_userid"]] if mgr_info["dingtalk_userid"] else [],
+        title=f"[文控待审] 改编码另存新份：{eff_title} ({norm_code})",
+        markdown_body=(
+            f"### 改编码另存新份待办（原文档 `{old_doc['doc_code']}` 保留不动）\n"
+            f"- **单号**：{req_no}\n"
+            f"- **新编码**：`{norm_code}`\n"
+            f"- **目标路径**：`{check['target_nas_path']}`\n"
+            f"- **说明**：{change_reason.strip()}\n"
+        ),
+        action_title="前往平台一键审批",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_change_requests (
+                id, req_no, doc_code, action_type, document_id, checkout_id, title, root_zone, dept_name,
+                business_line, project_code, project_name, project_subdir, ai_category, security_level,
+                current_version, proposed_version, version_bump, change_reason,
+                source_nas_path, original_file_name, standardized_file_name, file_size, mime_type,
+                inbox_nas_path, target_nas_path,
+                applicant_id, applicant_name,
+                manager_id, manager_name, manager_status,
+                controller_id, controller_name, controller_status,
+                dingtalk_notify_log, status, created_at, updated_at
+            ) VALUES (
+                :id, :req_no, :doc_code, 'publish', NULL, NULL, :title, :root_zone, :dept_name,
+                :business_line, :project_code, :project_name, :project_subdir, :ai_category, :security_level,
+                NULL, 'V1.0', 'initial', :change_reason,
+                :src_path, :orig_fn, :std_fn, :file_size, :mime_type,
+                :inbox_path, :target_path,
+                :app_id, :app_name,
+                :mgr_id, :mgr_name, 'pending',
+                :ctrl_id, :ctrl_name, 'pending',
+                CAST(:notify_log AS jsonb), 'pending_manager', :now, :now
+            )
+            """
+        ),
+        {
+            "id": req_id,
+            "req_no": req_no,
+            "doc_code": norm_code,
+            "title": eff_title,
+            "root_zone": eff_zone,
+            "dept_name": eff_dept,
+            "business_line": eff_bline,
+            "project_code": eff_pcode,
+            "project_name": eff_pname,
+            "project_subdir": eff_subdir,
+            "ai_category": ai_category,
+            "security_level": eff_sec,
+            "change_reason": full_reason,
+            "src_path": orig_nas_path,
+            "orig_fn": orig_file_name,
+            "std_fn": check["standardized_file_name"],
+            "file_size": int(old_doc["file_size"] or 0),
+            "mime_type": old_doc["mime_type"],
+            "inbox_path": inbox_nas_path,
+            "target_path": check["target_nas_path"],
+            "app_id": str(applicant.get("id") or "unknown"),
+            "app_name": str(applicant.get("name") or applicant.get("username") or "员工"),
+            "mgr_id": mgr_info["id"],
+            "mgr_name": mgr_info["name"],
+            "ctrl_id": ctrl_info["id"],
+            "ctrl_name": ctrl_info["name"],
+            "notify_log": json.dumps([notify_receipt], ensure_ascii=False),
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="recode_copy",
+        summary=f"基于 {old_doc['doc_code']} 另存新编码 {norm_code} 副本送审（{req_no}，原正式文档完整保留）",
+        actor=applicant,
+        document_id=doc_id,
+        request_id=req_id,
+        detail={"old_doc_code": old_doc["doc_code"], "new_doc_code": norm_code, "req_no": req_no},
+        client_ip=client_ip,
+    )
+    await db.commit()
+
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return _serialize_request(row)
 
 
 async def checkout_revision_draft(
@@ -1069,6 +1674,7 @@ async def get_dms_overview(
         "can_view_smb_source": can_view_smb,
         "zone_counts": zone_counts,
         "zones": zones_catalog,
+        "coding_rules": get_coding_rules_catalog(),
         "departments": departments,
         "reviewers": reviewers,
     }
@@ -1313,6 +1919,7 @@ async def submit_transfer_request(
     *,
     action_type: str,
     title: str,
+    doc_code: str | None = None,
     root_zone: str,
     dept_name: str | None,
     business_line: str | None,
@@ -1438,9 +2045,30 @@ async def submit_transfer_request(
         if existing_doc is not None and action_type in ("upgrade", "obsolete")
         else None
     )
+    explicit_doc_code = normalize_doc_code(doc_code)
+    if action_type in ("publish", "to_ai"):
+        if explicit_doc_code:
+            await _ensure_doc_code_unique(db, explicit_doc_code)
+            final_doc_code = explicit_doc_code
+        else:
+            gen = await generate_next_doc_codes(
+                db,
+                root_zone="AI_知识语料库" if action_type == "to_ai" else root_zone,
+                dept_name=eff_dept,
+                project_code=project_code,
+                project_subdir=eff_subdir,
+                category=category,
+                ai_category=ai_category,
+                count=1,
+            )
+            final_doc_code = str(gen["items"][0]["doc_code"])
+    else:
+        final_doc_code = str(existing_doc["doc_code"]) if existing_doc is not None else explicit_doc_code
+
     check = validate_transfer_and_build_paths(
         action_type=action_type,
         title=title,
+        doc_code=explicit_doc_code,
         root_zone=root_zone,
         dept_name=eff_dept,
         business_line=business_line,
@@ -1539,7 +2167,7 @@ async def submit_transfer_request(
         text(
             """
             INSERT INTO dms_change_requests (
-                id, req_no, action_type, document_id, checkout_id, title, root_zone, dept_name,
+                id, req_no, doc_code, action_type, document_id, checkout_id, title, root_zone, dept_name,
                 business_line, project_code, project_name, project_subdir, ai_category, security_level,
                 current_version, proposed_version, version_bump, change_reason,
                 source_nas_path, original_file_name, standardized_file_name, file_size, mime_type,
@@ -1549,7 +2177,7 @@ async def submit_transfer_request(
                 controller_id, controller_name, controller_status,
                 dingtalk_notify_log, status, created_at, updated_at
             ) VALUES (
-                :id, :req_no, :action_type, :document_id, :checkout_id, :title, :root_zone, :dept_name,
+                :id, :req_no, :doc_code, :action_type, :document_id, :checkout_id, :title, :root_zone, :dept_name,
                 :business_line, :project_code, :project_name, :project_subdir, :ai_category, :security_level,
                 :current_version, :proposed_version, :version_bump, :change_reason,
                 :src_path, :orig_fn, :std_fn, :file_size, :mime_type,
@@ -1564,6 +2192,7 @@ async def submit_transfer_request(
         {
             "id": req_id,
             "req_no": req_no,
+            "doc_code": final_doc_code,
             "action_type": action_type,
             "document_id": document_id,
             "checkout_id": checkout_id,
@@ -1927,7 +2556,7 @@ async def controller_decide_and_execute(
         doc_id = f"dmsd-{uuid.uuid4().hex[:20]}"
         p_code = str(row["project_code"] or "").strip()
         code_prefix = p_code or _safe_segment(row["root_zone"].split("_", 1)[0], "DOC")
-        doc_code = f"{code_prefix}-{secrets.token_hex(3).upper()}"
+        doc_code = normalize_doc_code(row.get("doc_code")) or f"{code_prefix}-{secrets.token_hex(3).upper()}"
         std_fn = str(row["standardized_file_name"] or row["original_file_name"] or f"{title}_V1.0.pdf")
         target_path = str(row["target_nas_path"])
         target_folder = str(Path(target_path).parent)
@@ -2177,7 +2806,7 @@ async def controller_decide_and_execute(
     elif action_type == "to_ai":
         # 移交 AI 知识语料库：NAS 内部 Copy（原正式区或个人 home 备份保留），在 AI_知识语料库 建立受控台账供 WeKnora 只读摄取
         ai_doc_id = f"dmsd-{uuid.uuid4().hex[:20]}"
-        ai_doc_code = f"AI-{secrets.token_hex(3).upper()}"
+        ai_doc_code = normalize_doc_code(row.get("doc_code")) or f"AI-{secrets.token_hex(3).upper()}"
         std_fn = str(row["standardized_file_name"] or row["original_file_name"] or f"{title}_V1.0.pdf")
         target_path = str(row["target_nas_path"])
         target_folder = str(Path(target_path).parent)

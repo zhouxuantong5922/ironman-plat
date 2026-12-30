@@ -16,6 +16,7 @@ import {
   FileUp,
   FolderKanban,
   FolderOpen,
+  Hash,
   History,
   Search,
   ShieldCheck,
@@ -41,6 +42,7 @@ import {
   managerDecideDmsRequestApi,
 } from "../../api/dms";
 import { useAuth } from "../../contexts/AuthContext";
+import { DmsProcessGuide } from "./DmsProcessGuide";
 import { DocumentDetailDrawer } from "./DocumentDetailDrawer";
 import { SubmitRequestWizardDialog } from "./SubmitRequestWizardDialog";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
@@ -85,6 +87,7 @@ export default function DmsWorkspacePage() {
       : "formal";
 
   const [showGuide, setShowGuide] = useState(true);
+  const [showCodingRules, setShowCodingRules] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [selectedZone, setSelectedZone] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
@@ -327,10 +330,18 @@ export default function DmsWorkspacePage() {
           <Button
             size="sm"
             variant="outline"
+            onClick={() => setShowCodingRules((v) => !v)}
+          >
+            <Hash className="size-3.5 text-sky-600" />
+            {showCodingRules ? "收起编码规范" : "编码规范速查"}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
             onClick={() => setShowGuide((v) => !v)}
           >
             <Sparkles className="size-3.5 text-amber-500" />
-            {showGuide ? "收起 30 秒口诀" : "30 秒图文口诀"}
+            {showGuide ? "收起操作流程图" : "展开操作流程图"}
             {showGuide ? (
               <ChevronUp className="size-3.5" />
             ) : (
@@ -355,43 +366,49 @@ export default function DmsWorkspacePage() {
         </div>
       </div>
 
-      {/* 30 秒图文新手口诀条 */}
+      {/* 全域 6 大受控区标准编码规范速查表 */}
+      {showCodingRules && (ov?.coding_rules ?? []).length > 0 && (
+        <Card size="sm" className="border-sky-200 bg-sky-50/40 dark:border-sky-900 dark:bg-sky-950/20">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-1.5 text-sm text-sky-900 dark:text-sky-200">
+              <Hash className="size-4" />
+              全公司受控文档标准编码规范（支持一键自动生成 + 逐一微调 + 另存新份绝不覆盖原文件）
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="grid gap-2 text-xs md:grid-cols-2 xl:grid-cols-3">
+            {(ov?.coding_rules ?? []).map((r) => (
+              <div key={r.root_zone} className="rounded-lg border bg-background p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">{r.label}</span>
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {r.example}
+                  </Badge>
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-primary">
+                  {r.formula}
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                  {r.description}
+                </p>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* 可视化交互式 4 场景操作流程图（一眼看懂要做什么，点按钮直接办） */}
       {showGuide && (
-        <div className="grid gap-3 text-xs md:grid-cols-3">
-          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 dark:border-amber-900 dark:bg-amber-950/20">
-            <div className="flex items-center gap-2 font-bold text-amber-900 dark:text-amber-200">
-              <span className="flex size-5 items-center justify-center rounded-full bg-amber-500 text-[11px] text-white">
-                1
-              </span>
-              上传/改稿/看图直走群晖
-            </div>
-            <p className="mt-1 leading-relaxed text-slate-700 dark:text-slate-300">
-              个人草稿放群晖 <code>/homes/您的全拼/</code>（或点上方一键跳群晖）；大文件流量不经平台，全速走内网 NAS。
-            </p>
-          </div>
-          <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 dark:border-sky-900 dark:bg-sky-950/20">
-            <div className="flex items-center gap-2 font-bold text-sky-900 dark:text-sky-200">
-              <span className="flex size-5 items-center justify-center rounded-full bg-sky-600 text-[11px] text-white">
-                2
-              </span>
-              发布/改版/转 AI/作废在平台移交
-            </div>
-            <p className="mt-1 leading-relaxed text-slate-700 dark:text-slate-300">
-              新发布选 <code>home</code> 文件校验移交（保留个人备份）；<strong>改版先点「检出修订草稿」</strong>让 NAS 把正式版拷到您 <code>home</code> 修改后再移交。
-            </p>
-          </div>
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 dark:border-emerald-900 dark:bg-emerald-950/20">
-            <div className="flex items-center gap-2 font-bold text-emerald-900 dark:text-emerald-200">
-              <span className="flex size-5 items-center justify-center rounded-full bg-emerald-600 text-[11px] text-white">
-                3
-              </span>
-              审批通过 NAS 自动上架与冷库封存
-            </div>
-            <p className="mt-1 leading-relaxed text-slate-700 dark:text-slate-300">
-              主管+文控核验通过后，由群晖 NAS 内部瞬间完成「旧版移冷库 + 新版上架正式区」，只移不删，永不断供。
-            </p>
-          </div>
-        </div>
+        <DmsProcessGuide
+          myNasUsername={ov?.my_nas_username || ""}
+          synologyHomeUrl={ov?.synology_home_url}
+          myCheckoutCount={myCheckouts.length}
+          pendingApprovalCount={pendingTotal}
+          onStartAction={(act) => openWizard(act)}
+          onOpenCodingRules={() => setShowCodingRules(true)}
+          onJumpTab={(t) =>
+            setSearchParams(t === "formal" ? {} : { tab: t }, { replace: true })
+          }
+        />
       )}
 
       {/* 我的待修订草稿条（从正式区检出到个人 home 的修订副本） */}
@@ -690,7 +707,10 @@ export default function DmsWorkspacePage() {
                         <div className="truncate text-sm font-semibold hover:text-primary">
                           {doc.title}
                         </div>
-                        <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-primary">
+                          {doc.doc_code}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-muted-foreground">
                           {doc.file_name}
                         </div>
                       </button>
@@ -1240,6 +1260,7 @@ export default function DmsWorkspacePage() {
         myCheckouts={myCheckouts}
         reviewers={ov?.reviewers ?? []}
         departments={ov?.departments ?? []}
+        codingRules={ov?.coding_rules ?? []}
         defaultDeptName={user?.dept_name}
         onClose={() => setWizardOpen(false)}
         onSubmitted={(msg) => {

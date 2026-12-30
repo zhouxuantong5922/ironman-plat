@@ -135,15 +135,30 @@ export function OidcAppsTab() {
   };
 
   const openSynologyPreset = () => {
-    const base = (ov?.synology_base_url || "http://192.168.60.205:5000").replace(
+    const rawBase = (ov?.synology_base_url || "http://192.168.60.205:5000").replace(
       /\/+$/,
       "",
+    );
+    let host = "192.168.60.205";
+    try {
+      host = new URL(rawBase).hostname || host;
+    } catch {
+      // fallback
+    }
+    const candidates = Array.from(
+      new Set([
+        `https://${host}:5001`,
+        `http://${host}:5000`,
+        rawBase,
+        `https://${host}:5001/webman/sso/SSOOauthCallback.cgi`,
+        `http://${host}:5000/webman/sso/SSOOauthCallback.cgi`,
+      ]),
     );
     setAppName("群晖 NAS (DSM 7.x)");
     setClientId("synology-nas");
     setAppCategory("nas");
     setStrategy("nas_username");
-    setRedirectUrisText(`${base}/webman/sso/SSOOauthCallback.cgi`);
+    setRedirectUrisText(candidates.join("\n"));
     setDescription("铁人消防群晖文控底座钉钉扫码单点登录（全拼账号直连）");
     setShowCreateForm(true);
     setFeedback(null);
@@ -446,7 +461,7 @@ export function OidcAppsTab() {
               <strong>② 打开群晖控制面板</strong>：进入 <code>域/LDAP › SSO 客户端 › OpenID Connect SSO 服务</code>，勾选启用。
             </div>
             <div>
-              <strong>③ 填入 4 项参数</strong>：已知 URL 填左侧 <code>Well-Known URL</code>；应用程序 ID/机密填入刚生成的值；<strong>用户名声明填 <code>preferred_username</code></strong>。
+              <strong>③ 逐项填入 DSM 设置</strong>：<strong>帐户类型选「本地」</strong>（不要选域/LDAP）；Well-known URL 填左侧地址；重定向 URI 填 <code>https://192.168.60.205:5001</code>（与下方白名单一致）；授权范围填 <code>openid profile email</code>；用户名声明填 <code>preferred_username</code>（或保持默认 <code>username</code>，后端已双兼容）。
             </div>
             <div>
               <strong>④ 账号自动匹配</strong>：点击下方「全拼账号同步」确保群晖存在同名全拼本地账号（如 <code>zhaoyinhong</code>），员工扫码秒登。

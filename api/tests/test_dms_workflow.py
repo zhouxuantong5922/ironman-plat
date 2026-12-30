@@ -687,3 +687,181 @@ async def test_dms_global_zones_public_dept_lib_and_subsidiary_isolation() -> No
                 )
             await db.commit()
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dms_standard_coding_auto_generate_home_copy_and_recode_non_destructive() -> None:
+    """验证标准编码规则、批量自动生成、逐一改码另存副本（不覆盖原稿）与已发布文档改编码另存新份（不覆盖原版）。"""
+    old_bypass = settings.AUTH_DEV_BYPASS
+    old_syno_mode = settings.SYNOLOGY_MODE
+    old_dt_mode = settings.DINGTALK_SYNC_MODE
+    created_doc_ids: list[str] = []
+    created_req_ids: list[str] = []
+
+    settings.AUTH_DEV_BYPASS = True
+    settings.SYNOLOGY_MODE = "mock"
+    settings.DINGTALK_SYNC_MODE = "mock"
+
+    try:
+        await main_engine.dispose()
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as ac:
+            # 1) 查询编码规则清单
+            rules_resp = await ac.get("/api/dms/coding-rules")
+            assert rules_resp.status_code == 200
+            rules = rules_resp.json()
+            assert len(rules) == 6
+            assert any(r["root_zone"] == "PUB_公司制度与公共区" and "TR-PUB-" in r["formula"] for r in rules)
+
+            # 2) 自动连续生成 2 个不冲突的部门编码（含可分段编辑明细）
+            gen_resp = await ac.post(
+                "/api/dms/generate-doc-code",
+                json={
+                    "root_zone": "DEPT_部门受控区",
+                    "dept_name": "财务部",
+                    "count": 2,
+                },
+            )
+            assert gen_resp.status_code == 200
+            gen_data = gen_resp.json()
+            assert len(gen_data["items"]) == 2
+            code_1 = gen_data["items"][0]["doc_code"]
+            code_2 = gen_data["items"][1]["doc_code"]
+            assert code_1.startswith("TR-DEPT-FIN-")
+            assert code_1 != code_2
+            assert len(gen_data["items"][0]["segments"]) == 4
+
+            # 3) 按新编码在个人 home 另存一份规范副本（原文件保留不动）
+            home_root = (await ac.get("/api/dms/home-files")).json()["home_root"]
+            copy_resp = await ac.post(
+                "/api/dms/home-files/create-coded-copy",
+                json={
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "doc_code": code_1,
+                    "title": "费用报销管理办法",
+                    "version": "V1.0",
+                },
+            )
+            assert copy_resp.status_code == 200
+            copy_body = copy_resp.json()
+            assert copy_body["source_preserved"] is True
+            assert f"{home_root}/已编码规范副本/" in copy_body["copy_nas_path"]
+            assert copy_body["copy_file_name"] == f"{code_1}_费用报销管理办法_V1.0.pdf"
+
+            # 4) 使用自定义编码提交发布 -> 审批通过后正式文档使用该精确编码且文件名以编码开头
+            pub_resp = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "费用报销管理办法",
+                    "doc_code": code_1,
+                    "root_zone": "DEPT_部门受控区",
+                    "dept_name": "财务部",
+                    "version_bump": "initial",
+                    "change_reason": "按标准编码首次发布",
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                },
+            )
+            assert pub_resp.status_code == 200
+            pub_req = pub_resp.json()
+            created_req_ids.append(pub_req["id"])
+            assert pub_req["doc_code"] == code_1
+            assert pub_req["standardized_file_name"] == f"{code_1}_费用报销管理办法_V1.0.pdf"
+
+            # 重复编码提交必须拦截 (409)
+            dup_resp = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "重复编码测试",
+                    "doc_code": code_1,
+                    "root_zone": "DEPT_部门受控区",
+                    "dept_name": "财务部",
+                    "change_reason": "重复编码拦截验证",
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                },
+            )
+            assert dup_resp.status_code == 409
+
+            assert (
+                await ac.post(
+                    f"/api/dms/requests/{pub_req['id']}/manager-decide",
+                    json={"decision": "approve"},
+                )
+            ).status_code == 200
+            exec_1 = await ac.post(
+                f"/api/dms/requests/{pub_req['id']}/controller-decide",
+                json={"decision": "approve", "naming_ok": True, "version_ok": True, "security_ok": True},
+            )
+            assert exec_1.status_code == 200
+            doc_id_1 = exec_1.json()["document_id"]
+            created_doc_ids.append(doc_id_1)
+
+            doc_1 = (await ac.get(f"/api/dms/documents/{doc_id_1}")).json()["document"]
+            assert doc_1["doc_code"] == code_1
+            assert doc_1["file_name"] == f"{code_1}_费用报销管理办法_V1.0.pdf"
+
+            # 5) 对已发布正式文档「改编码另存新份」：绝不覆盖原文档，而是生成独立新文档
+            recode_resp = await ac.post(
+                f"/api/dms/documents/{doc_id_1}/recode-copy",
+                json={
+                    "new_doc_code": code_2,
+                    "new_title": "费用报销管理办法_专项版",
+                    "change_reason": "调整编码另存独立版本，原文档保留",
+                },
+            )
+            assert recode_resp.status_code == 200
+            recode_req = recode_resp.json()
+            created_req_ids.append(recode_req["id"])
+            assert recode_req["doc_code"] == code_2
+            assert recode_req["standardized_file_name"] == f"{code_2}_费用报销管理办法_专项版_V1.0.pdf"
+
+            assert (
+                await ac.post(
+                    f"/api/dms/requests/{recode_req['id']}/manager-decide",
+                    json={"decision": "approve"},
+                )
+            ).status_code == 200
+            exec_2 = await ac.post(
+                f"/api/dms/requests/{recode_req['id']}/controller-decide",
+                json={"decision": "approve", "naming_ok": True, "version_ok": True, "security_ok": True},
+            )
+            assert exec_2.status_code == 200
+            doc_id_2 = exec_2.json()["document_id"]
+            assert doc_id_2 and doc_id_2 != doc_id_1
+            created_doc_ids.append(doc_id_2)
+
+            # 确认原文档依旧有效且编码/路径完全未被覆盖，新文档独立存在
+            orig_after = (await ac.get(f"/api/dms/documents/{doc_id_1}")).json()["document"]
+            new_after = (await ac.get(f"/api/dms/documents/{doc_id_2}")).json()["document"]
+            assert orig_after["status"] == "active"
+            assert orig_after["doc_code"] == code_1
+            assert new_after["status"] == "active"
+            assert new_after["doc_code"] == code_2
+    finally:
+        settings.AUTH_DEV_BYPASS = old_bypass
+        settings.SYNOLOGY_MODE = old_syno_mode
+        settings.DINGTALK_SYNC_MODE = old_dt_mode
+        async with MainSessionLocal() as db:
+            if created_doc_ids:
+                await db.execute(
+                    text("DELETE FROM dms_audit_logs WHERE document_id = ANY(:ids)"),
+                    {"ids": created_doc_ids},
+                )
+                await db.execute(
+                    text("DELETE FROM dms_documents WHERE id = ANY(:ids)"),
+                    {"ids": created_doc_ids},
+                )
+            if created_req_ids:
+                await db.execute(
+                    text("DELETE FROM dms_audit_logs WHERE request_id = ANY(:ids)"),
+                    {"ids": created_req_ids},
+                )
+                await db.execute(
+                    text("DELETE FROM dms_change_requests WHERE id = ANY(:ids)"),
+                    {"ids": created_req_ids},
+                )
+            await db.commit()
+        await main_engine.dispose()

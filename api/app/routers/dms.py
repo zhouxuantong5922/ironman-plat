@@ -16,15 +16,21 @@ from app.schemas.dms import (
     DmsChangeRequestItem,
     DmsChangeRequestListResponse,
     DmsCheckoutDraftRequest,
+    DmsCodingRuleItem,
+    DmsCreateCodedCopyRequest,
+    DmsCreateCodedCopyResponse,
     DmsDocumentDetailResponse,
     DmsDocumentItem,
     DmsDocumentListResponse,
     DmsDraftCheckoutItem,
     DmsDraftCheckoutListResponse,
+    DmsGenerateCodeRequest,
+    DmsGenerateCodeResponse,
     DmsHomeBrowseResponse,
     DmsOverviewResponse,
     DmsProjectListResponse,
     DmsProjectSummaryItem,
+    DmsRecodeCopyRequest,
     DmsShareLinkCreateRequest,
     DmsShareLinkItem,
     DmsTransferRequestCreate,
@@ -100,6 +106,101 @@ async def browse_zone_folders_endpoint(
     return DmsZoneBrowseResponse(**data)
 
 
+@router.get(
+    "/coding-rules",
+    response_model=list[DmsCodingRuleItem],
+    summary="获取全域 6 大受控区标准文档编码规范（规则公式、示例与分类/部门缩写表）",
+)
+async def list_coding_rules_endpoint(
+    _user: dict[str, Any] = Depends(get_current_user),
+) -> list[DmsCodingRuleItem]:
+    return [DmsCodingRuleItem(**r) for r in dms_service.get_coding_rules_catalog()]
+
+
+@router.post(
+    "/generate-doc-code",
+    response_model=DmsGenerateCodeResponse,
+    summary="按全域编码规则自动分配 1~50 个不冲突的标准文档编码（含可分段编辑明细）",
+)
+async def generate_doc_code_endpoint(
+    payload: DmsGenerateCodeRequest,
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsGenerateCodeResponse:
+    data = await dms_service.generate_next_doc_codes(
+        db,
+        root_zone=payload.root_zone,
+        dept_name=payload.dept_name,
+        project_code=payload.project_code,
+        project_subdir=payload.project_subdir,
+        category=payload.category,
+        ai_category=payload.ai_category,
+        count=payload.count,
+        exclude_codes=payload.exclude_codes,
+    )
+    return DmsGenerateCodeResponse(**data)
+
+
+@router.post(
+    "/home-files/create-coded-copy",
+    response_model=DmsCreateCodedCopyResponse,
+    summary="按新编码在员工个人 home/已编码规范副本/ 另存一份规范副本（绝不覆盖或修改用户原文件）",
+)
+async def create_coded_copy_endpoint(
+    payload: DmsCreateCodedCopyRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsCreateCodedCopyResponse:
+    data = await dms_service.create_coded_copy_in_home(
+        db,
+        source_nas_path=payload.source_nas_path,
+        doc_code=payload.doc_code,
+        title=payload.title,
+        version=payload.version,
+        user=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsCreateCodedCopyResponse(**data)
+
+
+@router.post(
+    "/documents/{doc_id}/recode-copy",
+    response_model=DmsChangeRequestItem,
+    summary="对已发布受控文档改编码另存新份送审（原正式文档 100% 保留不动，绝不覆盖）",
+)
+async def recode_document_copy_endpoint(
+    doc_id: str,
+    payload: DmsRecodeCopyRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsChangeRequestItem:
+    item = await dms_service.recode_document_as_new_copy(
+        db,
+        doc_id=doc_id,
+        new_doc_code=payload.new_doc_code,
+        new_title=payload.new_title,
+        root_zone=payload.root_zone,
+        dept_name=payload.dept_name,
+        business_line=payload.business_line,
+        project_code=payload.project_code,
+        project_name=payload.project_name,
+        project_subdir=payload.project_subdir,
+        category=payload.category,
+        target_subpath=payload.target_subpath,
+        ai_category=payload.ai_category,
+        security_level=payload.security_level,
+        change_reason=payload.change_reason,
+        manager_id=payload.manager_id,
+        controller_id=payload.controller_id,
+        applicant=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsChangeRequestItem(**item)
+
+
 @router.post(
     "/validate-transfer",
     response_model=DmsTransferValidateResponse,
@@ -112,6 +213,7 @@ async def validate_transfer_endpoint(
     res = dms_service.validate_transfer_and_build_paths(
         action_type=payload.action_type,
         title=payload.title,
+        doc_code=payload.doc_code,
         root_zone=payload.root_zone,
         dept_name=payload.dept_name,
         business_line=payload.business_line,
@@ -283,6 +385,7 @@ async def submit_dms_request_endpoint(
         db,
         action_type=payload.action_type,
         title=payload.title,
+        doc_code=payload.doc_code,
         root_zone=payload.root_zone,
         dept_name=payload.dept_name,
         business_line=payload.business_line,

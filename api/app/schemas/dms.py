@@ -64,9 +64,86 @@ class DmsZoneBrowseResponse(BaseModel):
     folders: list[DmsHomeFileItem]
 
 
+class DmsCodingRuleItem(BaseModel):
+    root_zone: str
+    label: str
+    formula: str
+    example: str
+    description: str
+    code_map: dict[str, str] = Field(default_factory=dict)
+
+
+class DmsCodeSegment(BaseModel):
+    key: str
+    label: str
+    value: str
+    editable: bool = True
+
+
+class DmsGenerateCodeRequest(BaseModel):
+    root_zone: DmsRootZone
+    dept_name: str | None = None
+    project_code: str | None = None
+    project_subdir: str | None = None
+    category: str | None = None
+    ai_category: str | None = None
+    count: int = Field(default=1, ge=1, le=50)
+    exclude_codes: list[str] = Field(default_factory=list)
+
+
+class DmsGeneratedCodeEntry(BaseModel):
+    doc_code: str
+    segments: list[DmsCodeSegment]
+
+
+class DmsGenerateCodeResponse(BaseModel):
+    root_zone: str
+    formula: str
+    example: str
+    description: str
+    prefix: str
+    items: list[DmsGeneratedCodeEntry]
+
+
+class DmsCreateCodedCopyRequest(BaseModel):
+    source_nas_path: str = Field(..., min_length=1)
+    doc_code: str = Field(..., min_length=3, max_length=64)
+    title: str = Field(..., min_length=1, max_length=255)
+    version: str = Field(default="V1.0", max_length=16)
+
+
+class DmsCreateCodedCopyResponse(BaseModel):
+    source_nas_path: str
+    copy_nas_path: str
+    copy_file_name: str
+    doc_code: str
+    synology_open_url: str
+    source_preserved: bool = True
+    message: str
+
+
+class DmsRecodeCopyRequest(BaseModel):
+    new_doc_code: str = Field(..., min_length=3, max_length=64)
+    new_title: str | None = Field(default=None, max_length=255)
+    root_zone: DmsRootZone | None = None
+    dept_name: str | None = None
+    business_line: str | None = None
+    project_code: str | None = None
+    project_name: str | None = None
+    project_subdir: str | None = None
+    category: str | None = None
+    target_subpath: str | None = None
+    ai_category: str | None = None
+    security_level: DmsSecurityLevel | None = None
+    change_reason: str = Field(..., min_length=1, max_length=500)
+    manager_id: str | None = None
+    controller_id: str | None = None
+
+
 class DmsTransferValidateRequest(BaseModel):
     action_type: DmsActionType
     title: str = Field(..., min_length=1, max_length=255)
+    doc_code: str | None = Field(default=None, max_length=64)
     root_zone: DmsRootZone
     dept_name: str | None = None
     business_line: str | None = None
@@ -89,6 +166,7 @@ class DmsTransferValidateRequest(BaseModel):
 
 
 class DmsTransferValidateResponse(BaseModel):
+    doc_code: str | None = None
     proposed_version: str
     standardized_file_name: str
     inbox_nas_path: str
@@ -134,6 +212,7 @@ class DmsDraftCheckoutListResponse(BaseModel):
 class DmsTransferRequestCreate(BaseModel):
     action_type: DmsActionType
     title: str = Field(default="", max_length=255)
+    doc_code: str | None = Field(default=None, max_length=64)
     root_zone: DmsRootZone = "PROJ_项目交付主库"
     dept_name: str | None = None
     business_line: str | None = None
@@ -252,6 +331,7 @@ class DmsDocumentDetailResponse(BaseModel):
 class DmsChangeRequestItem(BaseModel):
     id: str
     req_no: str
+    doc_code: str | None = None
     action_type: str
     document_id: str | None = None
     checkout_id: str | None = None
@@ -363,5 +443,6 @@ class DmsOverviewResponse(BaseModel):
     can_view_smb_source: bool
     zone_counts: dict[str, int]
     zones: list[DmsZoneCatalogItem] = Field(default_factory=list)
+    coding_rules: list[DmsCodingRuleItem] = Field(default_factory=list)
     departments: list[str] = Field(default_factory=list)
     reviewers: list[DmsReviewerOption]

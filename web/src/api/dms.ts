@@ -69,6 +69,64 @@ export interface DmsZoneBrowseResponse {
   readonly folders: readonly DmsHomeFileItem[];
 }
 
+export interface DmsCodingRuleItem {
+  readonly root_zone: DmsRootZone;
+  readonly label: string;
+  readonly formula: string;
+  readonly example: string;
+  readonly description: string;
+  readonly code_map: Readonly<Record<string, string>>;
+}
+
+export interface DmsCodeSegment {
+  readonly key: string;
+  readonly label: string;
+  readonly value: string;
+  readonly editable: boolean;
+}
+
+export interface DmsGeneratedCodeEntry {
+  readonly doc_code: string;
+  readonly segments: readonly DmsCodeSegment[];
+}
+
+export interface DmsGenerateCodeResponse {
+  readonly root_zone: string;
+  readonly formula: string;
+  readonly example: string;
+  readonly description: string;
+  readonly prefix: string;
+  readonly items: readonly DmsGeneratedCodeEntry[];
+}
+
+export interface DmsCreateCodedCopyResponse {
+  readonly source_nas_path: string;
+  readonly copy_nas_path: string;
+  readonly copy_file_name: string;
+  readonly doc_code: string;
+  readonly synology_open_url: string;
+  readonly source_preserved: boolean;
+  readonly message: string;
+}
+
+export interface DmsRecodeCopyPayload {
+  readonly new_doc_code: string;
+  readonly new_title?: string;
+  readonly root_zone?: DmsRootZone;
+  readonly dept_name?: string;
+  readonly business_line?: string;
+  readonly project_code?: string;
+  readonly project_name?: string;
+  readonly project_subdir?: string;
+  readonly category?: string;
+  readonly target_subpath?: string;
+  readonly ai_category?: string;
+  readonly security_level?: DmsSecurityLevel;
+  readonly change_reason: string;
+  readonly manager_id?: string;
+  readonly controller_id?: string;
+}
+
 export interface DmsReviewerOption {
   readonly id: string;
   readonly name: string;
@@ -94,6 +152,7 @@ export interface DmsOverviewResponse {
   readonly can_view_smb_source: boolean;
   readonly zone_counts: Readonly<Record<string, number>>;
   readonly zones: readonly DmsZoneCatalogItem[];
+  readonly coding_rules: readonly DmsCodingRuleItem[];
   readonly departments: readonly string[];
   readonly reviewers: readonly DmsReviewerOption[];
 }
@@ -118,6 +177,7 @@ export interface DmsHomeBrowseResponse {
 }
 
 export interface DmsTransferValidateResponse {
+  readonly doc_code: string | null;
   readonly proposed_version: string;
   readonly standardized_file_name: string;
   readonly inbox_nas_path: string;
@@ -241,6 +301,7 @@ export interface DmsDocumentDetailResponse {
 export interface DmsChangeRequestItem {
   readonly id: string;
   readonly req_no: string;
+  readonly doc_code: string | null;
   readonly action_type: DmsActionType | string;
   readonly document_id: string | null;
   readonly checkout_id: string | null;
@@ -304,6 +365,7 @@ export interface DmsProjectSummaryItem {
 export interface DmsTransferRequestCreatePayload {
   readonly action_type: DmsActionType;
   readonly title?: string;
+  readonly doc_code?: string;
   readonly root_zone?: DmsRootZone;
   readonly dept_name?: string;
   readonly business_line?: string;
@@ -370,9 +432,51 @@ export const fetchDmsZoneFolders = (rootZone: DmsRootZone, subpath?: string) => 
   );
 };
 
+export const generateDmsDocCodesApi = (payload: {
+  readonly root_zone: DmsRootZone;
+  readonly dept_name?: string;
+  readonly project_code?: string;
+  readonly project_subdir?: string;
+  readonly category?: string;
+  readonly ai_category?: string;
+  readonly count?: number;
+  readonly exclude_codes?: readonly string[];
+}) =>
+  dmsFetchJson<DmsGenerateCodeResponse>("/api/dms/generate-doc-code", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const createDmsCodedCopyApi = (payload: {
+  readonly source_nas_path: string;
+  readonly doc_code: string;
+  readonly title: string;
+  readonly version?: string;
+}) =>
+  dmsFetchJson<DmsCreateCodedCopyResponse>(
+    "/api/dms/home-files/create-coded-copy",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+
+export const recodeDmsDocumentCopyApi = (
+  docId: string,
+  payload: DmsRecodeCopyPayload,
+) =>
+  dmsFetchJson<DmsChangeRequestItem>(
+    `/api/dms/documents/${encodeURIComponent(docId)}/recode-copy`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+
 export const validateDmsTransferApi = (payload: {
   readonly action_type: DmsActionType;
   readonly title: string;
+  readonly doc_code?: string;
   readonly root_zone: DmsRootZone;
   readonly dept_name?: string;
   readonly business_line?: string;
