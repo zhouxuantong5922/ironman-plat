@@ -15,8 +15,12 @@ import {
   Folder,
   Hash,
   Loader2,
+  Lock,
   RefreshCw,
+  Search,
+  Settings2,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -36,6 +40,8 @@ import {
   type DmsCodingRuleItem,
   type DmsDocumentItem,
   type DmsDraftCheckoutItem,
+  type DmsEncryptionInspectItem,
+  type DmsGovernanceSettingsItem,
   type DmsReviewerOption,
   type DmsRootZone,
   type DmsSecurityLevel,
@@ -44,6 +50,7 @@ import {
   fetchDmsHomeFiles,
   fetchDmsZoneFolders,
   generateDmsDocCodesApi,
+  inspectDmsEncryptionApi,
   submitDmsTransferRequestApi,
   validateDmsTransferApi,
 } from "../../api/dms";
@@ -60,7 +67,11 @@ interface SubmitRequestWizardDialogProps {
   readonly initialCheckout?: DmsDraftCheckoutItem | null;
   readonly activeDocuments: readonly DmsDocumentItem[];
   readonly myCheckouts: readonly DmsDraftCheckoutItem[];
-  readonly reviewers: readonly DmsReviewerOption[];
+  readonly controllers: readonly DmsReviewerOption[];
+  readonly managers: readonly DmsReviewerOption[];
+  readonly governance?: DmsGovernanceSettingsItem;
+  readonly isAdmin?: boolean;
+  readonly onOpenGovernance?: () => void;
   readonly departments?: readonly string[];
   readonly codingRules?: readonly DmsCodingRuleItem[];
   readonly defaultDeptName?: string | null;
@@ -117,6 +128,210 @@ function buildCodedPreviewName(row: SelectedHomeFileRow): string {
   return `${stem}_V1.0${ext}`;
 }
 
+function SearchableReviewerPicker({
+  label,
+  emptyRoleHint,
+  value,
+  reviewers,
+  preferredDept,
+  badgeText,
+  disabled = false,
+  disabledHint,
+  isAdmin = false,
+  onOpenGovernance,
+  onChange,
+}: {
+  readonly label: string;
+  readonly emptyRoleHint: string;
+  readonly value: string;
+  readonly reviewers: readonly DmsReviewerOption[];
+  readonly preferredDept?: string | null;
+  readonly badgeText?: string;
+  readonly disabled?: boolean;
+  readonly disabledHint?: string;
+  readonly isAdmin?: boolean;
+  readonly onOpenGovernance?: () => void;
+  readonly onChange: (nextId: string) => void;
+}) {
+  const [kw, setKw] = useState("");
+  const selected = reviewers.find((r) => r.id === value) ?? null;
+
+  const filtered = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    const pref = (preferredDept || "").trim();
+    const matched = reviewers.filter((r) => {
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        (r.dept_name || "").toLowerCase().includes(q) ||
+        (r.title || "").toLowerCase().includes(q)
+      );
+    });
+    if (!pref) return matched;
+    return [...matched].sort((a, b) => {
+      const aMatch = (a.dept_name || "").includes(pref) ? 0 : 1;
+      const bMatch = (b.dept_name || "").includes(pref) ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return a.name.localeCompare(b.name, "zh-CN");
+    });
+  }, [reviewers, kw, preferredDept]);
+
+  if (disabled) {
+    return (
+      <div className="space-y-2 rounded-xl border border-dashed bg-muted/35 p-3 opacity-75">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <span className="font-medium text-muted-foreground">{label}</span>
+          <Badge variant="outline" className="text-[10px] text-muted-foreground">
+            默认关闭（文控直审）
+          </Badge>
+        </div>
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          {disabledHint ||
+            "当前流程已精简为由归口文控专员直接审批，无需部门主管介入，提升小企业响应速度；管理员可随时按需开启。"}
+        </p>
+        {isAdmin && onOpenGovernance && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={onOpenGovernance}
+          >
+            <Settings2 className="size-3" />
+            管理员按需开启主管审批
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1.5 rounded-xl border bg-muted/10 p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-medium text-foreground">{label} *</span>
+          {badgeText && (
+            <Badge
+              variant="outline"
+              className="border-amber-400 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+            >
+              {badgeText}
+            </Badge>
+          )}
+        </div>
+        {selected ? (
+          <Badge variant="default" className="gap-1 font-normal text-[10px]">
+            <span>
+              已选：{selected.name}
+              {selected.dept_name ? ` · ${selected.dept_name}` : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => onChange("")}
+              className="ml-0.5 rounded-full hover:bg-white/20"
+              title="清除选择"
+            >
+              <X className="size-3" />
+            </button>
+          </Badge>
+        ) : (
+          <span className="text-[10px] font-medium text-rose-600">必须指定具体人员</span>
+        )}
+      </div>
+
+      {reviewers.length === 0 ? (
+        <div className="space-y-2 rounded-lg border border-dashed border-amber-400 bg-amber-50/60 p-3 text-center text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+          <div>{emptyRoleHint}</div>
+          {isAdmin && onOpenGovernance && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={onOpenGovernance}
+            >
+              <Settings2 className="size-3" />
+              立即前往「文控治理与人员设置」勾选角色
+            </Button>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2 top-2 size-3.5 text-muted-foreground" />
+            <Input
+              className="h-7.5 pl-7 pr-7 text-xs"
+              placeholder={`输入姓名 / 部门 / 职位筛选（共 ${reviewers.length} 位专职人员）...`}
+              value={kw}
+              onChange={(e) => setKw(e.target.value)}
+            />
+            {kw && (
+              <button
+                type="button"
+                onClick={() => setKw("")}
+                className="absolute right-2 top-2 text-muted-foreground hover:text-foreground"
+                title="清空搜索"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="max-h-44 divide-y overflow-y-auto rounded-lg border bg-background">
+            {filtered.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[11px] text-muted-foreground">
+                未找到匹配「{kw}」的人员
+              </div>
+            ) : (
+              filtered.map((r) => {
+                const isPicked = r.id === value;
+                const isSameDept = Boolean(
+                  preferredDept && (r.dept_name || "").includes(preferredDept),
+                );
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => onChange(r.id)}
+                    className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs ${
+                      isPicked
+                        ? "bg-primary/10 font-semibold text-primary"
+                        : "hover:bg-muted/30"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate font-medium">{r.name}</span>
+                      {r.dept_name && (
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          · {r.dept_name}
+                        </span>
+                      )}
+                      {r.title && (
+                        <span className="hidden truncate text-[10px] text-muted-foreground sm:inline">
+                          ({r.title})
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {isSameDept && (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-300 px-1 py-0 text-[9px] text-emerald-700 dark:border-emerald-800 dark:text-emerald-300"
+                        >
+                          本部门
+                        </Badge>
+                      )}
+                      {isPicked && <CheckCircle2 className="size-3.5 text-primary" />}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function SubmitRequestWizardDialog({
   open,
   initialAction = "publish",
@@ -125,7 +340,11 @@ export function SubmitRequestWizardDialog({
   initialCheckout = null,
   activeDocuments,
   myCheckouts,
-  reviewers,
+  controllers,
+  managers,
+  governance,
+  isAdmin = false,
+  onOpenGovernance,
   departments = [],
   codingRules = [],
   defaultDeptName,
@@ -170,6 +389,12 @@ export function SubmitRequestWizardDialog({
   const [controllerId, setControllerId] = useState("");
   const [validation, setValidation] =
     useState<DmsTransferValidateResponse | null>(null);
+  const [encryptionMap, setEncryptionMap] = useState<
+    Readonly<Record<string, DmsEncryptionInspectItem>>
+  >({});
+  const [encryptionBlockOnDetect, setEncryptionBlockOnDetect] = useState(true);
+  const [encryptionChecking, setEncryptionChecking] = useState(false);
+  const [encryptionRecheckNonce, setEncryptionRecheckNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -494,6 +719,54 @@ export function SubmitRequestWizardDialog({
     aiCategory,
   ]);
 
+  const selectedPathsKey = useMemo(
+    () => selectedFiles.map((f) => f.sourcePath).join("|"),
+    [selectedFiles],
+  );
+
+  // 提交移交前 512B 绿盾透明加密文件头自动快检（仅读前 512 字节，零流量）
+  useEffect(() => {
+    if (!open || !isHomePickerMode) {
+      setEncryptionMap({});
+      setEncryptionChecking(false);
+      return;
+    }
+    const paths = selectedPathsKey ? selectedPathsKey.split("|").filter(Boolean) : [];
+    if (paths.length === 0) {
+      setEncryptionMap({});
+      setEncryptionChecking(false);
+      return;
+    }
+    let cancelled = false;
+    setEncryptionChecking(true);
+    void inspectDmsEncryptionApi(paths)
+      .then((res) => {
+        if (cancelled) return;
+        const next: Record<string, DmsEncryptionInspectItem> = {};
+        for (const it of res.items) {
+          next[it.path] = it;
+        }
+        setEncryptionMap(next);
+        setEncryptionBlockOnDetect(res.block_on_detect);
+      })
+      .catch(() => {
+        if (!cancelled) setEncryptionMap({});
+      })
+      .finally(() => {
+        if (!cancelled) setEncryptionChecking(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isHomePickerMode, selectedPathsKey, encryptionRecheckNonce]);
+
+  const blockedEncryptedFiles = useMemo(() => {
+    if (!isHomePickerMode || !encryptionBlockOnDetect) return [];
+    return selectedFiles
+      .map((f) => encryptionMap[f.sourcePath])
+      .filter((it): it is DmsEncryptionInspectItem => Boolean(it?.encrypted));
+  }, [isHomePickerMode, encryptionBlockOnDetect, selectedFiles, encryptionMap]);
+
   if (!open) return null;
 
   const filteredActiveDocs = activeDocuments.filter((d) => {
@@ -715,10 +988,13 @@ export function SubmitRequestWizardDialog({
   const homeRowsValid =
     selectedFiles.length > 0 &&
     selectedFiles.every((f) => Boolean(f.title.trim()) && Boolean(f.docCode.trim())) &&
-    duplicateCodes.length === 0;
+    duplicateCodes.length === 0 &&
+    blockedEncryptedFiles.length === 0 &&
+    !encryptionChecking;
 
   const canGoStep3 =
     !validation?.blocked_reason &&
+    !validation?.encryption_blocked &&
     (validation ? validation.folder_valid : true) &&
     Boolean(changeReason.trim()) &&
     (isHomePickerMode
@@ -728,8 +1004,19 @@ export function SubmitRequestWizardDialog({
           (actionType === "to_ai" && aiSourceMode === "formal" && Boolean(selectedDoc)) ||
           Boolean(selectedCheckout?.draft_nas_path)));
 
+  const needsManager =
+    actionType === "obsolete" ||
+    (actionType === "publish" && Boolean(governance?.require_manager_for_publish)) ||
+    (actionType === "upgrade" && Boolean(governance?.require_manager_for_upgrade)) ||
+    (actionType === "to_ai" && Boolean(governance?.require_manager_for_to_ai));
+
+  const canSubmitStep3 =
+    canGoStep3 &&
+    Boolean(controllerId) &&
+    (!needsManager || Boolean(managerId));
+
   const handleSubmit = async () => {
-    if (!canGoStep3 || submitting) return;
+    if (!canSubmitStep3 || submitting) return;
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -753,7 +1040,10 @@ export function SubmitRequestWizardDialog({
 
       if (isHomePickerMode) {
         const reqNos: string[] = [];
-        for (const row of selectedFiles) {
+        const totalFiles = selectedFiles.length;
+        for (let idx = 0; idx < totalFiles; idx += 1) {
+          const row = selectedFiles[idx];
+          const isLastInBatch = idx === totalFiles - 1;
           const created = await submitDmsTransferRequestApi({
             action_type: actionType,
             title: row.title.trim(),
@@ -788,11 +1078,14 @@ export function SubmitRequestWizardDialog({
             auto_rename_to_standard: true,
             manager_id: managerId || undefined,
             controller_id: controllerId || undefined,
+            // 批量提交合并为 1 条钉钉个人工作通知，节省付费 API 额度且防刷屏
+            suppress_notify: totalFiles > 1 && !isLastInBatch,
+            batch_total: totalFiles > 1 && isLastInBatch ? totalFiles : undefined,
           });
           reqNos.push(`${created.req_no} (${created.doc_code || row.docCode})`);
         }
         onSubmitted(
-          `已提交 ${reqNos.length} 份 NAS 移交审核单：${reqNos.join("、")}（均已按新编码另存副本进入待审箱，您的 home 原文件 100% 保留未被覆盖）！`,
+          `已提交 ${reqNos.length} 份 NAS 移交审核单：${reqNos.join("、")}（均已按新编码另存副本进入待审箱，您的 home 原文件 100% 保留未被覆盖，已合并推送 1 条钉钉个人工作通知）！`,
         );
         onClose();
         return;
@@ -837,7 +1130,7 @@ export function SubmitRequestWizardDialog({
         controller_id: controllerId || undefined,
       });
       onSubmitted(
-        `已提交 NAS 移交审核单 ${created.req_no}（编码 ${created.doc_code || "已自动分配"}，原文件完整保留），已推送钉钉工作通知给主管！`,
+        `已提交 NAS 移交审核单 ${created.req_no}（编码 ${created.doc_code || "已自动分配"}，原文件完整保留），已推送钉钉个人工作通知给审批人！`,
       );
       onClose();
     } catch (err) {
@@ -1660,21 +1953,52 @@ export function SubmitRequestWizardDialog({
                         核对或逐一修改编码（共 {selectedFiles.length} 份 · 均另存规范副本，绝不覆盖您的 home 原文件）
                       </span>
                     </div>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={generatingCodes}
-                      onClick={() => void regenerateAllCodes()}
-                    >
-                      {generatingCodes ? (
-                        <Loader2 className="size-3 animate-spin" />
-                      ) : (
-                        <Sparkles className="size-3 text-amber-500" />
-                      )}
-                      一键按当前目标目录重算全部编码
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={encryptionChecking}
+                        onClick={() => setEncryptionRecheckNonce((n) => n + 1)}
+                        title="仅读取文件前 512 字节复检是否已解密（零流量）"
+                      >
+                        {encryptionChecking ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="size-3 text-emerald-600" />
+                        )}
+                        重新检测绿盾加密
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={generatingCodes}
+                        onClick={() => void regenerateAllCodes()}
+                      >
+                        {generatingCodes ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="size-3 text-amber-500" />
+                        )}
+                        一键按当前目标目录重算全部编码
+                      </Button>
+                    </div>
                   </div>
+
+                  {blockedEncryptedFiles.length > 0 && (
+                    <div className="space-y-1 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-rose-800 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200">
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <ShieldAlert className="size-4 shrink-0 text-rose-600" />
+                        <span>
+                          已拦截 {blockedEncryptedFiles.length} 份疑似天锐/新锐绿盾加密文件，禁止移交待审！
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed">
+                        请先在本地电脑绿盾客户端右键解密后，重新上传替换群晖 home 中的对应文件，再点击上方「重新检测绿盾加密」放行。
+                      </p>
+                    </div>
+                  )}
 
                   {duplicateCodes.length > 0 && (
                     <div className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-rose-700 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-200">
@@ -1683,19 +2007,45 @@ export function SubmitRequestWizardDialog({
                   )}
 
                   <div className="space-y-2">
-                    {selectedFiles.map((row, idx) => (
+                    {selectedFiles.map((row, idx) => {
+                      const encInfo = encryptionMap[row.sourcePath];
+                      const isRowEncrypted = Boolean(encInfo?.encrypted);
+                      return (
                       <div
                         key={row.sourcePath}
-                        className="space-y-2 rounded-lg border bg-background p-2.5"
+                        className={`space-y-2 rounded-lg border bg-background p-2.5 ${
+                          isRowEncrypted
+                            ? "border-rose-400 bg-rose-50/30 dark:border-rose-800 dark:bg-rose-950/20"
+                            : ""
+                        }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             <Badge variant="secondary" className="font-mono text-[10px]">
                               #{idx + 1}
                             </Badge>
                             <span className="truncate font-mono text-[11px] text-muted-foreground">
                               原文件：{row.fileName}
                             </span>
+                            {encryptionChecking && !encInfo ? (
+                              <Badge variant="outline" className="gap-1 text-[10px]">
+                                <Loader2 className="size-2.5 animate-spin" />
+                                512B 加密检测中
+                              </Badge>
+                            ) : isRowEncrypted ? (
+                              <Badge variant="destructive" className="gap-1 text-[10px]">
+                                <ShieldAlert className="size-2.5" />
+                                疑似绿盾加密（已拦截）
+                              </Badge>
+                            ) : encInfo?.status === "plaintext" ? (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-emerald-300 bg-emerald-50 text-[10px] text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
+                              >
+                                <ShieldCheck className="size-2.5" />
+                                明文已通过
+                              </Badge>
+                            ) : null}
                             <Badge
                               variant="outline"
                               className="border-emerald-300 text-[10px] text-emerald-700 dark:border-emerald-800 dark:text-emerald-300"
@@ -1725,6 +2075,7 @@ export function SubmitRequestWizardDialog({
                               variant="outline"
                               disabled={
                                 row.copyBusy ||
+                                isRowEncrypted ||
                                 !row.docCode.trim() ||
                                 !row.title.trim()
                               }
@@ -1826,8 +2177,16 @@ export function SubmitRequestWizardDialog({
                             <span className="text-rose-600">{row.copyError}</span>
                           )}
                         </div>
+
+                        {isRowEncrypted && encInfo && (
+                          <div className="rounded-md border border-rose-300 bg-rose-50/90 px-2.5 py-1.5 text-[11px] leading-relaxed text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+                            <span className="font-semibold">解密提示：</span>
+                            {encInfo.message}
+                          </div>
+                        )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1894,12 +2253,27 @@ export function SubmitRequestWizardDialog({
                     ① NAS 内部按编码 Copy → INBOX（home 原文件不动）
                   </Badge>
                   <ArrowRight className="size-3.5 text-muted-foreground" />
-                  <Badge variant="outline">② 主管审批（钉钉直达卡片）</Badge>
-                  <ArrowRight className="size-3.5 text-muted-foreground" />
-                  <Badge variant="outline">③ 文控三项核验</Badge>
+                  {needsManager ? (
+                    <>
+                      <Badge className="bg-amber-600 text-white">
+                        ② 部门主管审批（{actionType === "obsolete" ? "废弃必审" : "已开启"}）
+                      </Badge>
+                      <ArrowRight className="size-3.5 text-muted-foreground" />
+                    </>
+                  ) : (
+                    <>
+                      <Badge variant="outline" className="text-muted-foreground line-through">
+                        部门主管免审（默认关闭）
+                      </Badge>
+                      <ArrowRight className="size-3.5 text-muted-foreground" />
+                    </>
+                  )}
+                  <Badge variant="outline">
+                    {needsManager ? "③" : "②"} 归口文控专员核验（仅指派本人可审 · 可转委派）
+                  </Badge>
                   <ArrowRight className="size-3.5 text-muted-foreground" />
                   <Badge className="bg-emerald-600 text-white">
-                    ④ NAS 内部原子上架 / 冷库封存 / 移交 AI
+                    {needsManager ? "④" : "③"} NAS 内部原子上架 / 冷库封存 / 移交 AI
                   </Badge>
                 </div>
                 {isHomePickerMode && selectedFiles.length > 0 && (
@@ -1918,39 +2292,51 @@ export function SubmitRequestWizardDialog({
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="space-y-1">
-                  <span className="font-medium">审核部门主管（推钉钉待办）</span>
-                  <select
-                    className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
-                    value={managerId}
-                    onChange={(e) => setManagerId(e.target.value)}
-                  >
-                    <option value="">不限定（部门主管/管理员均可审核）</option>
-                    {reviewers.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name}
-                        {r.dept_name ? ` · ${r.dept_name}` : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="font-medium">归口文控专员（三项核验执行）</span>
-                  <select
-                    className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
-                    value={controllerId}
-                    onChange={(e) => setControllerId(e.target.value)}
-                  >
-                    <option value="">不限定（本部门文控/管理员均可处理）</option>
-                    {reviewers.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name}
-                        {r.dept_name ? ` · ${r.dept_name}` : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <SearchableReviewerPicker
+                  label="归口文控专员（三项核验执行）"
+                  emptyRoleHint="系统尚未指定「文控专员 (dms_controller)」人员，请联系管理员先授权。"
+                  badgeText="仅文控角色可选 · 必选"
+                  value={controllerId}
+                  reviewers={controllers}
+                  preferredDept={
+                    effZone === "SUB_摩世勒独立区" ? subDeptName : deptName
+                  }
+                  isAdmin={isAdmin}
+                  onOpenGovernance={onOpenGovernance}
+                  onChange={setControllerId}
+                />
+                <SearchableReviewerPicker
+                  label={
+                    actionType === "obsolete"
+                      ? "审核部门主管（废弃强制必审）"
+                      : "审核部门主管（推钉钉待办）"
+                  }
+                  emptyRoleHint="系统尚未指定「部门主管 (dms_manager)」人员，请联系管理员先授权。"
+                  badgeText={
+                    actionType === "obsolete"
+                      ? "废弃高风险 · 强制主管必审"
+                      : "已开启主管审批 · 必选"
+                  }
+                  disabled={!needsManager}
+                  disabledHint="当前发布 / 修订升版 / 转 AI 默认由归口文控直审（灰色免选），减少小企业审批链路；文件作废则强制亮起必须经部门主管审批。"
+                  value={managerId}
+                  reviewers={managers}
+                  preferredDept={
+                    effZone === "SUB_摩世勒独立区" ? subDeptName : deptName
+                  }
+                  isAdmin={isAdmin}
+                  onOpenGovernance={onOpenGovernance}
+                  onChange={setManagerId}
+                />
               </div>
+              {actionType === "obsolete" && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                  <Lock className="size-3.5 shrink-0" />
+                  <span>
+                    安全红线：即使由文控本人发起废弃，也必须经「部门主管」审批同意后，再由文控执行 NAS 移入废弃冷库（只移不删）。
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1986,7 +2372,7 @@ export function SubmitRequestWizardDialog({
             {step === 3 && (
               <Button
                 size="sm"
-                disabled={submitting}
+                disabled={submitting || !canSubmitStep3}
                 onClick={() => void handleSubmit()}
               >
                 {submitting && <Loader2 className="size-3.5 animate-spin" />}

@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Archive,
+  ArrowRightLeft,
   BellRing,
   Bot,
   Check,
@@ -19,8 +20,10 @@ import {
   Hash,
   History,
   Search,
+  Settings2,
   ShieldCheck,
   Sparkles,
+  Undo2,
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -40,8 +43,11 @@ import {
   fetchDmsProjects,
   fetchDmsRequests,
   managerDecideDmsRequestApi,
+  reassignDmsRequestApi,
+  withdrawDmsRequestApi,
 } from "../../api/dms";
 import { useAuth } from "../../contexts/AuthContext";
+import { DmsGovernanceModal } from "./DmsGovernanceModal";
 import { DmsProcessGuide } from "./DmsProcessGuide";
 import { DocumentDetailDrawer } from "./DocumentDetailDrawer";
 import { SubmitRequestWizardDialog } from "./SubmitRequestWizardDialog";
@@ -74,6 +80,7 @@ const REQ_STATUS_LABELS: Record<string, string> = {
   pending_controller: "待文控核验并 NAS 移交",
   executed: "NAS 移交已完成",
   rejected: "已退回修改",
+  withdrawn: "已撤回",
 };
 
 export default function DmsWorkspacePage() {
@@ -95,7 +102,8 @@ export default function DmsWorkspacePage() {
   const [selectedSubdir, setSelectedSubdir] = useState<string>("正式发布图纸_PDF");
   const [reqFilter, setReqFilter] = useState<string>("all");
 
-  // 向导与抽屉状态
+  // 向导、抽屉与治理设置状态
+  const [governanceOpen, setGovernanceOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardAction, setWizardAction] = useState<DmsActionType>("publish");
   const [wizardRootZone, setWizardRootZone] = useState<DmsRootZone | undefined>(
@@ -105,6 +113,12 @@ export default function DmsWorkspacePage() {
   const [wizardCheckout, setWizardCheckout] =
     useState<DmsDraftCheckoutItem | null>(null);
   const [detailDocId, setDetailDocId] = useState<string | null>(null);
+
+  // 转委派内联面板状态
+  const [reassignReqId, setReassignReqId] = useState<string | null>(null);
+  const [reassignTargetRole, setReassignTargetRole] = useState<"controller" | "manager">("controller");
+  const [reassignUserId, setReassignUserId] = useState("");
+  const [reassignReason, setReassignReason] = useState("");
 
   const [commentByReq, setCommentByReq] = useState<Record<string, string>>({});
   const [checksByReq, setChecksByReq] = useState<
@@ -176,7 +190,12 @@ export default function DmsWorkspacePage() {
   });
   const requestsQuery = useQuery({
     queryKey: ["dms", "requests", reqFilter],
-    queryFn: () => fetchDmsRequests({ status: reqFilter }),
+    queryFn: () =>
+      fetchDmsRequests(
+        reqFilter === "assigned_to_me"
+          ? { assigned_to_me: true }
+          : { status: reqFilter },
+      ),
   });
 
   const ov = overviewQuery.data;
@@ -201,6 +220,8 @@ export default function DmsWorkspacePage() {
 
   const pendingTotal =
     (ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0);
+  const myPendingTotal =
+    (ov?.my_pending_manager_count ?? 0) + (ov?.my_pending_controller_count ?? 0);
 
   const refreshAll = async () => {
     await queryClient.invalidateQueries({ queryKey: ["dms"] });
@@ -294,6 +315,62 @@ export default function DmsWorkspacePage() {
     }
   };
 
+  const openReassignPanel = (
+    req: DmsChangeRequestItem,
+    role: "controller" | "manager",
+  ) => {
+    if (reassignReqId === req.id && reassignTargetRole === role) {
+      setReassignReqId(null);
+      return;
+    }
+    setReassignReqId(req.id);
+    setReassignTargetRole(role);
+    setReassignUserId("");
+    setReassignReason("");
+  };
+
+  const handleSubmitReassign = async (req: DmsChangeRequestItem) => {
+    if (!reassignUserId.trim() || !reassignReason.trim()) return;
+    setBusyReqId(req.id);
+    setBanner(null);
+    try {
+      const res = await reassignDmsRequestApi(req.id, {
+        target_role: reassignTargetRole,
+        target_user_id: reassignUserId.trim(),
+        reason: reassignReason.trim(),
+      });
+      setBanner({ tone: "success", text: res.message });
+      setReassignReqId(null);
+      setReassignUserId("");
+      setReassignReason("");
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "转委派失败",
+      });
+    } finally {
+      setBusyReqId(null);
+    }
+  };
+
+  const handleWithdrawRequest = async (req: DmsChangeRequestItem) => {
+    setBusyReqId(req.id);
+    setBanner(null);
+    try {
+      const res = await withdrawDmsRequestApi(req.id);
+      setBanner({ tone: "success", text: res.message });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "撤回申请失败",
+      });
+    } finally {
+      setBusyReqId(null);
+    }
+  };
+
   const copySmbPath = async (p: string) => {
     try {
       await navigator.clipboard.writeText(p);
@@ -327,9 +404,19 @@ export default function DmsWorkspacePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {ov?.is_dms_admin && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setGovernanceOpen(true)}
+            >
+              <Settings2 className="size-3.5 text-primary" />
+              文控治理与人员设置
+            </Button>
+          )}
           <Button
             size="sm"
-            variant="outline"
+            variant={showCodingRules ? "secondary" : "outline"}
             onClick={() => setShowCodingRules((v) => !v)}
           >
             <Hash className="size-3.5 text-sky-600" />
@@ -337,7 +424,7 @@ export default function DmsWorkspacePage() {
           </Button>
           <Button
             size="sm"
-            variant="outline"
+            variant={showGuide ? "secondary" : "outline"}
             onClick={() => setShowGuide((v) => !v)}
           >
             <Sparkles className="size-3.5 text-amber-500" />
@@ -369,11 +456,20 @@ export default function DmsWorkspacePage() {
       {/* 全域 6 大受控区标准编码规范速查表 */}
       {showCodingRules && (ov?.coding_rules ?? []).length > 0 && (
         <Card size="sm" className="border-sky-200 bg-sky-50/40 dark:border-sky-900 dark:bg-sky-950/20">
-          <CardHeader className="pb-2">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
             <CardTitle className="flex items-center gap-1.5 text-sm text-sky-900 dark:text-sky-200">
               <Hash className="size-4" />
               全公司受控文档标准编码规范（支持一键自动生成 + 逐一微调 + 另存新份绝不覆盖原文件）
             </CardTitle>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => setShowCodingRules(false)}
+              title="收起编码规范"
+            >
+              <X className="size-3.5" />
+              收起
+            </Button>
           </CardHeader>
           <CardContent className="grid gap-2 text-xs md:grid-cols-2 xl:grid-cols-3">
             {(ov?.coding_rules ?? []).map((r) => (
@@ -396,27 +492,23 @@ export default function DmsWorkspacePage() {
         </Card>
       )}
 
-      {/* 可视化交互式操作流程图（默认普通员工 Tab；文控/主管专属 Tab + 待审提醒标记） */}
+      {/* 可视化交互式操作流程图（默认普通员工 Tab；文控/主管专属 Tab + 按本人待办精准提醒） */}
       {showGuide && (
         <DmsProcessGuide
           myNasUsername={ov?.my_nas_username || ""}
-          synologyHomeUrl={ov?.synology_home_url}
           myCheckoutCount={myCheckouts.length}
-          pendingManagerCount={ov?.pending_manager_count ?? 0}
-          pendingControllerCount={ov?.pending_controller_count ?? 0}
-          isControllerOrAdmin={
-            Boolean(user?.is_admin) ||
-            (user?.effective_role_codes ?? user?.roles ?? []).some((r) =>
-              ["admin", "it_admin", "exec", "qa", "dms_controller"].includes(
-                String(r).toLowerCase(),
-              ),
-            )
-          }
+          pendingManagerCount={ov?.my_pending_manager_count ?? 0}
+          pendingControllerCount={ov?.my_pending_controller_count ?? 0}
+          isControllerOrAdmin={Boolean(
+            ov?.is_dms_controller || ov?.is_dms_manager || ov?.is_dms_admin,
+          )}
           onStartAction={(act) => openWizard(act)}
-          onOpenCodingRules={() => setShowCodingRules(true)}
-          onJumpTab={(t) =>
-            setSearchParams(t === "formal" ? {} : { tab: t }, { replace: true })
-          }
+          onJumpTab={(t) => {
+            if (t === "approvals" && myPendingTotal > 0) {
+              setReqFilter("assigned_to_me");
+            }
+            setSearchParams(t === "formal" ? {} : { tab: t }, { replace: true });
+          }}
         />
       )}
 
@@ -531,11 +623,15 @@ export default function DmsWorkspacePage() {
           <TabsTrigger value="approvals" className="gap-1.5 px-3 py-1.5 text-xs sm:text-sm">
             <ClipboardCheck className="size-3.5 text-amber-600" />
             审核与文控移交台
-            {pendingTotal > 0 && (
+            {myPendingTotal > 0 ? (
               <Badge variant="destructive" className="ml-0.5 px-1.5 text-[10px]">
+                转我 {myPendingTotal}
+              </Badge>
+            ) : pendingTotal > 0 ? (
+              <Badge variant="secondary" className="ml-0.5 px-1.5 text-[10px]">
                 {pendingTotal}
               </Badge>
-            )}
+            ) : null}
           </TabsTrigger>
           <TabsTrigger value="archive" className="gap-1.5 px-3 py-1.5 text-xs sm:text-sm">
             <Archive className="size-3.5 text-slate-500" />
@@ -961,17 +1057,22 @@ export default function DmsWorkspacePage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap gap-1.5">
               {[
+                {
+                  key: "assigned_to_me",
+                  label: `转给我的待办 (${myPendingTotal})`,
+                },
                 { key: "all", label: "全部工单" },
+                {
+                  key: "pending_controller",
+                  label: `待文控核验 (${ov?.pending_controller_count ?? 0})`,
+                },
                 {
                   key: "pending_manager",
                   label: `待主管审批 (${ov?.pending_manager_count ?? 0})`,
                 },
-                {
-                  key: "pending_controller",
-                  label: `待文控 NAS 移交 (${ov?.pending_controller_count ?? 0})`,
-                },
                 { key: "executed", label: "NAS 移交已完成" },
                 { key: "rejected", label: "已退回" },
+                { key: "withdrawn", label: "已撤回" },
               ].map((f) => (
                 <Button
                   key={f.key}
@@ -985,7 +1086,7 @@ export default function DmsWorkspacePage() {
             </div>
             <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
               <BellRing className="size-3.5 text-primary" />
-              审批方案 A：平台内审批 + 自动推送钉钉卡片 · 审毕 NAS 自动执行移交
+              权责到人：仅被指派文控/主管可审 · 选错或管理员代审需走「明确转委派」
             </span>
           </div>
 
@@ -1005,6 +1106,29 @@ export default function DmsWorkspacePage() {
                 const chk = getChecks(req.id);
                 const isBusy = busyReqId === req.id;
                 const openUrl = req.synology_inbox_url || req.synology_target_url;
+                const myUid = String(user?.id || "");
+                const isAdmin = Boolean(ov?.is_dms_admin);
+                const isApplicant = myUid === req.applicant_id;
+                const isPending =
+                  req.status === "pending_manager" ||
+                  req.status === "pending_controller";
+                const canActAsManager =
+                  req.status === "pending_manager" && req.manager_id === myUid;
+                const canActAsController =
+                  req.status === "pending_controller" &&
+                  req.controller_id === myUid;
+                const canReassignController =
+                  isPending &&
+                  (isAdmin || isApplicant || req.controller_id === myUid);
+                const canReassignManager =
+                  req.status === "pending_manager" &&
+                  (isAdmin || isApplicant || req.manager_id === myUid);
+                const canWithdraw = isPending && (isApplicant || isAdmin);
+                const showReassignHere = reassignReqId === req.id;
+                const reassignCandidates =
+                  reassignTargetRole === "manager"
+                    ? (ov?.managers ?? [])
+                    : (ov?.controllers ?? []);
 
                 return (
                   <Card key={req.id} size="sm">
@@ -1017,6 +1141,11 @@ export default function DmsWorkspacePage() {
                             >
                               {badgeMeta.label}
                             </span>
+                            {req.doc_code && (
+                              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary">
+                                {req.doc_code}
+                              </code>
+                            )}
                             <span className="text-sm font-semibold">
                               {req.title}
                             </span>
@@ -1037,24 +1166,77 @@ export default function DmsWorkspacePage() {
                               {REQ_STATUS_LABELS[req.status] ?? req.status}
                             </Badge>
                           </div>
-                          <div className="text-[11px] text-muted-foreground">
-                            单号 <code>{req.req_no}</code> · 发起人：
-                            <strong>{req.applicant_name}</strong> · 提交时间：
-                            {req.created_at.replace("T", " ").slice(0, 16)}
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                            <span>
+                              单号 <code>{req.req_no}</code>
+                            </span>
+                            <span>
+                              发起人：<strong>{req.applicant_name}</strong>
+                            </span>
+                            <span>
+                              部门主管：
+                              {req.manager_status === "skipped" ? (
+                                <span>免审（文控直审）</span>
+                              ) : (
+                                <strong>{req.manager_name || "未指定"}</strong>
+                              )}
+                            </span>
+                            <span>
+                              归口文控：<strong>{req.controller_name || "未指定"}</strong>
+                            </span>
+                            <span>
+                              提交：{req.created_at.replace("T", " ").slice(0, 16)}
+                            </span>
                           </div>
                         </div>
 
-                        {openUrl && (
-                          <a
-                            href={openUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
-                          >
-                            <ExternalLink className="size-3" />
-                            去群晖核对文件
-                          </a>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {openUrl && (
+                            <a
+                              href={openUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
+                            >
+                              <ExternalLink className="size-3" />
+                              去群晖核对文件
+                            </a>
+                          )}
+                          {canReassignManager && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => openReassignPanel(req, "manager")}
+                            >
+                              <ArrowRightLeft className="size-3" />
+                              转委派主管
+                            </Button>
+                          )}
+                          {canReassignController && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => openReassignPanel(req, "controller")}
+                            >
+                              <ArrowRightLeft className="size-3" />
+                              {isAdmin && req.controller_id !== myUid
+                                ? "转委派 / 管理员代审"
+                                : "转委派文控"}
+                            </Button>
+                          )}
+                          {canWithdraw && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground hover:text-rose-600"
+                              disabled={isBusy}
+                              onClick={() => void handleWithdrawRequest(req)}
+                            >
+                              <Undo2 className="size-3" />
+                              撤回
+                            </Button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="space-y-0.5 rounded-lg border bg-muted/20 p-2.5 text-[11px]">
@@ -1077,81 +1259,120 @@ export default function DmsWorkspacePage() {
                         )}
                       </div>
 
-                      {req.status === "pending_manager" && (
-                        <div className="flex flex-wrap items-center gap-2 border-t pt-2.5">
-                          <Input
-                            className="h-8 max-w-sm flex-1 text-xs"
-                            placeholder="填写主管业务审查意见（可选）..."
-                            value={commentByReq[req.id] || ""}
-                            onChange={(e) =>
-                              setCommentByReq((prev) => ({
-                                ...prev,
-                                [req.id]: e.target.value,
-                              }))
-                            }
-                          />
-                          <Button
-                            size="xs"
-                            disabled={isBusy}
-                            onClick={() => void handleManagerDecide(req, "approve")}
-                          >
-                            <CheckCircle2 className="size-3.5" />
-                            主管同意 · 转交文控
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="destructive"
-                            disabled={isBusy}
-                            onClick={() => void handleManagerDecide(req, "reject")}
-                          >
-                            退回修改
-                          </Button>
+                      {/* 转委派留痕记录 */}
+                      {req.delegation_log.length > 0 && (
+                        <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50/50 px-3 py-2 text-[11px] dark:border-amber-900 dark:bg-amber-950/20">
+                          <div className="font-semibold text-amber-900 dark:text-amber-200">
+                            明确转委派留痕（{req.delegation_log.length}）
+                          </div>
+                          {req.delegation_log.map((d, di) => (
+                            <div key={`${d.at}-${di}`} className="text-slate-700 dark:text-slate-300">
+                              • [{d.at.replace("T", " ").slice(5, 16)}]{" "}
+                              <strong>{d.by_name}</strong> 将
+                              {d.role === "manager" ? "部门主管" : "文控专员"}由{" "}
+                              <code>{d.from_name}</code> 转委派给{" "}
+                              <strong>{d.to_name}</strong>
+                              {d.is_admin_takeover ? "（管理员明确转委派代审）" : ""}
+                              ：{d.reason}
+                            </div>
+                          ))}
                         </div>
                       )}
 
-                      {req.status === "pending_controller" && (
-                        <div className="space-y-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3">
-                          <div className="font-semibold text-primary">
-                            文控专员三项合规核验（确认后由群晖 NAS 内部自动执行原子移交）
+                      {/* 内联转委派面板 */}
+                      {showReassignHere && (
+                        <div className="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50/60 p-3 dark:border-amber-800 dark:bg-amber-950/25">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-amber-950 dark:text-amber-200">
+                              转委派
+                              {reassignTargetRole === "manager"
+                                ? "部门主管"
+                                : "归口文控专员"}
+                              （转派后原指派人不再操作，钉钉自动通知新受托人）
+                            </span>
+                            {isAdmin &&
+                              ((reassignTargetRole === "controller" &&
+                                req.controller_id !== myUid) ||
+                                (reassignTargetRole === "manager" &&
+                                  req.manager_id !== myUid)) && (
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  className="border-amber-400 bg-background"
+                                  onClick={() => {
+                                    setReassignUserId(myUid);
+                                    if (!reassignReason.trim()) {
+                                      setReassignReason("管理员明确转委派由本人代审");
+                                    }
+                                  }}
+                                >
+                                  明确转委派给我本人代审（{user?.name || "管理员"}）
+                                </Button>
+                              )}
                           </div>
-                          <div className="grid gap-2 sm:grid-cols-3">
-                            {[
-                              { key: "naming_ok" as const, label: "① 命名规范与目标文件夹准确" },
-                              { key: "version_ok" as const, label: "② 版本号连续 / 检出基线一致" },
-                              {
-                                key: "security_ok" as const,
-                                label:
-                                  req.action_type === "to_ai"
-                                    ? "③ 已脱敏确认无涉密内容"
-                                    : "③ 密级归属与非源图合规",
-                              },
-                            ].map((item) => (
-                              <label
-                                key={item.key}
-                                className="flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background px-2.5 py-2 select-none"
-                              >
-                                <input
-                                  type="checkbox"
-                                  className="size-3.5 accent-primary"
-                                  checked={chk[item.key]}
-                                  onChange={(e) =>
-                                    setChecksByReq((prev) => ({
-                                      ...prev,
-                                      [req.id]: {
-                                        ...getChecks(req.id),
-                                        [item.key]: e.target.checked,
-                                      },
-                                    }))
-                                  }
-                                />
-                                <span>{item.label}</span>
-                              </label>
-                            ))}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <select
+                              className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
+                              value={reassignUserId}
+                              onChange={(e) => setReassignUserId(e.target.value)}
+                            >
+                              <option value="">
+                                请选择新
+                                {reassignTargetRole === "manager"
+                                  ? "部门主管 (dms_manager)"
+                                  : "文控专员 (dms_controller)"}
+                                ...
+                              </option>
+                              {isAdmin && (
+                                <option value={myUid}>
+                                  {user?.name || "当前管理员"}（管理员明确代审）
+                                </option>
+                              )}
+                              {reassignCandidates.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name}
+                                  {c.dept_name ? ` · ${c.dept_name}` : ""}
+                                </option>
+                              ))}
+                            </select>
                             <Input
-                              className="h-8 max-w-sm flex-1 bg-background text-xs"
-                              placeholder="填写文控签发备注（可选）..."
+                              className="h-8 bg-background text-xs"
+                              placeholder="填写转委派原因 *（如：归口部门选错 / 原文控休假）"
+                              value={reassignReason}
+                              onChange={(e) => setReassignReason(e.target.value)}
+                            />
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setReassignReqId(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              size="xs"
+                              disabled={
+                                isBusy ||
+                                !reassignUserId.trim() ||
+                                !reassignReason.trim()
+                              }
+                              onClick={() => void handleSubmitReassign(req)}
+                            >
+                              确认转委派并推送钉钉
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 主管审批区：严格仅被指派的 manager_id 可操作 */}
+                      {req.status === "pending_manager" &&
+                        (canActAsManager ? (
+                          <div className="flex flex-wrap items-center gap-2 border-t pt-2.5">
+                            <Input
+                              className="h-8 max-w-sm flex-1 text-xs"
+                              placeholder="填写主管业务审查意见（可选）..."
                               value={commentByReq[req.id] || ""}
                               onChange={(e) =>
                                 setCommentByReq((prev) => ({
@@ -1162,30 +1383,117 @@ export default function DmsWorkspacePage() {
                             />
                             <Button
                               size="xs"
-                              disabled={
-                                isBusy ||
-                                !(chk.naming_ok && chk.version_ok && chk.security_ok)
-                              }
-                              onClick={() =>
-                                void handleControllerDecide(req, "approve")
-                              }
+                              disabled={isBusy}
+                              onClick={() => void handleManagerDecide(req, "approve")}
                             >
-                              <ShieldCheck className="size-3.5" />
-                              核验通过 · 触发 NAS 自动移交
+                              <CheckCircle2 className="size-3.5" />
+                              主管同意 · 转交文控
                             </Button>
                             <Button
                               size="xs"
                               variant="destructive"
                               disabled={isBusy}
-                              onClick={() =>
-                                void handleControllerDecide(req, "reject")
-                              }
+                              onClick={() => void handleManagerDecide(req, "reject")}
                             >
-                              核验退回
+                              退回修改
                             </Button>
                           </div>
-                        </div>
-                      )}
+                        ) : (
+                          <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+                            当前等待指定部门主管 <strong>{req.manager_name || "未指定"}</strong> 审批（仅被指派人可操作；如需变更请点上方「转委派主管」）。
+                          </div>
+                        ))}
+
+                      {/* 文控审批区：严格仅被指派的 controller_id 可操作 */}
+                      {req.status === "pending_controller" &&
+                        (canActAsController ? (
+                          <div className="space-y-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-primary">
+                                文控专员三项合规核验（确认后由群晖 NAS 内部自动执行原子移交）
+                              </span>
+                              {isApplicant && (
+                                <Badge variant="outline" className="border-amber-400 text-[10px] text-amber-800 dark:text-amber-300">
+                                  自审提示：您同时是发起人与文控，通过后将记录 [自审标记]
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="grid gap-2 sm:grid-cols-3">
+                              {[
+                                { key: "naming_ok" as const, label: "① 编码命名与目标文件夹准确" },
+                                { key: "version_ok" as const, label: "② 版本号连续 / 检出基线一致" },
+                                {
+                                  key: "security_ok" as const,
+                                  label:
+                                    req.action_type === "to_ai"
+                                      ? "③ 已脱敏确认无涉密内容"
+                                      : "③ 密级归属与非源图合规",
+                                },
+                              ].map((item) => (
+                                <label
+                                  key={item.key}
+                                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background px-2.5 py-2 select-none"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="size-3.5 accent-primary"
+                                    checked={chk[item.key]}
+                                    onChange={(e) =>
+                                      setChecksByReq((prev) => ({
+                                        ...prev,
+                                        [req.id]: {
+                                          ...getChecks(req.id),
+                                          [item.key]: e.target.checked,
+                                        },
+                                      }))
+                                    }
+                                  />
+                                  <span>{item.label}</span>
+                                </label>
+                              ))}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Input
+                                className="h-8 max-w-sm flex-1 bg-background text-xs"
+                                placeholder="填写文控签发备注（可选）..."
+                                value={commentByReq[req.id] || ""}
+                                onChange={(e) =>
+                                  setCommentByReq((prev) => ({
+                                    ...prev,
+                                    [req.id]: e.target.value,
+                                  }))
+                                }
+                              />
+                              <Button
+                                size="xs"
+                                disabled={
+                                  isBusy ||
+                                  !(chk.naming_ok && chk.version_ok && chk.security_ok)
+                                }
+                                onClick={() =>
+                                  void handleControllerDecide(req, "approve")
+                                }
+                              >
+                                <ShieldCheck className="size-3.5" />
+                                核验通过 · 触发 NAS 自动移交
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="destructive"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleControllerDecide(req, "reject")
+                                }
+                              >
+                                核验退回
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+                            当前等待归口文控专员 <strong>{req.controller_name || "未指定"}</strong> 核验移交（仅被指派文控本人可审；选错或管理员临时接手请先点上方「转委派」留痕）。
+                          </div>
+                        ))}
                     </CardContent>
                   </Card>
                 );
@@ -1258,6 +1566,16 @@ export default function DmsWorkspacePage() {
         </TabsContent>
       </Tabs>
 
+      {/* 管理员专属：文控角色授权与审批流程开关弹窗 */}
+      <DmsGovernanceModal
+        open={governanceOpen}
+        onClose={() => setGovernanceOpen(false)}
+        onSaved={(msg) => {
+          setBanner({ tone: "success", text: msg });
+          void refreshAll();
+        }}
+      />
+
       {/* 纯 NAS 内部移交 3 步向导 */}
       <SubmitRequestWizardDialog
         open={wizardOpen}
@@ -1267,7 +1585,14 @@ export default function DmsWorkspacePage() {
         initialCheckout={wizardCheckout}
         activeDocuments={allActiveDocs}
         myCheckouts={myCheckouts}
-        reviewers={ov?.reviewers ?? []}
+        controllers={ov?.controllers ?? []}
+        managers={ov?.managers ?? []}
+        governance={ov?.governance}
+        isAdmin={Boolean(ov?.is_dms_admin)}
+        onOpenGovernance={() => {
+          setWizardOpen(false);
+          setGovernanceOpen(true);
+        }}
         departments={ov?.departments ?? []}
         codingRules={ov?.coding_rules ?? []}
         defaultDeptName={user?.dept_name}
@@ -1283,6 +1608,9 @@ export default function DmsWorkspacePage() {
       <DocumentDetailDrawer
         docId={detailDocId}
         canViewSmbSource={Boolean(ov?.can_view_smb_source)}
+        controllers={ov?.controllers ?? []}
+        managers={ov?.managers ?? []}
+        governance={ov?.governance}
         onClose={() => setDetailDocId(null)}
         onCheckedOut={(co) => {
           setDetailDocId(null);

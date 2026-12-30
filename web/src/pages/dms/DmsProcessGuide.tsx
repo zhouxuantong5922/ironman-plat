@@ -7,10 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   CopyPlus,
-  ExternalLink,
   FilePlus2,
-  FolderOpen,
-  Hash,
   Search,
   Send,
   ShieldCheck,
@@ -78,10 +75,10 @@ const USER_SCENARIOS: readonly FlowScenarioDef<UserScenarioKey>[] = [
       },
       {
         step: 4,
-        who: "主管+文控 → NAS",
+        who: "文控直审 → NAS",
         whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-        title: "等待审批通过自动上架",
-        desc: "主管钉钉审批、文控三项核验后，由 NAS 自动移入正式区生效，全员即可查到最新版。",
+        title: "归口文控核验通过自动上架",
+        desc: "默认免主管审、由归口文控直审直上（管理员可按需开启主管审）；选错文控可随时转委派。",
       },
     ],
   },
@@ -116,10 +113,10 @@ const USER_SCENARIOS: readonly FlowScenarioDef<UserScenarioKey>[] = [
       },
       {
         step: 4,
-        who: "审批 → NAS 替换",
+        who: "文控直审 → NAS",
         whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-        title: "旧版退冷库 + 新版生效",
-        desc: "主管与文控审批通过后，NAS 自动把旧版移入冷库（_已替代_日期）并把新版上架正式区。",
+        title: "文控核验：旧版入冷库 + 新版上架",
+        desc: "修订申请仅需归口文控核验通过即可，NAS 自动把旧版移入冷库（_已替代_日期）并上架新版。",
       },
     ],
   },
@@ -223,10 +220,10 @@ const USER_SCENARIOS: readonly FlowScenarioDef<UserScenarioKey>[] = [
       },
       {
         step: 3,
-        who: "主管+文控",
+        who: "部门主管必审",
         whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
-        title: "主管确认 + 文控点审批通过",
-        desc: "主管确认业务无影响，文控专员核验后点击「通过并移入废弃冷库」。",
+        title: "部门主管必审 + 文控封存",
+        desc: "历史作废强制经部门主管审批同意（即使文控发起也必审），再由文控点击封存入冷库。",
       },
       {
         step: 4,
@@ -302,10 +299,10 @@ const CONTROLLER_SCENARIOS: readonly FlowScenarioDef<ControllerScenarioKey>[] = 
       },
       {
         step: 3,
-        who: "文控点击审批",
+        who: "仅被指派文控可审",
         whoTone: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200",
-        title: "点「审批通过并执行移交」",
-        desc: "未勾齐三项系统自动防错拦截；不符合规范可随时点「退回修改」并写明原因。",
+        title: "点「审批通过」或「转委派」",
+        desc: "文控只能审转给自己的单；选错归口人可点「转委派」交给对应文控，管理员代审也需先转委派留痕。",
       },
       {
         step: 4,
@@ -358,25 +355,21 @@ const CONTROLLER_SCENARIOS: readonly FlowScenarioDef<ControllerScenarioKey>[] = 
 
 interface DmsProcessGuideProps {
   readonly myNasUsername: string;
-  readonly synologyHomeUrl?: string;
   readonly myCheckoutCount: number;
   readonly pendingManagerCount: number;
   readonly pendingControllerCount: number;
   readonly isControllerOrAdmin: boolean;
   readonly onStartAction: (action: DmsActionType) => void;
-  readonly onOpenCodingRules: () => void;
   readonly onJumpTab: (tab: "formal" | "approvals" | "archive") => void;
 }
 
 export function DmsProcessGuide({
   myNasUsername,
-  synologyHomeUrl,
   myCheckoutCount,
   pendingManagerCount,
   pendingControllerCount,
   isControllerOrAdmin,
   onStartAction,
-  onOpenCodingRules,
   onJumpTab,
 }: DmsProcessGuideProps) {
   // 默认展示「普通用户」操作流程 Tab
@@ -613,7 +606,7 @@ export function DmsProcessGuide({
           ))}
         </div>
 
-        {/* 第四层：底部场景直达操作按钮（看完流程直接点） */}
+        {/* 第四层：底部合规保障标签 + 仅保留与顶栏不重复的场景直达入口 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
             <Badge variant="outline" className="gap-1 font-normal">
@@ -624,31 +617,17 @@ export function DmsProcessGuide({
               <Archive className="size-3 text-amber-600" />
               全程只移不删 · 原文件永不覆盖
             </Badge>
+            <Badge variant="outline" className="gap-1 font-normal">
+              <ShieldCheck className="size-3 text-sky-600" />
+              提交前 512B 绿盾加密自动检测拦截
+            </Badge>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
             {roleTab === "user" && userScenario === "publish" && (
-              <>
-                {synologyHomeUrl && (
-                  <a
-                    href={synologyHomeUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
-                  >
-                    <ExternalLink className="size-3 text-sky-600" />
-                    ① 去群晖 home 放文件
-                  </a>
-                )}
-                <Button size="xs" variant="outline" onClick={onOpenCodingRules}>
-                  <Hash className="size-3" />
-                  看编码规范
-                </Button>
-                <Button size="xs" onClick={() => onStartAction("publish")}>
-                  <FilePlus2 className="size-3.5" />
-                  ② 立即发起首次发布
-                </Button>
-              </>
+              <span className="text-[11px] text-muted-foreground">
+                请使用页面右上角「打开我的群晖 home」放文件，再点「发起 NAS 移交 / 审批」提交
+              </span>
             )}
 
             {roleTab === "user" && userScenario === "upgrade" && (
@@ -659,88 +638,59 @@ export function DmsProcessGuide({
                   onClick={() => onJumpTab("formal")}
                 >
                   <Search className="size-3" />
-                  ① 找正式文档 → 点「检出修订草稿」
+                  找正式文档检出草稿
                 </Button>
-                <Button
-                  size="xs"
-                  onClick={() => onStartAction("upgrade")}
-                >
-                  <Send className="size-3.5" />
-                  ③ 改完了 · 点此传递送审
-                  {myCheckoutCount > 0 ? ` (${myCheckoutCount})` : ""}
-                </Button>
+                {myCheckoutCount > 0 && (
+                  <Button
+                    size="xs"
+                    onClick={() => onStartAction("upgrade")}
+                  >
+                    <Send className="size-3.5" />
+                    传递草稿送审 ({myCheckoutCount})
+                  </Button>
+                )}
               </>
             )}
 
             {roleTab === "user" && userScenario === "recode" && (
-              <>
-                <Button size="xs" variant="outline" onClick={onOpenCodingRules}>
-                  <Hash className="size-3" />
-                  查看 6 大区编码公式
-                </Button>
-                <Button size="xs" onClick={() => onStartAction("publish")}>
-                  <FolderOpen className="size-3.5" />
-                  去 home 选文件改码另存副本
-                </Button>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => onJumpTab("formal")}
-                >
-                  <CopyPlus className="size-3" />
-                  找正式文档 → 改编码另存新份
-                </Button>
-              </>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => onJumpTab("formal")}
+              >
+                <CopyPlus className="size-3" />
+                去正式文档列表点「改编码另存新份」
+              </Button>
             )}
 
             {roleTab === "user" && userScenario === "to_ai" && (
               <Button size="xs" onClick={() => onStartAction("to_ai")}>
                 <Bot className="size-3.5" />
-                立即移交脱敏文件至 AI 语料库
+                发起转 AI 语料库移交
               </Button>
             )}
 
             {roleTab === "user" && userScenario === "obsolete" && (
-              <>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => onJumpTab("formal")}
-                >
-                  <Search className="size-3" />
-                  去下方找文件点「申请作废」
-                </Button>
-                <Button
-                  size="xs"
-                  variant="destructive"
-                  onClick={() => onStartAction("obsolete")}
-                >
-                  <Ban className="size-3.5" />
-                  直接发起作废移入冷库
-                </Button>
-              </>
+              <Button
+                size="xs"
+                variant="destructive"
+                onClick={() => onStartAction("obsolete")}
+              >
+                <Ban className="size-3.5" />
+                发起作废移入冷库
+              </Button>
             )}
 
             {roleTab === "controller" && (
-              <>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => onJumpTab("archive")}
-                >
-                  <Archive className="size-3" />
-                  查看历史归档与废弃冷库
-                </Button>
-                <Button
-                  size="xs"
-                  className="bg-amber-600 text-white hover:bg-amber-700"
-                  onClick={() => onJumpTab("approvals")}
-                >
-                  <ClipboardCheck className="size-3.5" />
-                  进入审核与文控移交台
-                  {pendingTotal > 0 ? ` (待处理 ${pendingTotal})` : ""}
-                </Button>
-              </>
+              <Button
+                size="xs"
+                className="bg-amber-600 text-white hover:bg-amber-700"
+                onClick={() => onJumpTab("approvals")}
+              >
+                <ClipboardCheck className="size-3.5" />
+                进入审核与文控移交台
+                {pendingTotal > 0 ? ` (待处理 ${pendingTotal})` : ""}
+              </Button>
             )}
           </div>
         </div>

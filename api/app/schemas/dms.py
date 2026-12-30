@@ -138,6 +138,16 @@ class DmsRecodeCopyRequest(BaseModel):
     change_reason: str = Field(..., min_length=1, max_length=500)
     manager_id: str | None = None
     controller_id: str | None = None
+    suppress_notify: bool = Field(
+        default=False,
+        description="批量提交多份文件时，前 N-1 份置 true 仅由最后 1 份合并发送 1 条钉钉个人工作通知（节省付费 API 额度并避免弹窗轰炸）",
+    )
+    batch_total: int | None = Field(
+        default=None,
+        ge=1,
+        le=50,
+        description="批量提交总数（>1 时汇总展示在钉钉工作通知卡片中）",
+    )
 
 
 class DmsTransferValidateRequest(BaseModel):
@@ -177,7 +187,39 @@ class DmsTransferValidateResponse(BaseModel):
     folder_issues: list[str] = Field(default_factory=list)
     naming_compliant: bool
     naming_issues: list[str] = Field(default_factory=list)
+    encryption_status: Literal["plaintext", "encrypted", "unverified", "skipped"] = "skipped"
+    encryption_blocked: bool = False
+    encryption_issue: str | None = None
     blocked_reason: str | None = None
+
+
+class DmsEncryptionInspectRequest(BaseModel):
+    nas_paths: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=30,
+        description="待执行 512B 头部快检的群晖文件路径列表（限个人 home 或受控区文件）",
+    )
+
+
+class DmsEncryptionInspectItem(BaseModel):
+    path: str
+    file_name: str
+    checked: bool
+    encrypted: bool
+    status: Literal["plaintext", "encrypted", "unverified", "skipped"]
+    detected_signature: str | None = None
+    expected_magic: str | None = None
+    actual_hex_prefix: str | None = None
+    message: str
+
+
+class DmsEncryptionInspectResponse(BaseModel):
+    enabled: bool = True
+    block_on_detect: bool = True
+    has_encrypted: bool = False
+    encrypted_count: int = 0
+    items: list[DmsEncryptionInspectItem] = Field(default_factory=list)
 
 
 class DmsCheckoutDraftRequest(BaseModel):
@@ -234,6 +276,16 @@ class DmsTransferRequestCreate(BaseModel):
     )
     manager_id: str | None = None
     controller_id: str | None = None
+    suppress_notify: bool = Field(
+        default=False,
+        description="批量提交多份文件时，前 N-1 份置 true 仅由最后 1 份合并发送 1 条钉钉个人工作通知（节省付费 API 额度并避免弹窗轰炸）",
+    )
+    batch_total: int | None = Field(
+        default=None,
+        ge=1,
+        le=50,
+        description="批量提交总数（>1 时汇总展示在钉钉工作通知卡片中）",
+    )
 
 
 class DmsDocumentItem(BaseModel):
@@ -328,6 +380,49 @@ class DmsDocumentDetailResponse(BaseModel):
     audits: list[DmsAuditLogItem]
 
 
+class DmsGovernanceSettingsItem(BaseModel):
+    require_manager_for_publish: bool = False
+    require_manager_for_upgrade: bool = False
+    require_manager_for_to_ai: bool = False
+    require_manager_for_obsolete: bool = True
+    allow_self_approve: bool = True
+    updated_by: str | None = None
+    updated_at: str | None = None
+
+
+class DmsGovernanceSettingsUpdateRequest(BaseModel):
+    require_manager_for_publish: bool = False
+    require_manager_for_upgrade: bool = False
+    require_manager_for_to_ai: bool = False
+    allow_self_approve: bool = True
+
+
+class DmsRoleMemberItem(BaseModel):
+    id: str
+    name: str
+    dept_name: str | None = None
+    title: str | None = None
+    is_controller: bool = False
+    is_manager: bool = False
+    is_admin: bool = False
+
+
+class DmsRoleMembersResponse(BaseModel):
+    items: list[DmsRoleMemberItem]
+    total: int
+
+
+class DmsRoleMembersUpdateRequest(BaseModel):
+    controller_user_ids: list[str] = Field(default_factory=list)
+    manager_user_ids: list[str] = Field(default_factory=list)
+
+
+class DmsReassignRequest(BaseModel):
+    target_role: Literal["controller", "manager"]
+    target_user_id: str = Field(..., min_length=1, max_length=64)
+    reason: str = Field(..., min_length=1, max_length=300)
+
+
 class DmsChangeRequestItem(BaseModel):
     id: str
     req_no: str
@@ -371,6 +466,7 @@ class DmsChangeRequestItem(BaseModel):
     checklist_json: dict[str, Any] = Field(default_factory=dict)
     controller_decided_at: str | None = None
     dingtalk_notify_log: list[dict[str, Any]] = Field(default_factory=list)
+    delegation_log: list[dict[str, Any]] = Field(default_factory=list)
     status: str
     execution_summary: str | None = None
     created_at: str
@@ -432,6 +528,11 @@ class DmsOverviewResponse(BaseModel):
     archived_versions: int
     pending_manager_count: int
     pending_controller_count: int
+    my_pending_manager_count: int = 0
+    my_pending_controller_count: int = 0
+    is_dms_controller: bool = False
+    is_dms_manager: bool = False
+    is_dms_admin: bool = False
     active_share_links: int
     my_checked_out_count: int
     synology_mode: str
@@ -445,4 +546,7 @@ class DmsOverviewResponse(BaseModel):
     zones: list[DmsZoneCatalogItem] = Field(default_factory=list)
     coding_rules: list[DmsCodingRuleItem] = Field(default_factory=list)
     departments: list[str] = Field(default_factory=list)
+    governance: DmsGovernanceSettingsItem = Field(default_factory=DmsGovernanceSettingsItem)
+    controllers: list[DmsReviewerOption] = Field(default_factory=list)
+    managers: list[DmsReviewerOption] = Field(default_factory=list)
     reviewers: list[DmsReviewerOption]

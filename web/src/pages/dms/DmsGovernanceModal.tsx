@@ -1,0 +1,378 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckCircle2,
+  Loader2,
+  Lock,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Users,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  fetchDmsGovernanceSettings,
+  fetchDmsRoleMembers,
+  updateDmsGovernanceSettingsApi,
+  updateDmsRoleMembersApi,
+} from "../../api/dms";
+import { Badge } from "#components/ui/badge";
+import { Button } from "#components/ui/button";
+import { Input } from "#components/ui/input";
+import { Switch } from "#components/ui/switch";
+
+interface DmsGovernanceModalProps {
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly onSaved: (message: string) => void;
+}
+
+export function DmsGovernanceModal({
+  open,
+  onClose,
+  onSaved,
+}: DmsGovernanceModalProps) {
+  const queryClient = useQueryClient();
+  const [tab, setTab] = useState<"roles" | "switches">("roles");
+  const [kw, setKw] = useState("");
+  const [roleFilter, setRoleFilter] = useState<"all" | "controllers" | "managers">("all");
+  const [controllerIds, setControllerIds] = useState<readonly string[]>([]);
+  const [managerIds, setManagerIds] = useState<readonly string[]>([]);
+
+  const [pubMgr, setPubMgr] = useState(false);
+  const [upgMgr, setUpgMgr] = useState(false);
+  const [aiMgr, setAiMgr] = useState(false);
+  const [allowSelf, setAllowSelf] = useState(true);
+
+  const [saving, setSaving] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const settingsQuery = useQuery({
+    queryKey: ["dms", "governance-settings"],
+    queryFn: fetchDmsGovernanceSettings,
+    enabled: open,
+  });
+
+  const membersQuery = useQuery({
+    queryKey: ["dms", "governance-role-members"],
+    queryFn: fetchDmsRoleMembers,
+    enabled: open,
+  });
+
+  useEffect(() => {
+    if (!settingsQuery.data) return;
+    setPubMgr(settingsQuery.data.require_manager_for_publish);
+    setUpgMgr(settingsQuery.data.require_manager_for_upgrade);
+    setAiMgr(settingsQuery.data.require_manager_for_to_ai);
+    setAllowSelf(settingsQuery.data.allow_self_approve);
+  }, [settingsQuery.data]);
+
+  useEffect(() => {
+    if (!membersQuery.data) return;
+    setControllerIds(
+      membersQuery.data.items.filter((i) => i.is_controller).map((i) => i.id),
+    );
+    setManagerIds(
+      membersQuery.data.items.filter((i) => i.is_manager).map((i) => i.id),
+    );
+  }, [membersQuery.data]);
+
+  const members = membersQuery.data?.items ?? [];
+  const filteredMembers = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    const ctrlSet = new Set(controllerIds);
+    const mgrSet = new Set(managerIds);
+    return members.filter((m) => {
+      if (roleFilter === "controllers" && !ctrlSet.has(m.id)) return false;
+      if (roleFilter === "managers" && !mgrSet.has(m.id)) return false;
+      if (!q) return true;
+      return (
+        m.name.toLowerCase().includes(q) ||
+        (m.dept_name || "").toLowerCase().includes(q) ||
+        (m.title || "").toLowerCase().includes(q)
+      );
+    });
+  }, [members, kw, roleFilter, controllerIds, managerIds]);
+
+  if (!open) return null;
+
+  const toggleId = (
+    list: readonly string[],
+    setter: (next: readonly string[]) => void,
+    id: string,
+  ) => {
+    setter(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setErrMsg(null);
+    try {
+      await updateDmsRoleMembersApi({
+        controller_user_ids: controllerIds,
+        manager_user_ids: managerIds,
+      });
+      await updateDmsGovernanceSettingsApi({
+        require_manager_for_publish: pubMgr,
+        require_manager_for_upgrade: upgMgr,
+        require_manager_for_to_ai: aiMgr,
+        allow_self_approve: allowSelf,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["dms"] });
+      onSaved(
+        `已保存文控治理配置：文控专员 ${controllerIds.length} 人、部门主管 ${managerIds.length} 人，审批开关已同步生效。`,
+      );
+      onClose();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "保存配置失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-4">
+      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border bg-background shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Settings2 className="size-4 text-primary" />
+            <h3 className="text-base font-semibold">
+              文控角色授权与审批流程开关（管理员专属）
+            </h3>
+          </div>
+          <Button size="icon" variant="ghost" onClick={onClose}>
+            <X className="size-4" />
+          </Button>
+        </div>
+
+        {/* Tabs */}
+        <div className="flex gap-2 border-b bg-muted/20 px-5 py-2 text-xs">
+          <Button
+            size="xs"
+            variant={tab === "roles" ? "default" : "outline"}
+            onClick={() => setTab("roles")}
+          >
+            <Users className="size-3.5" />
+            文控专员 ({controllerIds.length}) & 部门主管 ({managerIds.length})
+          </Button>
+          <Button
+            size="xs"
+            variant={tab === "switches" ? "default" : "outline"}
+            onClick={() => setTab("switches")}
+          >
+            <ShieldCheck className="size-3.5" />
+            审批流程开关（日常文控直审 / 废弃强制主管必审）
+          </Button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4 text-xs">
+          {errMsg && (
+            <div className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-rose-700 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-200">
+              {errMsg}
+            </div>
+          )}
+
+          {tab === "roles" && (
+            <div className="space-y-3">
+              <div className="rounded-xl border border-sky-200 bg-sky-50/50 p-3 text-[11px] text-slate-700 dark:border-sky-900 dark:bg-sky-950/20 dark:text-slate-300">
+                此处勾选将直接同步至 RBAC 权限表（可叠加在员工原有部门角色之上，不影响菜单权限）。
+                提交文控单时，「归口文控专员」与「审核部门主管」列表<strong>仅展示此处勾选的人员</strong>，彻底告别全员 137 人大海捞针。
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative min-w-[220px] flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+                  <Input
+                    className="h-8 pl-8 text-xs"
+                    placeholder="搜姓名 / 部门 / 职位..."
+                    value={kw}
+                    onChange={(e) => setKw(e.target.value)}
+                  />
+                </div>
+                <div className="flex gap-1">
+                  {[
+                    { k: "all" as const, l: `全员 (${members.length})` },
+                    { k: "controllers" as const, l: `已选文控 (${controllerIds.length})` },
+                    { k: "managers" as const, l: `已选主管 (${managerIds.length})` },
+                  ].map((f) => (
+                    <Button
+                      key={f.k}
+                      size="xs"
+                      variant={roleFilter === f.k ? "default" : "outline"}
+                      onClick={() => setRoleFilter(f.k)}
+                    >
+                      {f.l}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="max-h-80 overflow-y-auto rounded-xl border">
+                {membersQuery.isLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    加载员工列表...
+                  </div>
+                ) : (
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead className="sticky top-0 bg-muted/90 text-[11px] text-muted-foreground">
+                      <tr className="border-b">
+                        <th className="px-3 py-2">员工姓名 / 部门 / 职位</th>
+                        <th className="px-3 py-2 text-center">文控专员 (dms_controller)</th>
+                        <th className="px-3 py-2 text-center">部门主管 (dms_manager)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {filteredMembers.map((m) => {
+                        const isCtrl = controllerIds.includes(m.id);
+                        const isMgr = managerIds.includes(m.id);
+                        return (
+                          <tr key={m.id} className="hover:bg-muted/20">
+                            <td className="px-3 py-2">
+                              <div className="flex items-center gap-1.5 font-medium">
+                                <span>{m.name}</span>
+                                {m.is_admin && (
+                                  <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                                    管理员
+                                  </Badge>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground">
+                                {m.dept_name || "未分部门"}
+                                {m.title ? ` · ${m.title}` : ""}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                                <input
+                                  type="checkbox"
+                                  className="size-4 accent-primary"
+                                  checked={isCtrl}
+                                  onChange={() =>
+                                    toggleId(controllerIds, setControllerIds, m.id)
+                                  }
+                                />
+                                <span className={isCtrl ? "font-semibold text-primary" : "text-muted-foreground"}>
+                                  {isCtrl ? "文控" : "—"}
+                                </span>
+                              </label>
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                                <input
+                                  type="checkbox"
+                                  className="size-4 accent-amber-600"
+                                  checked={isMgr}
+                                  onChange={() =>
+                                    toggleId(managerIds, setManagerIds, m.id)
+                                  }
+                                />
+                                <span className={isMgr ? "font-semibold text-amber-700 dark:text-amber-300" : "text-muted-foreground"}>
+                                  {isMgr ? "主管" : "—"}
+                                </span>
+                              </label>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "switches" && (
+            <div className="space-y-3">
+              <div className="space-y-2.5">
+                {[
+                  {
+                    title: "首次发布（含改编码另存）需要部门主管审批",
+                    desc: "默认关闭（灰态）：小企业快响应，由归口文控专员直审直上；后续按需随时开启。",
+                    checked: pubMgr,
+                    onChange: setPubMgr,
+                    locked: false,
+                  },
+                  {
+                    title: "修订版本升版（V1.0 → V1.1 / V2.0）需要部门主管审批",
+                    desc: "默认关闭（灰态）：员工检出改完提交修订申请，仅需归口文控专员核验上架。",
+                    checked: upgMgr,
+                    onChange: setUpgMgr,
+                    locked: false,
+                  },
+                  {
+                    title: "移交 AI 知识语料库需要部门主管审批",
+                    desc: "默认关闭（灰态）：由归口文控专员核验脱敏合规后直接拷贝入 AI 语料库。",
+                    checked: aiMgr,
+                    onChange: setAiMgr,
+                    locked: false,
+                  },
+                  {
+                    title: "历史作废封存（移入废弃冷库）必须经部门主管审批",
+                    desc: "高风险资产下架，系统强制锁定开启（不可关闭）：即使文控本人发起作废也必须经部门主管同意。",
+                    checked: true,
+                    onChange: () => {},
+                    locked: true,
+                  },
+                  {
+                    title: "允许单人部门文控自审（审计日志自动追加 [自审标记]）",
+                    desc: "开启可避免只有 1 名文控的小部门卡死；关闭则严格执行提交人与审批人回避。",
+                    checked: allowSelf,
+                    onChange: setAllowSelf,
+                    locked: false,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.title}
+                    className={`flex items-center justify-between gap-4 rounded-xl border p-3.5 ${
+                      item.locked ? "border-amber-300 bg-amber-50/50 dark:border-amber-800 dark:bg-amber-950/20" : "bg-muted/15"
+                    }`}
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <span>{item.title}</span>
+                        {item.locked && (
+                          <Badge variant="outline" className="gap-1 border-amber-400 text-[10px] text-amber-800 dark:text-amber-300">
+                            <Lock className="size-2.5" />
+                            强制锁定
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        {item.desc}
+                      </p>
+                    </div>
+                    <Switch
+                      checked={item.checked}
+                      disabled={item.locked}
+                      onCheckedChange={item.onChange}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between border-t bg-muted/20 px-5 py-3 text-xs">
+          <span className="text-muted-foreground">
+            提示：管理员如需临时作为文控审核他人名下的单，需先在审批台执行「转委派」留痕。
+          </span>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="ghost" disabled={saving} onClick={onClose}>
+              取消
+            </Button>
+            <Button size="sm" disabled={saving} onClick={() => void handleSave()}>
+              {saving && <Loader2 className="size-3.5 animate-spin" />}
+              <CheckCircle2 className="size-3.5" />
+              保存配置
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

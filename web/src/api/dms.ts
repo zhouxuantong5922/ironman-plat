@@ -125,6 +125,8 @@ export interface DmsRecodeCopyPayload {
   readonly change_reason: string;
   readonly manager_id?: string;
   readonly controller_id?: string;
+  readonly suppress_notify?: boolean;
+  readonly batch_total?: number;
 }
 
 export interface DmsReviewerOption {
@@ -135,12 +137,50 @@ export interface DmsReviewerOption {
   readonly roles: readonly string[];
 }
 
+export interface DmsGovernanceSettingsItem {
+  readonly require_manager_for_publish: boolean;
+  readonly require_manager_for_upgrade: boolean;
+  readonly require_manager_for_to_ai: boolean;
+  readonly require_manager_for_obsolete: boolean;
+  readonly allow_self_approve: boolean;
+  readonly updated_by: string | null;
+  readonly updated_at: string | null;
+}
+
+export interface DmsRoleMemberItem {
+  readonly id: string;
+  readonly name: string;
+  readonly dept_name: string | null;
+  readonly title: string | null;
+  readonly is_controller: boolean;
+  readonly is_manager: boolean;
+  readonly is_admin: boolean;
+}
+
+export interface DmsDelegationEntry {
+  readonly at: string;
+  readonly role: "controller" | "manager" | string;
+  readonly from_id: string;
+  readonly from_name: string;
+  readonly to_id: string;
+  readonly to_name: string;
+  readonly by_id: string;
+  readonly by_name: string;
+  readonly is_admin_takeover?: boolean;
+  readonly reason: string;
+}
+
 export interface DmsOverviewResponse {
   readonly active_documents: number;
   readonly obsolete_documents: number;
   readonly archived_versions: number;
   readonly pending_manager_count: number;
   readonly pending_controller_count: number;
+  readonly my_pending_manager_count: number;
+  readonly my_pending_controller_count: number;
+  readonly is_dms_controller: boolean;
+  readonly is_dms_manager: boolean;
+  readonly is_dms_admin: boolean;
   readonly active_share_links: number;
   readonly my_checked_out_count: number;
   readonly synology_mode: string;
@@ -154,6 +194,9 @@ export interface DmsOverviewResponse {
   readonly zones: readonly DmsZoneCatalogItem[];
   readonly coding_rules: readonly DmsCodingRuleItem[];
   readonly departments: readonly string[];
+  readonly governance: DmsGovernanceSettingsItem;
+  readonly controllers: readonly DmsReviewerOption[];
+  readonly managers: readonly DmsReviewerOption[];
   readonly reviewers: readonly DmsReviewerOption[];
 }
 
@@ -188,7 +231,30 @@ export interface DmsTransferValidateResponse {
   readonly folder_issues: readonly string[];
   readonly naming_compliant: boolean;
   readonly naming_issues: readonly string[];
+  readonly encryption_status?: "plaintext" | "encrypted" | "unverified" | "skipped";
+  readonly encryption_blocked?: boolean;
+  readonly encryption_issue?: string | null;
   readonly blocked_reason: string | null;
+}
+
+export interface DmsEncryptionInspectItem {
+  readonly path: string;
+  readonly file_name: string;
+  readonly checked: boolean;
+  readonly encrypted: boolean;
+  readonly status: "plaintext" | "encrypted" | "unverified" | "skipped";
+  readonly detected_signature: string | null;
+  readonly expected_magic: string | null;
+  readonly actual_hex_prefix: string | null;
+  readonly message: string;
+}
+
+export interface DmsEncryptionInspectResponse {
+  readonly enabled: boolean;
+  readonly block_on_detect: boolean;
+  readonly has_encrypted: boolean;
+  readonly encrypted_count: number;
+  readonly items: readonly DmsEncryptionInspectItem[];
 }
 
 export interface DmsDraftCheckoutItem {
@@ -341,11 +407,13 @@ export interface DmsChangeRequestItem {
   readonly checklist_json: Readonly<Record<string, boolean>>;
   readonly controller_decided_at: string | null;
   readonly dingtalk_notify_log: readonly Readonly<Record<string, unknown>>[];
+  readonly delegation_log: readonly DmsDelegationEntry[];
   readonly status:
     | "pending_manager"
     | "pending_controller"
     | "executed"
     | "rejected"
+    | "withdrawn"
     | string;
   readonly execution_summary: string | null;
   readonly created_at: string;
@@ -384,6 +452,8 @@ export interface DmsTransferRequestCreatePayload {
   readonly auto_rename_to_standard?: boolean;
   readonly manager_id?: string;
   readonly controller_id?: string;
+  readonly suppress_notify?: boolean;
+  readonly batch_total?: number;
 }
 
 async function dmsFetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -413,6 +483,38 @@ async function dmsFetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const fetchDmsOverview = () =>
   dmsFetchJson<DmsOverviewResponse>("/api/dms/overview");
+
+export const fetchDmsGovernanceSettings = () =>
+  dmsFetchJson<DmsGovernanceSettingsItem>("/api/dms/governance/settings");
+
+export const updateDmsGovernanceSettingsApi = (payload: {
+  readonly require_manager_for_publish: boolean;
+  readonly require_manager_for_upgrade: boolean;
+  readonly require_manager_for_to_ai: boolean;
+  readonly allow_self_approve: boolean;
+}) =>
+  dmsFetchJson<DmsGovernanceSettingsItem>("/api/dms/governance/settings", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+
+export const fetchDmsRoleMembers = () =>
+  dmsFetchJson<{
+    readonly items: readonly DmsRoleMemberItem[];
+    readonly total: number;
+  }>("/api/dms/governance/role-members");
+
+export const updateDmsRoleMembersApi = (payload: {
+  readonly controller_user_ids: readonly string[];
+  readonly manager_user_ids: readonly string[];
+}) =>
+  dmsFetchJson<{
+    readonly items: readonly DmsRoleMemberItem[];
+    readonly total: number;
+  }>("/api/dms/governance/role-members", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
 
 export const fetchDmsHomeFiles = (subpath?: string) => {
   const sp = new URLSearchParams();
@@ -472,6 +574,12 @@ export const recodeDmsDocumentCopyApi = (
       body: JSON.stringify(payload),
     },
   );
+
+export const inspectDmsEncryptionApi = (nasPaths: readonly string[]) =>
+  dmsFetchJson<DmsEncryptionInspectResponse>("/api/dms/inspect-encryption", {
+    method: "POST",
+    body: JSON.stringify({ nas_paths: nasPaths }),
+  });
 
 export const validateDmsTransferApi = (payload: {
   readonly action_type: DmsActionType;
@@ -556,10 +664,12 @@ export const fetchDmsProjects = () =>
 export const fetchDmsRequests = (params?: {
   readonly status?: string;
   readonly mine_only?: boolean;
+  readonly assigned_to_me?: boolean;
 }) => {
   const sp = new URLSearchParams();
   if (params?.status && params.status !== "all") sp.set("status", params.status);
   if (params?.mine_only) sp.set("mine_only", "true");
+  if (params?.assigned_to_me) sp.set("assigned_to_me", "true");
   const qs = sp.toString();
   return dmsFetchJson<{
     readonly items: readonly DmsChangeRequestItem[];
@@ -605,6 +715,32 @@ export const controllerDecideDmsRequestApi = (
   }>(`/api/dms/requests/${encodeURIComponent(reqId)}/controller-decide`, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+
+export const reassignDmsRequestApi = (
+  reqId: string,
+  payload: {
+    readonly target_role: "controller" | "manager";
+    readonly target_user_id: string;
+    readonly reason: string;
+  },
+) =>
+  dmsFetchJson<{
+    readonly request: DmsChangeRequestItem;
+    readonly document_id: string | null;
+    readonly message: string;
+  }>(`/api/dms/requests/${encodeURIComponent(reqId)}/reassign`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const withdrawDmsRequestApi = (reqId: string) =>
+  dmsFetchJson<{
+    readonly request: DmsChangeRequestItem;
+    readonly document_id: string | null;
+    readonly message: string;
+  }>(`/api/dms/requests/${encodeURIComponent(reqId)}/withdraw`, {
+    method: "POST",
   });
 
 export const createDmsShareLinkApi = (

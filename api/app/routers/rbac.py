@@ -706,10 +706,10 @@ async def auto_map_department_roles(
             skipped += 1
             continue
 
-        # 保留已有的 admin 超级管理员角色，移除仅作初始占位的 member，写入部门推荐业务角色
+        # 保留已有的 admin 及文控叠加职能角色（dms_controller / dms_manager），移除仅作初始占位的 member，写入部门推荐业务角色
         await db.execute(
             text(
-                "DELETE FROM sys_user_roles WHERE user_id = :uid AND role_code <> 'admin'"
+                "DELETE FROM sys_user_roles WHERE user_id = :uid AND role_code NOT IN ('admin', 'dms_controller', 'dms_manager')"
             ),
             {"uid": uid},
         )

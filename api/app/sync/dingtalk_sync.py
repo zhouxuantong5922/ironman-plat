@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.security import utc_now_naive
 from app.db.database import MainSessionLocal
+from app.integrations.dingtalk_rate_limiter import dingtalk_rate_limiter
 
 logger = logging.getLogger("ironman.sync.dingtalk")
 
@@ -67,14 +68,22 @@ class DingTalkTokenCache:
     def __init__(self) -> None:
         self._token: str | None = None
         self._expires_at: float = 0.0
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     async def get_app_token(self, client: httpx.AsyncClient) -> str:
         now = time.monotonic()
         if self._token and now < (self._expires_at - 120.0):
             return self._token
 
-        async with self._lock:
+        async with self._get_lock():
             now = time.monotonic()
             if self._token and now < (self._expires_at - 120.0):
                 return self._token
@@ -87,8 +96,11 @@ class DingTalkTokenCache:
                     detail="钉钉应用凭证未配置（缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET）",
                 )
 
-            resp = await client.post(
+            resp = await dingtalk_rate_limiter.execute_request(
+                client,
+                "POST",
                 DINGTALK_OAUTH_TOKEN_URL,
+                is_paid_api=False,
                 json={"appKey": app_key, "appSecret": app_secret},
             )
             if resp.status_code >= 400:
@@ -136,13 +148,29 @@ async def _fetch_live_departments_and_users() -> tuple[list[dict[str, Any]], lis
 
         while queue:
             parent_dt_id = queue.pop(0)
-            resp = await client.post(
+            resp = await dingtalk_rate_limiter.execute_request(
+                client,
+                "POST",
                 DINGTALK_OAPI_DEPT_LISTSUB_URL,
+                is_paid_api=True,
                 params={"access_token": access_token},
                 json={"dept_id": parent_dt_id, "language": "zh_CN"},
             )
             resp.raise_for_status()
             payload = resp.json()
+            if dingtalk_rate_limiter.is_token_invalid_errcode(payload.get("errcode")):
+                dingtalk_token_cache.clear()
+                access_token = await dingtalk_token_cache.get_app_token(client)
+                resp = await dingtalk_rate_limiter.execute_request(
+                    client,
+                    "POST",
+                    DINGTALK_OAPI_DEPT_LISTSUB_URL,
+                    is_paid_api=True,
+                    params={"access_token": access_token},
+                    json={"dept_id": parent_dt_id, "language": "zh_CN"},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
             if int(payload.get("errcode") or 0) != 0:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
@@ -167,8 +195,11 @@ async def _fetch_live_departments_and_users() -> tuple[list[dict[str, Any]], lis
             dt_id = int(dept["dept_id"])
             cursor = 0
             for _ in range(100):  # 单部门最多 10,000 人分页上限保护
-                u_resp = await client.post(
+                u_resp = await dingtalk_rate_limiter.execute_request(
+                    client,
+                    "POST",
                     DINGTALK_OAPI_USER_LIST_URL,
+                    is_paid_api=True,
                     params={"access_token": access_token},
                     json={
                         "dept_id": dt_id,
@@ -180,6 +211,25 @@ async def _fetch_live_departments_and_users() -> tuple[list[dict[str, Any]], lis
                 )
                 u_resp.raise_for_status()
                 u_payload = u_resp.json()
+                if dingtalk_rate_limiter.is_token_invalid_errcode(u_payload.get("errcode")):
+                    dingtalk_token_cache.clear()
+                    access_token = await dingtalk_token_cache.get_app_token(client)
+                    u_resp = await dingtalk_rate_limiter.execute_request(
+                        client,
+                        "POST",
+                        DINGTALK_OAPI_USER_LIST_URL,
+                        is_paid_api=True,
+                        params={"access_token": access_token},
+                        json={
+                            "dept_id": dt_id,
+                            "cursor": cursor,
+                            "size": 100,
+                            "contain_access_limit": False,
+                            "language": "zh_CN",
+                        },
+                    )
+                    u_resp.raise_for_status()
+                    u_payload = u_resp.json()
                 if int(u_payload.get("errcode") or 0) != 0:
                     raise HTTPException(
                         status_code=status.HTTP_502_BAD_GATEWAY,
@@ -235,6 +285,19 @@ def _build_dept_paths(departments: list[dict[str, Any]]) -> dict[int, str]:
     return paths
 
 
+_sync_singleflight_lock: asyncio.Lock | None = None
+_sync_singleflight_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_sync_singleflight_lock() -> asyncio.Lock:
+    global _sync_singleflight_lock, _sync_singleflight_loop
+    loop = asyncio.get_running_loop()
+    if _sync_singleflight_lock is None or _sync_singleflight_loop is not loop:
+        _sync_singleflight_lock = asyncio.Lock()
+        _sync_singleflight_loop = loop
+    return _sync_singleflight_lock
+
+
 async def run_dingtalk_directory_sync(
     db: AsyncSession,
     *,
@@ -242,7 +305,29 @@ async def run_dingtalk_directory_sync(
     mock_departments: list[dict[str, Any]] | None = None,
     mock_users: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """同步钉钉部门树与成员档案（严格隔离 auth_type='dingtalk'，绝不影响本地管理员账号）。"""
+    """同步钉钉部门树与成员档案（严格隔离 auth_type='dingtalk'，绝不影响本地管理员账号；内置单飞锁防重复扣额）。"""
+    lock = _get_sync_singleflight_lock()
+    if lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="钉钉通讯录同步正在进行中，已触发单飞防重保护，请稍后重试",
+        )
+    async with lock:
+        return await _run_dingtalk_directory_sync_impl(
+            db,
+            mode=mode,
+            mock_departments=mock_departments,
+            mock_users=mock_users,
+        )
+
+
+async def _run_dingtalk_directory_sync_impl(
+    db: AsyncSession,
+    *,
+    mode: str | None = None,
+    mock_departments: list[dict[str, Any]] | None = None,
+    mock_users: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     eff_mode = (mode or settings.DINGTALK_SYNC_MODE or "mock").strip().lower()
     if eff_mode not in ("mock", "live"):
         raise HTTPException(
@@ -471,8 +556,11 @@ async def exchange_dingtalk_code_for_union_id(auth_code: str) -> dict[str, str]:
             timeout=settings.DINGTALK_API_TIMEOUT_SECONDS,
             trust_env=False,
         ) as client:
-            tok_resp = await client.post(
+            tok_resp = await dingtalk_rate_limiter.execute_request(
+                client,
+                "POST",
                 DINGTALK_USER_TOKEN_URL,
+                is_paid_api=False,
                 json={
                     "clientId": client_id,
                     "clientSecret": client_secret,
@@ -493,8 +581,11 @@ async def exchange_dingtalk_code_for_union_id(auth_code: str) -> dict[str, str]:
                     detail="钉钉未返回有效的用户 accessToken",
                 )
 
-            me_resp = await client.get(
+            me_resp = await dingtalk_rate_limiter.execute_request(
+                client,
+                "GET",
                 DINGTALK_CURRENT_USER_URL,
+                is_paid_api=False,
                 headers={"x-acs-dingtalk-access-token": user_access_token},
             )
             if me_resp.status_code >= 400:

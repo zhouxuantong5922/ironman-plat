@@ -196,6 +196,20 @@ ROLE_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "description": "对应钉钉「行政人事部」本部及「新媒体部」（与数字化部拆开）：仅保留工作台、AI 助手、需求反馈与帮助手册",
     },
     {
+        "code": "dms_controller",
+        "name": "文控专员 (NAS)",
+        "category": "dms",
+        "sensitive_price_access": False,
+        "description": "群晖 NAS 文控专项角色（可叠加至任意部门员工）：负责核验并执行指派给本人的发布、升版、改码、转 AI 与封存移交",
+    },
+    {
+        "code": "dms_manager",
+        "name": "部门主管 / 文控审批经理",
+        "category": "dms",
+        "sensitive_price_access": False,
+        "description": "群晖 NAS 文控审批经理角色（可叠加至各部门经理）：负责废弃申请必审，以及按需开启后的部门业务把关审批",
+    },
+    {
         "code": "member",
         "name": "基础员工（待分配）",
         "category": "system",

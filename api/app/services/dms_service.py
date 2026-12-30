@@ -33,6 +33,7 @@ from app.integrations.synology_client import (
     build_synology_web_url,
 )
 from app.services.dingtalk_notify_service import send_dingtalk_work_card
+from app.services.dms_encryption_guard import inspect_file_header
 from app.services.nas_username_service import (
     chinese_name_to_pinyin_account,
     sanitize_account_token,
@@ -671,7 +672,9 @@ def validate_transfer_and_build_paths(
         archive_root = (settings.SYNOLOGY_ARCHIVE_ROOT or "/ARC_历史归档冷库").rstrip("/")
     today_tag = (utc_now_naive() + timedelta(hours=8)).strftime("%Y%m%d")
 
-    inbox_nas_path = f"{inbox_root}/{dept_seg}/{req_no}_{standardized_file_name}"
+    # 待审箱直接采用标准受控文件名（不再冗余拼接 DMS-YYYYMMDD-XXXXXX 审批单号前缀，避免文件名过长与双前缀）
+    _ = req_no
+    inbox_nas_path = f"{inbox_root}/{dept_seg}/{standardized_file_name}"
     target_nas_path = f"{formal_dir}/{standardized_file_name}"
     archive_nas_path: str | None = None
 
@@ -801,6 +804,7 @@ def _serialize_request(r: Any) -> dict[str, Any]:
         "checklist_json": _parse_json_obj(r["checklist_json"], {}),
         "controller_decided_at": _iso(r["controller_decided_at"]),
         "dingtalk_notify_log": _parse_json_obj(r["dingtalk_notify_log"], []),
+        "delegation_log": _parse_json_obj(r.get("delegation_log"), []),
         "status": str(r["status"]),
         "execution_summary": r["execution_summary"],
         "created_at": _iso(r["created_at"]) or "",
@@ -892,6 +896,370 @@ async def _lookup_user_info(
 def _platform_action_url(base_url: str, req_no: str) -> str:
     root = (settings.PLATFORM_PUBLIC_URL or "").strip().rstrip("/") or base_url.rstrip("/")
     return f"{root}/assets/nas?tab=approvals&req={req_no}"
+
+
+def _is_platform_admin(user: dict[str, Any]) -> bool:
+    eff_roles = {
+        str(r).lower()
+        for r in (user.get("effective_role_codes") or user.get("roles") or [])
+    }
+    return bool(user.get("is_admin")) or "admin" in eff_roles or "it_admin" in eff_roles
+
+
+async def get_governance_settings(db: AsyncSession) -> dict[str, Any]:
+    """读取文控审批流程开关配置（历史作废强制锁死必须经部门主管审批）。"""
+    row = (
+        await db.execute(
+            text("SELECT * FROM dms_governance_settings WHERE id = 'default' LIMIT 1")
+        )
+    ).mappings().first()
+    if row is None:
+        return {
+            "require_manager_for_publish": False,
+            "require_manager_for_upgrade": False,
+            "require_manager_for_to_ai": False,
+            "require_manager_for_obsolete": True,
+            "allow_self_approve": True,
+            "updated_by": None,
+            "updated_at": None,
+        }
+    return {
+        "require_manager_for_publish": bool(row["require_manager_for_publish"]),
+        "require_manager_for_upgrade": bool(row["require_manager_for_upgrade"]),
+        "require_manager_for_to_ai": bool(row["require_manager_for_to_ai"]),
+        # 历史作废强制锁定必须经过部门经理审批，绝不允许关闭
+        "require_manager_for_obsolete": True,
+        "allow_self_approve": bool(row["allow_self_approve"]),
+        "updated_by": row["updated_by"],
+        "updated_at": _iso(row["updated_at"]),
+    }
+
+
+async def update_governance_settings(
+    db: AsyncSession,
+    *,
+    require_manager_for_publish: bool,
+    require_manager_for_upgrade: bool,
+    require_manager_for_to_ai: bool,
+    allow_self_approve: bool,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可调整文控审批开关配置",
+        )
+    now = utc_now_naive()
+    actor_name = str(actor.get("name") or actor.get("username") or "管理员")
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_governance_settings (
+                id, require_manager_for_publish, require_manager_for_upgrade,
+                require_manager_for_to_ai, require_manager_for_obsolete,
+                allow_self_approve, updated_by, updated_at
+            ) VALUES (
+                'default', :pub, :upg, :ai, true, :self_ok, :uby, :now
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                require_manager_for_publish = EXCLUDED.require_manager_for_publish,
+                require_manager_for_upgrade = EXCLUDED.require_manager_for_upgrade,
+                require_manager_for_to_ai = EXCLUDED.require_manager_for_to_ai,
+                require_manager_for_obsolete = true,
+                allow_self_approve = EXCLUDED.allow_self_approve,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at
+            """
+        ),
+        {
+            "pub": bool(require_manager_for_publish),
+            "upg": bool(require_manager_for_upgrade),
+            "ai": bool(require_manager_for_to_ai),
+            "self_ok": bool(allow_self_approve),
+            "uby": actor_name,
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="update_governance",
+        summary=(
+            f"更新文控审批开关：发布需主管={require_manager_for_publish}，"
+            f"升版需主管={require_manager_for_upgrade}，转AI需主管={require_manager_for_to_ai}，"
+            f"作废强制需主管=True，允许自审={allow_self_approve}"
+        ),
+        actor=actor,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return await get_governance_settings(db)
+
+
+async def list_dms_role_members(
+    db: AsyncSession, *, actor: dict[str, Any]
+) -> list[dict[str, Any]]:
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可管理文控与主管角色人员",
+        )
+    rows = (
+        await db.execute(
+            text(
+                """
+                SELECT u.id, u.name, u.title, d.name AS dept_name,
+                       COALESCE(
+                           ARRAY_AGG(r.role_code) FILTER (WHERE r.role_code IS NOT NULL),
+                           ARRAY[]::text[]
+                       ) AS roles
+                FROM sys_users u
+                LEFT JOIN sys_departments d ON d.id = u.primary_dept_id
+                LEFT JOIN sys_user_roles r ON r.user_id = u.id
+                WHERE u.is_active = true
+                GROUP BY u.id, u.name, u.title, d.name
+                ORDER BY u.name ASC
+                LIMIT 300
+                """
+            )
+        )
+    ).mappings().all()
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        role_set = {str(x).lower() for x in (r["roles"] or [])}
+        items.append(
+            {
+                "id": str(r["id"]),
+                "name": str(r["name"]),
+                "dept_name": str(r["dept_name"]) if r["dept_name"] else None,
+                "title": str(r["title"]) if r["title"] else None,
+                "is_controller": "dms_controller" in role_set,
+                "is_manager": "dms_manager" in role_set,
+                "is_admin": bool(role_set & {"admin", "it_admin"}),
+            }
+        )
+    return items
+
+
+async def update_dms_role_members(
+    db: AsyncSession,
+    *,
+    controller_user_ids: list[str],
+    manager_user_ids: list[str],
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    """批量维护文控专员（dms_controller）与部门审批主管（dms_manager）人员名单，不影响其他业务角色。"""
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可调整文控专员与部门主管名单",
+        )
+    ctrl_ids = sorted({str(u).strip() for u in controller_user_ids if str(u).strip()})
+    mgr_ids = sorted({str(u).strip() for u in manager_user_ids if str(u).strip()})
+
+    await db.execute(text("DELETE FROM sys_user_roles WHERE role_code = 'dms_controller'"))
+    for uid in ctrl_ids:
+        await db.execute(
+            text(
+                "INSERT INTO sys_user_roles (user_id, role_code) VALUES (:uid, 'dms_controller') ON CONFLICT DO NOTHING"
+            ),
+            {"uid": uid},
+        )
+    await db.execute(text("DELETE FROM sys_user_roles WHERE role_code = 'dms_manager'"))
+    for uid in mgr_ids:
+        await db.execute(
+            text(
+                "INSERT INTO sys_user_roles (user_id, role_code) VALUES (:uid, 'dms_manager') ON CONFLICT DO NOTHING"
+            ),
+            {"uid": uid},
+        )
+    await _write_audit(
+        db,
+        action="update_dms_roles",
+        summary=f"更新文控角色名单：文控专员 {len(ctrl_ids)} 人，部门审批主管 {len(mgr_ids)} 人",
+        actor=actor,
+        detail={"controllers": ctrl_ids, "managers": mgr_ids},
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return await list_dms_role_members(db, actor=actor)
+
+
+def _needs_manager_approval(gov: dict[str, Any], action_type: str) -> bool:
+    if action_type == "obsolete":
+        return True
+    if action_type == "publish":
+        return bool(gov.get("require_manager_for_publish"))
+    if action_type == "upgrade":
+        return bool(gov.get("require_manager_for_upgrade"))
+    if action_type == "to_ai":
+        return bool(gov.get("require_manager_for_to_ai"))
+    return False
+
+
+async def _user_has_role(db: AsyncSession, user_id: str, role_code: str) -> bool:
+    hit = (
+        await db.execute(
+            text(
+                "SELECT 1 FROM sys_user_roles WHERE user_id = :uid AND role_code = :rc LIMIT 1"
+            ),
+            {"uid": user_id, "rc": role_code},
+        )
+    ).first()
+    return hit is not None
+
+
+async def _validate_assignees_for_submit(
+    db: AsyncSession,
+    *,
+    gov: dict[str, Any],
+    action_type: str,
+    manager_id: str | None,
+    controller_id: str | None,
+) -> tuple[bool, dict[str, str | None], dict[str, str | None]]:
+    """提交前强校验归口文控（必选且须有 dms_controller 角色）与部门主管（按策略/作废必选且须有 dms_manager 角色）。"""
+    req_manager = _needs_manager_approval(gov, action_type)
+    clean_ctrl = (controller_id or "").strip() or None
+    clean_mgr = (manager_id or "").strip() or None
+
+    if not clean_ctrl:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="必须明确指定归口文控专员（仅具备「文控专员」角色的人员可选）",
+        )
+    if not await _user_has_role(db, clean_ctrl, "dms_controller"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="所选人员不具备「文控专员 (dms_controller)」角色，请联系管理员在文控治理设置中授权",
+        )
+    ctrl_info = await _lookup_user_info(db, clean_ctrl)
+
+    if req_manager:
+        if not clean_mgr:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "历史作废属于高风险操作，必须指定「部门主管」先行审批"
+                    if action_type == "obsolete"
+                    else "当前流程已开启部门主管审批，必须指定审核部门主管"
+                ),
+            )
+        if not await _user_has_role(db, clean_mgr, "dms_manager"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="所选主管不具备「部门主管 (dms_manager)」角色，请联系管理员在文控治理设置中授权",
+            )
+        mgr_info = await _lookup_user_info(db, clean_mgr)
+    else:
+        mgr_info = {"id": None, "name": None, "dingtalk_userid": None}
+
+    return req_manager, mgr_info, ctrl_info
+
+
+async def _inspect_single_path_encryption(
+    syno: SynologyClient,
+    *,
+    nas_path: str,
+) -> dict[str, Any]:
+    """通过 SynologyClient 读取文件前 512B，执行天锐/新锐绿盾透明加密检测。"""
+    norm = "/" + (nas_path or "").strip("/")
+    fname = Path(norm).name
+    if not settings.DMS_ENCRYPTION_CHECK_ENABLED:
+        return {
+            "path": norm,
+            "file_name": fname,
+            "checked": False,
+            "encrypted": False,
+            "status": "skipped",
+            "detected_signature": None,
+            "expected_magic": None,
+            "actual_hex_prefix": None,
+            "message": "系统已关闭加密头检测开关",
+        }
+    head = await syno.read_file_head(path=norm, max_bytes=512)
+    return inspect_file_header(
+        path=norm,
+        file_name=fname,
+        header=head,
+        extra_signatures_hex=settings.DMS_ENCRYPTION_EXTRA_SIGNATURES_HEX,
+    )
+
+
+async def inspect_nas_files_encryption(
+    db: AsyncSession,
+    *,
+    nas_paths: list[str],
+    user: dict[str, Any],
+) -> dict[str, Any]:
+    """提交移交前批量 512B 绿盾加密头快检（零流量；严禁跨人窥探其他员工 home）。"""
+    nas_username = await resolve_user_nas_username(db, user)
+    homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    my_home_prefix = f"{homes_root}/{nas_username}/"
+    allowed_zone_prefixes = tuple(f"{_zone_root_path(z).rstrip('/')}/" for z in ALL_ROOT_ZONES)
+    is_admin = _is_platform_admin(user)
+
+    cleaned_paths: list[str] = []
+    for raw in nas_paths[:30]:
+        norm = "/" + (raw or "").strip("/")
+        if not norm or norm == "/" or ".." in norm.split("/"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"非法的文件路径：{raw}",
+            )
+        if norm.startswith(f"{homes_root}/") and not norm.startswith(my_home_prefix) and not is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="严禁检测其他员工的个人 home 目录文件",
+            )
+        if (
+            not norm.startswith(my_home_prefix)
+            and not norm.startswith(allowed_zone_prefixes)
+            and not is_admin
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"无权检测该路径文件：{norm}",
+            )
+        if norm not in cleaned_paths:
+            cleaned_paths.append(norm)
+
+    enabled = bool(settings.DMS_ENCRYPTION_CHECK_ENABLED)
+    block_on_detect = bool(settings.DMS_ENCRYPTION_BLOCK_ON_DETECT)
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    items: list[dict[str, Any]] = []
+    if cleaned_paths:
+        async with SynologyClient(mode=eff_mode) as syno:
+            for p in cleaned_paths:
+                items.append(await _inspect_single_path_encryption(syno, nas_path=p))
+
+    enc_cnt = sum(1 for it in items if it.get("encrypted"))
+    return {
+        "enabled": enabled,
+        "block_on_detect": block_on_detect,
+        "has_encrypted": enc_cnt > 0,
+        "encrypted_count": enc_cnt,
+        "items": items,
+    }
+
+
+async def _enforce_plaintext_or_raise(
+    syno: SynologyClient,
+    *,
+    nas_path: str,
+) -> dict[str, Any]:
+    """移交待审前最后一道硬门禁：若检测到绿盾加密且启用了拦截开关，则直接 400 阻断。"""
+    res = await _inspect_single_path_encryption(syno, nas_path=nas_path)
+    if (
+        settings.DMS_ENCRYPTION_CHECK_ENABLED
+        and settings.DMS_ENCRYPTION_BLOCK_ON_DETECT
+        and res.get("encrypted")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(res.get("message") or "检测到文件仍为绿盾加密态，请先解密后再移交"),
+        )
+    return res
 
 
 # ==================== 1. 个人 home 目录浏览 & 检出修订草稿 ====================
@@ -1070,6 +1438,7 @@ async def create_coded_copy_in_home(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"源路径不存在或不是文件：{src}",
             )
+        await _enforce_plaintext_or_raise(syno, nas_path=src)
         if eff_mode == "live":
             existing_target = await syno.get_file_info(path=copy_nas_path)
             if existing_target is not None:
@@ -1127,6 +1496,8 @@ async def recode_document_as_new_copy(
     change_reason: str,
     manager_id: str | None,
     controller_id: str | None,
+    suppress_notify: bool = False,
+    batch_total: int | None = None,
     applicant: dict[str, Any],
     base_url: str,
     client_ip: str | None = None,
@@ -1212,14 +1583,25 @@ async def recode_document_as_new_copy(
                 new_name=inbox_target_name,
             )
 
-    mgr_info = await _lookup_user_info(db, manager_id)
-    ctrl_info = await _lookup_user_info(db, controller_id)
+    gov = await get_governance_settings(db)
+    req_manager, mgr_info, ctrl_info = await _validate_assignees_for_submit(
+        db,
+        gov=gov,
+        action_type="publish",
+        manager_id=manager_id,
+        controller_id=controller_id,
+    )
+    init_status = "pending_manager" if req_manager else "pending_controller"
+    init_mgr_status = "pending" if req_manager else "skipped"
+    first_notify_uid = mgr_info["dingtalk_userid"] if req_manager else ctrl_info["dingtalk_userid"]
+    first_stage_label = "主管把关" if req_manager else "文控直审"
+
     full_reason = f"[由 {old_doc['doc_code']} 改编码另存新份，原文档保留] {change_reason.strip()}"
     notify_receipt = await send_dingtalk_work_card(
-        dingtalk_userids=[mgr_info["dingtalk_userid"]] if mgr_info["dingtalk_userid"] else [],
+        dingtalk_userids=[first_notify_uid] if first_notify_uid else [],
         title=f"[文控待审] 改编码另存新份：{eff_title} ({norm_code})",
         markdown_body=(
-            f"### 改编码另存新份待办（原文档 `{old_doc['doc_code']}` 保留不动）\n"
+            f"### 改编码另存新份待办（{first_stage_label} · 原文档 `{old_doc['doc_code']}` 保留不动）\n"
             f"- **单号**：{req_no}\n"
             f"- **新编码**：`{norm_code}`\n"
             f"- **目标路径**：`{check['target_nas_path']}`\n"
@@ -1249,9 +1631,9 @@ async def recode_document_as_new_copy(
                 :src_path, :orig_fn, :std_fn, :file_size, :mime_type,
                 :inbox_path, :target_path,
                 :app_id, :app_name,
-                :mgr_id, :mgr_name, 'pending',
+                :mgr_id, :mgr_name, :mgr_st,
                 :ctrl_id, :ctrl_name, 'pending',
-                CAST(:notify_log AS jsonb), 'pending_manager', :now, :now
+                CAST(:notify_log AS jsonb), :init_st, :now, :now
             )
             """
         ),
@@ -1280,9 +1662,11 @@ async def recode_document_as_new_copy(
             "app_name": str(applicant.get("name") or applicant.get("username") or "员工"),
             "mgr_id": mgr_info["id"],
             "mgr_name": mgr_info["name"],
+            "mgr_st": init_mgr_status,
             "ctrl_id": ctrl_info["id"],
             "ctrl_name": ctrl_info["name"],
             "notify_log": json.dumps([notify_receipt], ensure_ascii=False),
+            "init_st": init_status,
             "now": now,
         },
     )
@@ -1491,16 +1875,20 @@ async def get_dms_overview(
         ).scalar_one()
         or 0
     )
+    uid_str = str(user.get("id") or "")
     req_stats = (
         await db.execute(
             text(
                 """
                 SELECT
                     COUNT(*) FILTER (WHERE status = 'pending_manager') AS pm,
-                    COUNT(*) FILTER (WHERE status = 'pending_controller') AS pc
+                    COUNT(*) FILTER (WHERE status = 'pending_controller') AS pc,
+                    COUNT(*) FILTER (WHERE status = 'pending_manager' AND manager_id = :uid) AS my_pm,
+                    COUNT(*) FILTER (WHERE status = 'pending_controller' AND controller_id = :uid) AS my_pc
                 FROM dms_change_requests
                 """
-            )
+            ),
+            {"uid": uid_str},
         )
     ).mappings().one()
 
@@ -1576,8 +1964,18 @@ async def get_dms_overview(
         for r in reviewer_rows
     ]
 
+    controllers = [
+        r for r in reviewers if "dms_controller" in {x.lower() for x in r["roles"]}
+    ]
+    managers = [
+        r for r in reviewers if "dms_manager" in {x.lower() for x in r["roles"]}
+    ]
+    gov_settings = await get_governance_settings(db)
+
     eff_roles = {str(r).lower() for r in (user.get("effective_role_codes") or user.get("roles") or [])}
-    is_admin = bool(user.get("is_admin")) or "admin" in eff_roles or "it_admin" in eff_roles
+    is_admin = _is_platform_admin(user)
+    is_dms_controller = "dms_controller" in eff_roles or any(c["id"] == uid_str for c in controllers)
+    is_dms_manager = "dms_manager" in eff_roles or any(m["id"] == uid_str for m in managers)
     can_view_smb = is_admin or bool(eff_roles & {"eng_tech", "rd_center"})
     my_nas_username = await resolve_user_nas_username(db, user)
     homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
@@ -1663,6 +2061,11 @@ async def get_dms_overview(
         "archived_versions": archived_versions,
         "pending_manager_count": int(req_stats["pm"] or 0),
         "pending_controller_count": int(req_stats["pc"] or 0),
+        "my_pending_manager_count": int(req_stats["my_pm"] or 0),
+        "my_pending_controller_count": int(req_stats["my_pc"] or 0),
+        "is_dms_controller": is_dms_controller,
+        "is_dms_manager": is_dms_manager,
+        "is_dms_admin": is_admin,
         "active_share_links": active_shares,
         "my_checked_out_count": my_checkouts,
         "synology_mode": (settings.SYNOLOGY_MODE or "mock").strip().lower(),
@@ -1676,6 +2079,9 @@ async def get_dms_overview(
         "zones": zones_catalog,
         "coding_rules": get_coding_rules_catalog(),
         "departments": departments,
+        "governance": gov_settings,
+        "controllers": controllers,
+        "managers": managers,
         "reviewers": reviewers,
     }
 
@@ -1938,6 +2344,8 @@ async def submit_transfer_request(
     auto_rename_to_standard: bool,
     manager_id: str | None,
     controller_id: str | None,
+    suppress_notify: bool = False,
+    batch_total: int | None = None,
     applicant: dict[str, Any],
     base_url: str,
     client_ip: str | None = None,
@@ -2121,6 +2529,8 @@ async def submit_transfer_request(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"群晖源路径不存在或不是文件：{eff_source_path}",
                 )
+            # 移交待审前 512B 绿盾透明加密硬检测拦截（仅读前 512 字节，零流量）
+            await _enforce_plaintext_or_raise(syno, nas_path=eff_source_path)
             file_size = int(finfo.get("size") or 0)
             await syno.copy_file(
                 src_path=eff_source_path,
@@ -2138,8 +2548,16 @@ async def submit_transfer_request(
         file_size = int(existing_doc["file_size"] or 0)
         mime_type = existing_doc["mime_type"] or mime_type
 
-    mgr_info = await _lookup_user_info(db, manager_id)
-    ctrl_info = await _lookup_user_info(db, controller_id)
+    gov = await get_governance_settings(db)
+    req_manager, mgr_info, ctrl_info = await _validate_assignees_for_submit(
+        db,
+        gov=gov,
+        action_type=action_type,
+        manager_id=manager_id,
+        controller_id=controller_id,
+    )
+    init_status = "pending_manager" if req_manager else "pending_controller"
+    init_mgr_status = "pending" if req_manager else "skipped"
 
     action_label = {
         "publish": "新文件发布移交",
@@ -2148,20 +2566,45 @@ async def submit_transfer_request(
         "to_ai": "移交 AI 知识语料库",
     }.get(action_type, action_type)
 
-    notify_receipt = await send_dingtalk_work_card(
-        dingtalk_userids=[mgr_info["dingtalk_userid"]] if mgr_info["dingtalk_userid"] else [],
-        title=f"[文控待审] {action_label}：{title}",
-        markdown_body=(
-            f"### 文控移交待办（主管把关）\n"
-            f"- **单号**：{req_no}\n"
-            f"- **文档**：{title}（`{check['proposed_version']}`）\n"
-            f"- **发起人**：{applicant.get('name') or '员工'}\n"
-            f"- **NAS 目标路径**：`{check['target_nas_path']}`\n"
-            f"- **说明**：{change_reason}\n"
-        ),
-        action_title="前往平台一键审批",
-        action_url=_platform_action_url(base_url, req_no),
-    )
+    first_notify_uid = mgr_info["dingtalk_userid"] if req_manager else ctrl_info["dingtalk_userid"]
+    first_stage_label = "主管把关" if req_manager else "文控专员直审"
+
+    if suppress_notify:
+        notify_receipt: dict[str, Any] = {
+            "channel": "dingtalk_work_card",
+            "mode": (settings.DINGTALK_SYNC_MODE or "mock").strip().lower(),
+            "status": "merged_into_batch",
+            "recipients": [first_notify_uid] if first_notify_uid else [],
+            "title": f"[文控待审] {action_label}：{title}",
+            "sent_at": now.isoformat(),
+        }
+    else:
+        is_batch_summary = bool(batch_total and batch_total > 1)
+        card_title = (
+            f"[文控待审] 批量{action_label}（共 {batch_total} 份）"
+            if is_batch_summary
+            else f"[文控待审] {action_label}：{title}"
+        )
+        batch_line = (
+            f"- **本批提交份数**：共 **{batch_total} 份**（已合并为 1 条个人通知防刷屏）\n"
+            if is_batch_summary
+            else ""
+        )
+        notify_receipt = await send_dingtalk_work_card(
+            dingtalk_userids=[first_notify_uid] if first_notify_uid else [],
+            title=card_title,
+            markdown_body=(
+                f"### 文控移交待办（{first_stage_label}）\n"
+                f"{batch_line}"
+                f"- **最新单号**：{req_no}\n"
+                f"- **文档**：{title}（`{check['proposed_version']}`）\n"
+                f"- **发起人**：{applicant.get('name') or '员工'}\n"
+                f"- **NAS 目标路径**：`{check['target_nas_path']}`\n"
+                f"- **说明**：{change_reason}\n"
+            ),
+            action_title="前往平台一键审批",
+            action_url=_platform_action_url(base_url, req_no),
+        )
 
     await db.execute(
         text(
@@ -2183,9 +2626,9 @@ async def submit_transfer_request(
                 :src_path, :orig_fn, :std_fn, :file_size, :mime_type,
                 :inbox_path, :target_path,
                 :app_id, :app_name,
-                :mgr_id, :mgr_name, 'pending',
+                :mgr_id, :mgr_name, :mgr_st,
                 :ctrl_id, :ctrl_name, 'pending',
-                CAST(:notify_log AS jsonb), 'pending_manager', :now, :now
+                CAST(:notify_log AS jsonb), :init_st, :now, :now
             )
             """
         ),
@@ -2220,9 +2663,11 @@ async def submit_transfer_request(
             "app_name": str(applicant.get("name") or applicant.get("username") or "员工"),
             "mgr_id": mgr_info["id"],
             "mgr_name": mgr_info["name"],
+            "mgr_st": init_mgr_status,
             "ctrl_id": ctrl_info["id"],
             "ctrl_name": ctrl_info["name"],
             "notify_log": json.dumps([notify_receipt], ensure_ascii=False),
+            "init_st": init_status,
             "now": now,
         },
     )
@@ -2263,6 +2708,7 @@ async def list_change_requests(
     *,
     status_filter: str | None = None,
     applicant_id: str | None = None,
+    assigned_user_id: str | None = None,
     limit: int = 80,
 ) -> list[dict[str, Any]]:
     conds = ["1=1"]
@@ -2273,6 +2719,12 @@ async def list_change_requests(
     if applicant_id:
         conds.append("applicant_id = :aid")
         params["aid"] = applicant_id
+    if assigned_user_id:
+        conds.append(
+            "((status = 'pending_manager' AND manager_id = :auid) "
+            "OR (status = 'pending_controller' AND controller_id = :auid))"
+        )
+        params["auid"] = assigned_user_id
     rows = (
         await db.execute(
             text(
@@ -2314,6 +2766,23 @@ async def manager_decide_request(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"当前工单状态为 {row['status']}，不在部门主管审批阶段",
+        )
+
+    actor_id = str(actor.get("id") or "")
+    assigned_mgr_id = str(row["manager_id"] or "")
+    if actor_id != assigned_mgr_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"您不是该工单指定的部门主管（当前指派给：{row['manager_name'] or assigned_mgr_id}）。"
+                "如需代审或选错主管，请由管理员或原主管先执行「转委派」留痕后再审核。"
+            ),
+        )
+    gov = await get_governance_settings(db)
+    if not gov["allow_self_approve"] and actor_id == str(row["applicant_id"]):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="当前已开启审批回避策略，不能审批本人提交的工单，请转委派给其他部门主管",
         )
 
     now = utc_now_naive()
@@ -2461,6 +2930,29 @@ async def controller_decide_and_execute(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"当前工单状态为 {row['status']}，尚未进入文控核验阶段",
+        )
+
+    actor_id = str(actor.get("id") or "")
+    assigned_ctrl_id = str(row["controller_id"] or "")
+    if actor_id != assigned_ctrl_id:
+        if _is_platform_admin(actor):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"管理员不能直接越权代审他人名下的文控单（当前归口文控：{row['controller_name'] or assigned_ctrl_id}）。"
+                    "请先点击「转委派」明确转委派给您本人并填写委派原因留痕后再执行审核。"
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"文控专员仅可审核指派给本人的工单（当前归口文控：{row['controller_name'] or assigned_ctrl_id}）。",
+        )
+    gov = await get_governance_settings(db)
+    is_self_approve = actor_id == str(row["applicant_id"])
+    if not gov["allow_self_approve"] and is_self_approve:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="当前已开启审批回避策略，不能自审本人提交的工单，请点击「转委派」交由其他文控专员审核",
         )
 
     now = utc_now_naive()
@@ -2974,6 +3466,9 @@ async def controller_decide_and_execute(
         result_doc_id = doc_id
         exec_summary = f"[{eff_mode.upper()}] NAS 内部作废封存完成（未物理删除）：移入 {obs_full_path}"
 
+    if is_self_approve:
+        exec_summary = f"{exec_summary} [自审标记]"
+
     app_info = await _lookup_user_info(db, str(row["applicant_id"]))
     done_receipt = await send_dingtalk_work_card(
         dingtalk_userids=[app_info["dingtalk_userid"]] if app_info["dingtalk_userid"] else [],
@@ -3033,6 +3528,227 @@ async def controller_decide_and_execute(
         "request": _serialize_request(updated),
         "document_id": result_doc_id,
         "message": exec_summary,
+    }
+
+
+async def reassign_request_approver(
+    db: AsyncSession,
+    *,
+    req_id: str,
+    target_role: str,
+    target_user_id: str,
+    reason: str,
+    actor: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """明确转委派文控专员或部门主管（选错文控改派 / 请假转交 / 管理员明确转委派给自己代审均完整留痕）。"""
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文控审批单不存在")
+
+    cur_status = str(row["status"])
+    if cur_status not in ("pending_manager", "pending_controller"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"工单当前状态为 {cur_status}，仅待审中的工单支持转委派",
+        )
+
+    actor_id = str(actor.get("id") or "")
+    actor_name = str(actor.get("name") or actor.get("username") or "用户")
+    is_admin = _is_platform_admin(actor)
+    is_applicant = actor_id == str(row["applicant_id"])
+    clean_target_id = target_user_id.strip()
+    clean_reason = reason.strip()
+
+    if target_role == "manager":
+        if cur_status != "pending_manager":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="当前工单不在部门主管审批阶段，无需转委派部门主管",
+            )
+        cur_id = str(row["manager_id"] or "")
+        cur_name = str(row["manager_name"] or cur_id or "未指定")
+        if not (is_admin or is_applicant or actor_id == cur_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="仅原指派主管、发起人本人或平台管理员可执行部门主管转委派",
+            )
+        if clean_target_id == cur_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="新主管不能与当前主管相同")
+        is_admin_takeover = is_admin and clean_target_id == actor_id
+        if not is_admin_takeover and not await _user_has_role(db, clean_target_id, "dms_manager"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="转委派目标人员不具备「部门主管 (dms_manager)」角色",
+            )
+        new_info = (
+            {"id": actor_id, "name": actor_name, "dingtalk_userid": None}
+            if is_admin_takeover and clean_target_id == "dev-admin"
+            else await _lookup_user_info(db, clean_target_id)
+        )
+        col_id, col_name, role_label = "manager_id", "manager_name", "部门主管"
+    else:
+        cur_id = str(row["controller_id"] or "")
+        cur_name = str(row["controller_name"] or cur_id or "未指定")
+        if not (is_admin or is_applicant or actor_id == cur_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="仅当前指派文控专员、发起人本人或平台管理员可执行文控转委派",
+            )
+        if clean_target_id == cur_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="新文控专员不能与当前文控相同")
+        is_admin_takeover = is_admin and clean_target_id == actor_id
+        if not is_admin_takeover and not await _user_has_role(db, clean_target_id, "dms_controller"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="转委派目标人员不具备「文控专员 (dms_controller)」角色",
+            )
+        new_info = (
+            {"id": actor_id, "name": actor_name, "dingtalk_userid": None}
+            if is_admin_takeover and clean_target_id == "dev-admin"
+            else await _lookup_user_info(db, clean_target_id)
+        )
+        col_id, col_name, role_label = "controller_id", "controller_name", "文控专员"
+
+    now = utc_now_naive()
+    delegation_log = _parse_json_obj(row.get("delegation_log"), [])
+    notify_log = _parse_json_obj(row["dingtalk_notify_log"], [])
+    delegation_entry = {
+        "at": now.isoformat(),
+        "role": target_role,
+        "from_id": cur_id,
+        "from_name": cur_name,
+        "to_id": new_info["id"],
+        "to_name": new_info["name"],
+        "by_id": actor_id,
+        "by_name": actor_name,
+        "is_admin_takeover": is_admin_takeover,
+        "reason": clean_reason,
+    }
+    delegation_log.append(delegation_entry)
+
+    takeover_tag = "（管理员明确转委派代审）" if is_admin_takeover else ""
+    req_no = str(row["req_no"])
+    title = str(row["title"])
+    receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[new_info["dingtalk_userid"]] if new_info["dingtalk_userid"] else [],
+        title=f"[文控转委派] {title} ({req_no})",
+        markdown_body=(
+            f"### {role_label}转委派通知{takeover_tag}\n"
+            f"- **单号**：{req_no}\n"
+            f"- **原{role_label}**：{cur_name} → **新{role_label}**：{new_info['name']}\n"
+            f"- **操作人**：{actor_name}\n"
+            f"- **转委派原因**：{clean_reason}\n"
+        ),
+        action_title="前往平台审核",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+    notify_log.append(receipt)
+
+    await db.execute(
+        text(
+            f"""
+            UPDATE dms_change_requests
+            SET {col_id} = :new_id,
+                {col_name} = :new_name,
+                delegation_log = CAST(:dlog AS jsonb),
+                dingtalk_notify_log = CAST(:nlog AS jsonb),
+                updated_at = :now
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": req_id,
+            "new_id": new_info["id"],
+            "new_name": new_info["name"],
+            "dlog": json.dumps(delegation_log, ensure_ascii=False),
+            "nlog": json.dumps(notify_log, ensure_ascii=False),
+            "now": now,
+        },
+    )
+    summary = (
+        f"将 {req_no} 的{role_label}由 {cur_name} 转委派给 {new_info['name']}{takeover_tag}："
+        f"{clean_reason}"
+    )
+    await _write_audit(
+        db,
+        action=f"reassign_{target_role}",
+        summary=summary,
+        actor=actor,
+        document_id=row["document_id"],
+        request_id=req_id,
+        detail=delegation_entry,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    updated = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return {
+        "request": _serialize_request(updated),
+        "document_id": updated["document_id"],
+        "message": f"转委派成功：{summary}",
+    }
+
+
+async def withdraw_request(
+    db: AsyncSession,
+    *,
+    req_id: str,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """发起人（或管理员）在待审前撤回申请；若关联升版草稿检出记录，自动恢复 checked_out 方便修订重提。"""
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文控审批单不存在")
+    if str(row["status"]) not in ("pending_manager", "pending_controller"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"当前工单状态为 {row['status']}，已完结工单不可撤回",
+        )
+    actor_id = str(actor.get("id") or "")
+    if actor_id != str(row["applicant_id"]) and not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅发起人本人或平台管理员可撤回待审申请",
+        )
+    now = utc_now_naive()
+    if row.get("checkout_id"):
+        await db.execute(
+            text(
+                "UPDATE dms_draft_checkouts SET status = 'checked_out', request_id = NULL, updated_at = :now WHERE id = :cid"
+            ),
+            {"now": now, "cid": str(row["checkout_id"])},
+        )
+    await db.execute(
+        text(
+            "UPDATE dms_change_requests SET status = 'withdrawn', updated_at = :now WHERE id = :id"
+        ),
+        {"id": req_id, "now": now},
+    )
+    await _write_audit(
+        db,
+        action="withdraw_request",
+        summary=f"撤回待审申请 {row['req_no']}（{row['title']}）",
+        actor=actor,
+        document_id=row["document_id"],
+        request_id=req_id,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    updated = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().one()
+    return {
+        "request": _serialize_request(updated),
+        "document_id": updated["document_id"],
+        "message": f"已撤回申请 {row['req_no']}（若为升版修订已自动恢复草稿检出态）。",
     }
 
 

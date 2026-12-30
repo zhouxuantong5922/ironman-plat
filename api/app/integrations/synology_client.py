@@ -443,6 +443,62 @@ class SynologyClient:
             "mtime": int(t_obj.get("mtime") or 0),
         }
 
+    async def read_file_head(self, *, path: str, max_bytes: int = 512) -> bytes | None:
+        """零流量读取群晖文件前 max_bytes 字节（默认 512B），仅用于绿盾加密文件头快检。
+
+        采用 Range + 流式截断双保护：即便群晖未响应 Range，也在读满 max_bytes 后立即断开流，绝不中转大文件。
+        """
+        norm = "/" + path.strip("/")
+        limit = max(32, min(4096, int(max_bytes)))
+        if self.mode != "live":
+            from app.services.dms_encryption_guard import build_mock_file_head
+
+            return build_mock_file_head(norm)[:limit]
+
+        if self._client is None or not self.base_url:
+            return None
+
+        req_params: dict[str, Any] = {
+            "api": "SYNO.FileStation.Download",
+            "version": "2",
+            "method": "download",
+            "path": json_list_param([norm]),
+            "mode": "download",
+        }
+        if self._sid:
+            req_params["_sid"] = self._sid
+
+        url = f"{self.base_url}/webapi/entry.cgi"
+        buf = bytearray()
+        try:
+            async with self._client.stream(
+                "GET",
+                url,
+                params=req_params,
+                headers={"Range": f"bytes=0-{limit - 1}"},
+            ) as resp:
+                if resp.status_code not in (200, 206):
+                    logger.warning(
+                        "群晖文件头快检状态异常 path=%s status=%s", norm, resp.status_code
+                    )
+                    return None
+                ctype = (resp.headers.get("content-type") or "").lower()
+                async for chunk in resp.aiter_bytes(chunk_size=limit):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) >= limit:
+                        break
+                raw = bytes(buf[:limit])
+                # 若群晖返回了 JSON 错误体（如权限不足/路径不存在），不要误判为加密文件
+                if "application/json" in ctype and raw.lstrip().startswith(b'{"error"') or raw.lstrip().startswith(b'{"success":false'):
+                    logger.warning("群晖文件头快检返回 API 错误体 path=%s", norm)
+                    return None
+                return raw
+        except Exception:
+            logger.warning("群晖文件头快检异常 path=%s", norm, exc_info=True)
+            return None
+
     async def _copy_or_move(
         self,
         *,

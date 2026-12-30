@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
@@ -24,13 +24,22 @@ from app.schemas.dms import (
     DmsDocumentListResponse,
     DmsDraftCheckoutItem,
     DmsDraftCheckoutListResponse,
+    DmsEncryptionInspectItem,
+    DmsEncryptionInspectRequest,
+    DmsEncryptionInspectResponse,
     DmsGenerateCodeRequest,
     DmsGenerateCodeResponse,
+    DmsGovernanceSettingsItem,
+    DmsGovernanceSettingsUpdateRequest,
     DmsHomeBrowseResponse,
     DmsOverviewResponse,
     DmsProjectListResponse,
     DmsProjectSummaryItem,
+    DmsReassignRequest,
     DmsRecodeCopyRequest,
+    DmsRoleMemberItem,
+    DmsRoleMembersResponse,
+    DmsRoleMembersUpdateRequest,
     DmsShareLinkCreateRequest,
     DmsShareLinkItem,
     DmsTransferRequestCreate,
@@ -68,7 +77,7 @@ def _request_base_url(request: Request) -> str:
 @router.get(
     "/overview",
     response_model=DmsOverviewResponse,
-    summary="获取文控工作台统计、群晖跳转 URL、我的检出草稿数与审批人清单",
+    summary="获取文控工作台统计、群晖跳转 URL、文控/主管专属名单与审批开关",
 )
 async def dms_overview_endpoint(
     user: dict[str, Any] = Depends(get_current_user),
@@ -76,6 +85,81 @@ async def dms_overview_endpoint(
 ) -> DmsOverviewResponse:
     data = await dms_service.get_dms_overview(db, user=user)
     return DmsOverviewResponse(**data)
+
+
+@router.get(
+    "/governance/settings",
+    response_model=DmsGovernanceSettingsItem,
+    summary="获取文控审批流程开关配置（日常文控直审 / 废弃强制主管必审）",
+)
+async def get_dms_governance_settings_endpoint(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsGovernanceSettingsItem:
+    return DmsGovernanceSettingsItem(**(await dms_service.get_governance_settings(db)))
+
+
+@router.put(
+    "/governance/settings",
+    response_model=DmsGovernanceSettingsItem,
+    summary="管理员更新文控审批开关配置（废弃强制主管审批锁定不可关闭）",
+)
+async def update_dms_governance_settings_endpoint(
+    payload: DmsGovernanceSettingsUpdateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsGovernanceSettingsItem:
+    data = await dms_service.update_governance_settings(
+        db,
+        require_manager_for_publish=payload.require_manager_for_publish,
+        require_manager_for_upgrade=payload.require_manager_for_upgrade,
+        require_manager_for_to_ai=payload.require_manager_for_to_ai,
+        allow_self_approve=payload.allow_self_approve,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsGovernanceSettingsItem(**data)
+
+
+@router.get(
+    "/governance/role-members",
+    response_model=DmsRoleMembersResponse,
+    summary="管理员查看可配置的文控专员 (dms_controller) 与部门审批主管 (dms_manager) 人员名单",
+)
+async def list_dms_role_members_endpoint(
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsRoleMembersResponse:
+    items = await dms_service.list_dms_role_members(db, actor=user)
+    return DmsRoleMembersResponse(
+        items=[DmsRoleMemberItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.put(
+    "/governance/role-members",
+    response_model=DmsRoleMembersResponse,
+    summary="管理员批量设置文控专员与部门审批主管人员（直接同步 RBAC sys_user_roles）",
+)
+async def update_dms_role_members_endpoint(
+    payload: DmsRoleMembersUpdateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsRoleMembersResponse:
+    items = await dms_service.update_dms_role_members(
+        db,
+        controller_user_ids=payload.controller_user_ids,
+        manager_user_ids=payload.manager_user_ids,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsRoleMembersResponse(
+        items=[DmsRoleMemberItem(**i) for i in items],
+        total=len(items),
+    )
 
 
 @router.get(
@@ -202,13 +286,38 @@ async def recode_document_copy_endpoint(
 
 
 @router.post(
+    "/inspect-encryption",
+    response_model=DmsEncryptionInspectResponse,
+    summary="移交前 512B 零流量快检：自动识别天锐/新锐绿盾等透明加密文件并提示先解密",
+)
+async def inspect_encryption_endpoint(
+    payload: DmsEncryptionInspectRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsEncryptionInspectResponse:
+    data = await dms_service.inspect_nas_files_encryption(
+        db,
+        nas_paths=payload.nas_paths,
+        user=user,
+    )
+    return DmsEncryptionInspectResponse(
+        enabled=bool(data["enabled"]),
+        block_on_detect=bool(data["block_on_detect"]),
+        has_encrypted=bool(data["has_encrypted"]),
+        encrypted_count=int(data["encrypted_count"]),
+        items=[DmsEncryptionInspectItem(**it) for it in data["items"]],
+    )
+
+
+@router.post(
     "/validate-transfer",
     response_model=DmsTransferValidateResponse,
-    summary="移交前实时校验全域目标文件夹、源图禁传红线与文件名管理标准",
+    summary="移交前实时校验全域目标文件夹、源图禁传红线、512B 绿盾加密头与文件名管理标准",
 )
 async def validate_transfer_endpoint(
     payload: DmsTransferValidateRequest,
-    _user: dict[str, Any] = Depends(get_current_user),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
 ) -> DmsTransferValidateResponse:
     res = dms_service.validate_transfer_and_build_paths(
         action_type=payload.action_type,
@@ -228,6 +337,27 @@ async def validate_transfer_endpoint(
         source_nas_path=payload.source_nas_path,
         original_file_name=payload.original_file_name,
     )
+    if (
+        payload.source_nas_path
+        and payload.action_type in ("publish", "upgrade", "to_ai")
+        and not res.get("blocked_reason")
+    ):
+        try:
+            enc = await dms_service.inspect_nas_files_encryption(
+                db,
+                nas_paths=[payload.source_nas_path],
+                user=user,
+            )
+            first = (enc.get("items") or [None])[0]
+            if first:
+                res["encryption_status"] = first["status"]
+                if first.get("encrypted"):
+                    res["encryption_issue"] = first["message"]
+                    if enc.get("block_on_detect"):
+                        res["encryption_blocked"] = True
+                        res["blocked_reason"] = first["message"]
+        except (HTTPException, OSError, ValueError):
+            res["encryption_status"] = "unverified"
     return DmsTransferValidateResponse(**res)
 
 
@@ -349,11 +479,12 @@ async def list_dms_projects_endpoint(
 @router.get(
     "/requests",
     response_model=DmsChangeRequestListResponse,
-    summary="获取文控移交审批工单队列",
+    summary="获取文控移交审批工单队列（支持仅看转给我的待办）",
 )
 async def list_dms_requests_endpoint(
     status: str | None = Query(default=None),
     mine_only: bool = Query(default=False),
+    assigned_to_me: bool = Query(default=False),
     limit: int = Query(default=80, ge=1, le=200),
     user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_main_db),
@@ -362,6 +493,7 @@ async def list_dms_requests_endpoint(
         db,
         status_filter=status,
         applicant_id=str(user.get("id")) if mine_only else None,
+        assigned_user_id=str(user.get("id")) if assigned_to_me else None,
         limit=limit,
     )
     return DmsChangeRequestListResponse(
@@ -404,6 +536,8 @@ async def submit_dms_request_endpoint(
         auto_rename_to_standard=payload.auto_rename_to_standard,
         manager_id=payload.manager_id,
         controller_id=payload.controller_id,
+        suppress_notify=payload.suppress_notify,
+        batch_total=payload.batch_total,
         applicant=user,
         base_url=_request_base_url(request),
         client_ip=_client_ip(request),
@@ -461,6 +595,59 @@ async def controller_decide_endpoint(
         security_ok=payload.security_ok,
         actor=user,
         base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsApproveActionResponse(
+        request=DmsChangeRequestItem(**res["request"]),
+        document_id=res["document_id"],
+        message=res["message"],
+    )
+
+
+@router.post(
+    "/requests/{req_id}/reassign",
+    response_model=DmsApproveActionResponse,
+    summary="明确转委派文控专员或部门主管（选错文控改派 / 请假转交 / 管理员明确转委派代审）",
+)
+async def reassign_dms_request_endpoint(
+    req_id: str,
+    payload: DmsReassignRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsApproveActionResponse:
+    res = await dms_service.reassign_request_approver(
+        db,
+        req_id=req_id,
+        target_role=payload.target_role,
+        target_user_id=payload.target_user_id,
+        reason=payload.reason,
+        actor=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsApproveActionResponse(
+        request=DmsChangeRequestItem(**res["request"]),
+        document_id=res["document_id"],
+        message=res["message"],
+    )
+
+
+@router.post(
+    "/requests/{req_id}/withdraw",
+    response_model=DmsApproveActionResponse,
+    summary="发起人或管理员在待审前撤回申请（升版自动恢复草稿检出态）",
+)
+async def withdraw_dms_request_endpoint(
+    req_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsApproveActionResponse:
+    res = await dms_service.withdraw_request(
+        db,
+        req_id=req_id,
+        actor=user,
         client_ip=_client_ip(request),
     )
     return DmsApproveActionResponse(

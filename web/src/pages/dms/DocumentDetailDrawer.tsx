@@ -24,6 +24,8 @@ import {
   type DmsCodeSegment,
   type DmsDocumentItem,
   type DmsDraftCheckoutItem,
+  type DmsGovernanceSettingsItem,
+  type DmsReviewerOption,
   type DmsRootZone,
   fetchDmsDocumentDetail,
   generateDmsDocCodesApi,
@@ -37,6 +39,9 @@ import { Input } from "#components/ui/input";
 interface DocumentDetailDrawerProps {
   readonly docId: string | null;
   readonly canViewSmbSource: boolean;
+  readonly controllers?: readonly DmsReviewerOption[];
+  readonly managers?: readonly DmsReviewerOption[];
+  readonly governance?: DmsGovernanceSettingsItem;
   readonly onClose: () => void;
   readonly onCheckedOut: (checkout: DmsDraftCheckoutItem) => void;
   readonly onStartObsolete: (doc: DmsDocumentItem) => void;
@@ -46,6 +51,9 @@ interface DocumentDetailDrawerProps {
 export function DocumentDetailDrawer({
   docId,
   canViewSmbSource,
+  controllers = [],
+  managers = [],
+  governance,
   onClose,
   onCheckedOut,
   onStartObsolete,
@@ -71,6 +79,8 @@ export function DocumentDetailDrawer({
   const [recodeFormula, setRecodeFormula] = useState("");
   const [recodeTitle, setRecodeTitle] = useState("");
   const [recodeReason, setRecodeReason] = useState("");
+  const [recodeControllerId, setRecodeControllerId] = useState("");
+  const [recodeManagerId, setRecodeManagerId] = useState("");
   const [recodeBusy, setRecodeBusy] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -185,7 +195,11 @@ export function DocumentDetailDrawer({
   };
 
   const handleSubmitRecodeCopy = async () => {
-    if (!doc || !recodeCode.trim() || !recodeReason.trim()) return;
+    const needsMgr = Boolean(governance?.require_manager_for_publish);
+    const effCtrlId = recodeControllerId || controllers[0]?.id || "";
+    const effMgrId = recodeManagerId || managers[0]?.id || "";
+    if (!doc || !recodeCode.trim() || !recodeReason.trim() || !effCtrlId) return;
+    if (needsMgr && !effMgrId) return;
     setRecodeBusy(true);
     setMsg(null);
     try {
@@ -193,6 +207,8 @@ export function DocumentDetailDrawer({
         new_doc_code: recodeCode.trim(),
         new_title: recodeTitle.trim() || undefined,
         change_reason: recodeReason.trim(),
+        controller_id: effCtrlId,
+        manager_id: needsMgr ? effMgrId : undefined,
       });
       setShowRecodePanel(false);
       setRecodeReason("");
@@ -470,6 +486,48 @@ export function DocumentDetailDrawer({
                     value={recodeReason}
                     onChange={(e) => setRecodeReason(e.target.value)}
                   />
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-muted-foreground">归口文控专员 *</span>
+                      <select
+                        className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
+                        value={recodeControllerId || controllers[0]?.id || ""}
+                        onChange={(e) => setRecodeControllerId(e.target.value)}
+                      >
+                        {controllers.length === 0 ? (
+                          <option value="">尚未配置文控专员角色</option>
+                        ) : (
+                          controllers.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                              {c.dept_name ? ` · ${c.dept_name}` : ""}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </label>
+                    {governance?.require_manager_for_publish && (
+                      <label className="space-y-1">
+                        <span className="text-muted-foreground">审核部门主管 *</span>
+                        <select
+                          className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
+                          value={recodeManagerId || managers[0]?.id || ""}
+                          onChange={(e) => setRecodeManagerId(e.target.value)}
+                        >
+                          {managers.length === 0 ? (
+                            <option value="">尚未配置部门主管角色</option>
+                          ) : (
+                            managers.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}
+                                {m.dept_name ? ` · ${m.dept_name}` : ""}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+                    )}
+                  </div>
                   <div className="flex justify-end gap-2">
                     <Button
                       size="xs"
@@ -480,7 +538,12 @@ export function DocumentDetailDrawer({
                     </Button>
                     <Button
                       size="xs"
-                      disabled={recodeBusy || !recodeCode.trim() || !recodeReason.trim()}
+                      disabled={
+                        recodeBusy ||
+                        !recodeCode.trim() ||
+                        !recodeReason.trim() ||
+                        !(recodeControllerId || controllers[0]?.id)
+                      }
                       onClick={() => void handleSubmitRecodeCopy()}
                     >
                       {recodeBusy && <Loader2 className="size-3 animate-spin" />}

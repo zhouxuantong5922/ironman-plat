@@ -117,9 +117,15 @@ class Settings(BaseSettings):
     DINGTALK_REDIRECT_URI: str = "/auth/callback"
     DINGTALK_SYNC_ENABLED: bool = False
     DINGTALK_SYNC_MODE: str = "mock"  # mock | live
-    DINGTALK_SYNC_INTERVAL_MINUTES: int = 60
+    # 通讯录自动同步默认每月 1 次（43200 分钟 = 30 天），平时有人员入离职按需手动点击同步，最大限度节省付费 API 额度
+    DINGTALK_SYNC_INTERVAL_MINUTES: int = 43200
     DINGTALK_API_TIMEOUT_SECONDS: float = 20.0
-    DINGTALK_AGENT_ID: str = ""  # 钉钉企业内部应用 AgentId（用于审批方案 A 推送工作通知卡片）
+    # 钉钉全局限流保护（企业上限 20 并发：平台侧严格压在最大并发 5 + QPS 5，留足 15 并发给其他应用）
+    DINGTALK_MAX_CONCURRENCY: int = 5
+    DINGTALK_QPS_LIMIT: float = 5.0
+    # 工作通知每日预算软保护（0 表示不限；防止异常循环刷爆月度 1 万付费 API 额度）
+    DINGTALK_NOTIFY_DAILY_CAP: int = 300
+    DINGTALK_AGENT_ID: str = ""  # 钉钉企业内部应用 AgentId（用于审批方案 A 推送个人工作通知卡片）
 
     # 公共 OIDC 身份中台（钉钉登录转标准 OIDC 1.0，供群晖 DSM / WeKnora / Grafana 等通用接入）
     OIDC_ISSUER: str = ""  # 留空时按请求头自动推导 http(s)://<host>/api/oidc
@@ -147,6 +153,10 @@ class Settings(BaseSettings):
     SYNOLOGY_ARCHIVE_ROOT: str = "/ARC_历史归档冷库"
     SYNOLOGY_HOMES_ROOT: str = "/homes"
     DMS_LOCAL_STORAGE_DIR: str = "data/dms_storage"
+    # 提交移交前 512B 透明加密文件头（天锐/新锐绿盾等）自动检测拦截开关
+    DMS_ENCRYPTION_CHECK_ENABLED: bool = True
+    DMS_ENCRYPTION_BLOCK_ON_DETECT: bool = True
+    DMS_ENCRYPTION_EXTRA_SIGNATURES_HEX: str = ""  # 可选：逗号分隔十六进制加密头特征（如 54524C44,4C44454E43）
     PLATFORM_PUBLIC_URL: str = ""  # 钉钉审批工作通知卡片跳转链接前缀（留空时自动取请求域名）
 
     @property
