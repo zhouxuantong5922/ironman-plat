@@ -9,6 +9,9 @@ export interface HealthResponse {
   node_env?: string;
   ys_sync_enabled?: boolean;
   ys_sync_mode?: string;
+  db_revision?: string | null;
+  db_head?: string | null;
+  db_schema_synced?: boolean;
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {

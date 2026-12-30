@@ -688,6 +688,33 @@ export default function AppLayout() {
 
           {/* 主画布：流式铺满右侧全宽，去除 max-w-7xl 两侧留白，最大化空间利用率与表格可读性 */}
           <main className="flex min-w-0 w-full flex-1 flex-col gap-4 px-3 py-3.5 sm:px-4 lg:px-5 lg:py-4">
+            {data && data.db_schema_synced === false && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+                <div className="flex items-center gap-2">
+                  <span className="inline-block size-2 animate-pulse rounded-full bg-rose-600" />
+                  <span>
+                    <strong>数据库迁移版本未对齐：</strong>
+                    当前库版本 <code className="font-mono font-semibold">{data.db_revision || "未知"}</code> ≠ 代码要求{" "}
+                    <code className="font-mono font-semibold">{data.db_head || "未知"}</code>，部分新增功能将报错。请运维执行{" "}
+                    <code className="rounded bg-rose-100 px-1 py-0.5 font-mono dark:bg-rose-900/60">
+                      bash scripts/deploy_prod.sh &lt;版本号&gt;
+                    </code>{" "}
+                    或{" "}
+                    <code className="rounded bg-rose-100 px-1 py-0.5 font-mono dark:bg-rose-900/60">
+                      docker compose run --rm --no-deps api alembic upgrade head
+                    </code>
+                    。
+                  </span>
+                </div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void refetch()}
+                >
+                  重新检查
+                </Button>
+              </div>
+            )}
             {uiMode === "SIMPLE" && !isCurrentPlanned && (
               <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-[13px] dark:border-emerald-900 dark:bg-emerald-950/30">
                 <span className="shrink-0 font-bold text-emerald-800 dark:text-emerald-300">

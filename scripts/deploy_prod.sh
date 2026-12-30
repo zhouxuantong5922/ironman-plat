@@ -240,12 +240,26 @@ if [ "${MODE}" != "rollback" ]; then
 fi
 
 if [ "${MODE}" = "all" ]; then
-    backup_db_schema "${TARGET_TAG}"
-    echo "==> 执行 Alembic 增量迁移 (alembic upgrade head)"
-    run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade head
-    verify_db_at_head "${TARGET_TAG}"
+    echo "==> [智能对齐] 检查生产库 Alembic 版本是否落后于新镜像 ${TARGET_TAG}"
+    PRE_CURR="$(run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic current 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
+    PRE_HEAD="$(run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic heads 2>/dev/null | grep -oE '[0-9a-f]{12}' | head -n 1 || true)"
+    echo "    生产库当前版本 : ${PRE_CURR:-<未初始化>}"
+    echo "    镜像要求 head  : ${PRE_HEAD:-<未知>}"
+    if [ -n "${PRE_CURR}" ] && [ -n "${PRE_HEAD}" ] && [ "${PRE_CURR}" = "${PRE_HEAD}" ]; then
+        echo "    ✓ 数据库已是最新 (${PRE_HEAD})，自动跳过 DDL 迁移（零改库风险）"
+    else
+        backup_db_schema "${TARGET_TAG}"
+        echo "==> 检测到库版本落后，自动执行 Alembic 增量迁移 (alembic upgrade head)"
+        run_compose_with_tag "${TARGET_TAG}" run --rm --no-deps api alembic upgrade head
+        verify_db_at_head "${TARGET_TAG}"
+    fi
 elif [ "${MODE}" = "app-only" ]; then
-    echo "==> [APP-ONLY] 跳过数据库迁移（仅更新并重启应用容器）"
+    echo "==> [APP-ONLY] 跳过改库操作，但执行强制只读版本门禁（防止新版代码连旧库线上 500）"
+    if [ "${ALLOW_DB_MISMATCH:-0}" = "1" ]; then
+        echo "WARN: 已显式设置 ALLOW_DB_MISMATCH=1，跳过 DB 版本门禁检查" >&2
+    else
+        verify_db_at_head "${TARGET_TAG}"
+    fi
 elif [ "${MODE}" = "rollback" ]; then
     echo "==> [ROLLBACK] 跳过数据库迁移（保留当前数据库表结构，避免数据丢失）"
 fi
@@ -296,6 +310,17 @@ case "${HEALTH_BODY}" in
         exit 1
         ;;
 esac
+if [ "${MODE}" != "rollback" ] && [ "${ALLOW_DB_MISMATCH:-0}" != "1" ]; then
+    case "${HEALTH_BODY}" in
+        *'"db_schema_synced":true'*)
+            echo "    ✓ 健康检查确认数据库与代码迁移版本完全一致 (db_schema_synced=true)"
+            ;;
+        *'"db_schema_synced":false'*)
+            echo "ERROR: 健康检查检测到数据库版本落后于新镜像 (db_schema_synced=false)！请立即执行 alembic upgrade head！" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 echo "$(date -Iseconds) | mode=${MODE} | from=${CURRENT_TAG} | to=${TARGET_TAG} | status=OK" >> "${HISTORY_LOG}"
 echo ""

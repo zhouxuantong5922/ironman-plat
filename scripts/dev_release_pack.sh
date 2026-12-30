@@ -69,8 +69,17 @@ else
 fi
 echo "============================================================"
 
-echo "==> [1/5] 静态扫描 Alembic 迁移文件，更新表结构台账 (docs/SCHEMA_CHANGELOG.md，不触碰数据库)"
+echo "==> [1/5] 静态扫描 Alembic 迁移文件，校验唯一单头并更新表结构台账 (docs/SCHEMA_CHANGELOG.md)"
 python3 "${REPO_ROOT}/scripts/generate_schema_changelog.py"
+ALEMBIC_HEADS_RAW="$(cd "${REPO_ROOT}/api" && uv run alembic heads | awk '{print $1}' | grep -E '^[0-9a-f]{12}$' || true)"
+ALEMBIC_HEAD_COUNT="$(printf '%s\n' "${ALEMBIC_HEADS_RAW}" | sed '/^$/d' | wc -l | tr -d ' ')"
+if [ "${ALEMBIC_HEAD_COUNT}" != "1" ]; then
+    echo "ERROR: Alembic 迁移链存在多个或 0 个 head（count=${ALEMBIC_HEAD_COUNT}），禁止打包！请先合并迁移链。" >&2
+    printf '%s\n' "${ALEMBIC_HEADS_RAW}" >&2
+    exit 1
+fi
+ALEMBIC_HEAD_REV="$(printf '%s\n' "${ALEMBIC_HEADS_RAW}" | head -n 1)"
+echo "    ✓ Alembic 单头门禁通过，本镜像要求数据库版本 head = ${ALEMBIC_HEAD_REV}"
 
 if [ "${SKIP_CHECKS}" != "1" ]; then
     echo "==> [2/5] 后端 ruff 代码质量门禁"
@@ -105,13 +114,11 @@ echo "  git add docs/SCHEMA_CHANGELOG.md && git commit -m 'docs: update schema c
 echo "  git push origin main && git tag -a ${IMAGE_TAG} -m 'Release ${IMAGE_TAG}' && git push origin ${IMAGE_TAG}"
 echo ""
 echo "下一步请把镜像包传到生产服务器："
-echo "  scp ${OUT_FILE} ${SHA_FILE} <运维账号>@<生产IP>:/opt/ironman-platform/dist-images/"
+echo "  scp ${OUT_FILE} ${SHA_FILE} <运维账号>@<生产IP>:/opt/ironman-plat/dist-images/"
 echo "  （若生产机尚未同步最新 deploy_prod.sh，请顺带同步一次：）"
-echo "  scp ${REPO_ROOT}/scripts/deploy_prod.sh <运维账号>@<生产IP>:/opt/ironman-platform/scripts/"
+echo "  scp ${REPO_ROOT}/scripts/deploy_prod.sh <运维账号>@<生产IP>:/opt/ironman-plat/scripts/"
 echo ""
-echo "然后在生产服务器按【数据库与应用分离】两步发布（推荐）："
-echo "  # 1. （如有表结构变更）先预览/执行独立数据库升级（不重启业务容器）："
-echo "  cd /opt/ironman-platform && bash scripts/deploy_prod.sh --db-preview ${IMAGE_TAG}"
-echo "  cd /opt/ironman-platform && bash scripts/deploy_prod.sh --db-only ${IMAGE_TAG}"
-echo "  # 2. 独立发布应用镜像并重启容器（绝不触碰数据库）："
-echo "  cd /opt/ironman-platform && bash scripts/deploy_prod.sh --app-only ${IMAGE_TAG}"
+echo "然后在生产服务器统一执行【1 条幂等发布命令】（自动比对库版本 head=${ALEMBIC_HEAD_REV}，相同自动跳过改库，落后自动备份+迁移+校验，彻底杜绝版本错配）："
+echo "  cd /opt/ironman-plat && bash scripts/deploy_prod.sh ${IMAGE_TAG}"
+echo ""
+echo "（如想先人工预览 SQL 再发布，亦可先跑 --db-preview ${IMAGE_TAG}；注意 --app-only 现已内置版本硬门禁，若库版本落后将自动阻断发布）"
