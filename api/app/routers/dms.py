@@ -417,7 +417,7 @@ async def cancel_checkout_endpoint(
 @router.get(
     "/documents",
     response_model=DmsDocumentListResponse,
-    summary="检索受控文档（默认仅返现行唯一有效版；返回群晖跳转打开 URL）",
+    summary="检索受控文档（默认时间倒序 + 分页；仅返现行唯一有效版及群晖跳转 URL）",
 )
 async def list_dms_documents_endpoint(
     q: str | None = Query(default=None),
@@ -426,11 +426,14 @@ async def list_dms_documents_endpoint(
     project_code: str | None = Query(default=None),
     project_subdir: str | None = Query(default=None),
     dept_name: str | None = Query(default=None),
+    sort_by: str = Query(default="updated_desc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=300),
     limit: int = Query(default=100, ge=1, le=300),
     _user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_main_db),
 ) -> DmsDocumentListResponse:
-    items = await dms_service.list_documents(
+    data = await dms_service.list_documents(
         db,
         q=q,
         root_zone=root_zone,
@@ -438,11 +441,16 @@ async def list_dms_documents_endpoint(
         project_code=project_code,
         project_subdir=project_subdir,
         dept_name=dept_name,
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
         limit=limit,
     )
     return DmsDocumentListResponse(
-        items=[DmsDocumentItem(**i) for i in items],
-        total=len(items),
+        items=[DmsDocumentItem(**i) for i in data["items"]],
+        total=int(data["total"]),
+        page=int(data["page"]),
+        page_size=int(data["page_size"]),
     )
 
 

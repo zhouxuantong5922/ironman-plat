@@ -152,6 +152,8 @@ class Settings(BaseSettings):
     SYNOLOGY_INBOX_ROOT: str = "/INBOX_待审交稿箱"
     SYNOLOGY_ARCHIVE_ROOT: str = "/ARC_历史归档冷库"
     SYNOLOGY_HOMES_ROOT: str = "/homes"
+    # 员工个人 home 默认起始子目录（Synology Drive 备份同步默认落在 Backup；留空则停在 /home 根目录）
+    SYNOLOGY_HOME_DEFAULT_SUBPATH: str = "Backup"
     DMS_LOCAL_STORAGE_DIR: str = "data/dms_storage"
     # 提交移交前 512B 透明加密文件头（天锐/新锐绿盾等）自动检测拦截开关
     DMS_ENCRYPTION_CHECK_ENABLED: bool = True

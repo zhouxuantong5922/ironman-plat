@@ -158,11 +158,15 @@ function SearchableReviewerPicker({
 
   const filtered = useMemo(() => {
     const q = kw.trim().toLowerCase();
+    const qCompact = q.replace(/\s+/g, "");
     const pref = (preferredDept || "").trim();
     const matched = reviewers.filter((r) => {
       if (!q) return true;
       return (
         r.name.toLowerCase().includes(q) ||
+        (r.pinyin || "").toLowerCase().includes(qCompact) ||
+        (r.pinyin_initials || "").toLowerCase().includes(qCompact) ||
+        (r.nas_username || "").toLowerCase().includes(qCompact) ||
         (r.dept_name || "").toLowerCase().includes(q) ||
         (r.title || "").toLowerCase().includes(q)
       );
@@ -259,7 +263,7 @@ function SearchableReviewerPicker({
             <Search className="pointer-events-none absolute left-2 top-2 size-3.5 text-muted-foreground" />
             <Input
               className="h-7.5 pl-7 pr-7 text-xs"
-              placeholder={`输入姓名 / 部门 / 职位筛选（共 ${reviewers.length} 位专职人员）...`}
+              placeholder={`搜姓名 / 拼音 / 首字母 / 部门（共 ${reviewers.length} 位）...`}
               value={kw}
               onChange={(e) => setKw(e.target.value)}
             />
@@ -358,8 +362,9 @@ export function SubmitRequestWizardDialog({
   const [aiSourceMode, setAiSourceMode] = useState<"formal" | "home">("formal");
   const [docSearch, setDocSearch] = useState("");
 
-  // 群晖 home 目录浏览器 + 支持单选/多选文件逐一编码
-  const [homeSubpath, setHomeSubpath] = useState("");
+  // 群晖 home 目录浏览器 + 支持单选/多选文件逐一编码（null 表示首次打开由后端自动定位 Backup 同步目录）
+  const [homeSubpath, setHomeSubpath] = useState<string | null>(null);
+  const [homeSearch, setHomeSearch] = useState("");
   const [selectedFiles, setSelectedFiles] = useState<readonly SelectedHomeFileRow[]>([]);
   const [generatingCodes, setGeneratingCodes] = useState(false);
 
@@ -445,8 +450,8 @@ export function SubmitRequestWizardDialog({
     .join("/");
 
   const homeQuery = useQuery({
-    queryKey: ["dms", "home-files", homeSubpath],
-    queryFn: () => fetchDmsHomeFiles(homeSubpath || undefined),
+    queryKey: ["dms", "home-files", homeSubpath ?? "__default__"],
+    queryFn: () => fetchDmsHomeFiles(homeSubpath),
     enabled: open && isHomePickerMode,
   });
 
@@ -464,7 +469,8 @@ export function SubmitRequestWizardDialog({
     if (!open) return;
     setErrorMsg(null);
     setActionType(initialAction);
-    setHomeSubpath("");
+    setHomeSubpath(null);
+    setHomeSearch("");
     setTargetSubpath("");
     setShowZoneBrowser(false);
     setSelectedFiles([]);
@@ -970,14 +976,39 @@ export function SubmitRequestWizardDialog({
     const rel = folderPath.startsWith(root)
       ? folderPath.slice(root.length).replace(/^\/+/, "")
       : "";
+    setHomeSearch("");
     setHomeSubpath(rel);
   };
 
   const goParentHomeFolder = () => {
-    const parts = homeSubpath.split("/").filter(Boolean);
-    parts.pop();
-    setHomeSubpath(parts.join("/"));
+    const parent = homeQuery.data?.parent_path;
+    const root = homeQuery.data?.home_root || "";
+    setHomeSearch("");
+    if (!parent) {
+      setHomeSubpath("");
+      return;
+    }
+    const rel = parent.startsWith(root)
+      ? parent.slice(root.length).replace(/^\/+/, "")
+      : "";
+    setHomeSubpath(rel);
   };
+
+  const homeItemsRaw = homeQuery.data?.items ?? [];
+  const homeDirCount = homeItemsRaw.filter((i) => i.isdir).length;
+  const homeFileCount = homeItemsRaw.filter((i) => !i.isdir).length;
+  const homeItemsFiltered = homeItemsRaw.filter((it) => {
+    const q = homeSearch.trim().toLowerCase();
+    if (!q) return true;
+    return it.name.toLowerCase().includes(q);
+  });
+  const homeCurrentRel = (() => {
+    const cur = homeQuery.data?.current_path || "";
+    const root = homeQuery.data?.home_root || "";
+    if (!cur || !root || !cur.startsWith(root)) return "";
+    return cur.slice(root.length).replace(/^\/+/, "");
+  })();
+  const homeBreadcrumbs = homeCurrentRel ? homeCurrentRel.split("/").filter(Boolean) : [];
 
   const canGoStep2 =
     actionType === "publish" ||
@@ -1422,20 +1453,18 @@ export function SubmitRequestWizardDialog({
               {isHomePickerMode && (
                 <div className="space-y-2 rounded-xl border bg-muted/15 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold">
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold">
                       <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
                         1
                       </span>
                       <Folder className="size-4 text-amber-500" />
-                      <span>
-                        选择来源文件夹与文件（我的群晖 home）：
-                        <code className="ml-1 font-mono text-[11px]">
-                          {homeQuery.data?.current_path || "/homes/..."}
-                        </code>
-                      </span>
+                      <span>选择来源文件夹与文件（默认直达 Backup 同步目录，文件夹置顶）：</span>
+                      <Badge variant="outline" className="font-normal text-[10px]">
+                        {homeDirCount} 个子文件夹 · {homeFileCount} 个文件
+                      </Badge>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {homeSubpath && (
+                      {homeQuery.data?.parent_path && (
                         <Button
                           type="button"
                           size="xs"
@@ -1446,7 +1475,7 @@ export function SubmitRequestWizardDialog({
                           返回上级目录
                         </Button>
                       )}
-                      {(homeQuery.data?.items ?? []).some((i) => !i.isdir) && (
+                      {homeFileCount > 0 && (
                         <Button
                           type="button"
                           size="xs"
@@ -1474,13 +1503,74 @@ export function SubmitRequestWizardDialog({
                           className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
                         >
                           <ExternalLink className="size-3" />
-                          去群晖上传文件
+                          去群晖打开当前目录
                         </a>
                       )}
                     </div>
                   </div>
 
-                  <div className="max-h-44 divide-y overflow-y-auto rounded-lg border bg-background">
+                  {/* 可点击的多级目录面包屑 + 当前目录快捷搜索 */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/80 px-2.5 py-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1 font-mono">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHomeSearch("");
+                          setHomeSubpath("");
+                        }}
+                        className={`rounded px-1.5 py-0.5 hover:bg-muted ${
+                          homeBreadcrumbs.length === 0
+                            ? "bg-primary/10 font-semibold text-primary"
+                            : "text-muted-foreground"
+                        }`}
+                      >
+                        /home
+                      </button>
+                      {homeBreadcrumbs.map((seg, segIdx) => {
+                        const segPath = homeBreadcrumbs.slice(0, segIdx + 1).join("/");
+                        const isLast = segIdx === homeBreadcrumbs.length - 1;
+                        return (
+                          <span key={segPath} className="inline-flex items-center gap-1">
+                            <span className="text-muted-foreground">/</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHomeSearch("");
+                                setHomeSubpath(segPath);
+                              }}
+                              className={`rounded px-1.5 py-0.5 hover:bg-muted ${
+                                isLast
+                                  ? "bg-primary/10 font-semibold text-primary"
+                                  : "text-muted-foreground"
+                              }`}
+                            >
+                              {seg}
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                    <div className="relative w-48">
+                      <Search className="pointer-events-none absolute left-2 top-1.5 size-3 text-muted-foreground" />
+                      <Input
+                        className="h-6.5 pl-6 pr-6 text-[11px]"
+                        placeholder="筛选当前目录文件夹/文件..."
+                        value={homeSearch}
+                        onChange={(e) => setHomeSearch(e.target.value)}
+                      />
+                      {homeSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setHomeSearch("")}
+                          className="absolute right-1.5 top-1.5 text-muted-foreground hover:text-foreground"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-64 divide-y overflow-y-auto rounded-lg border bg-background">
                     {homeQuery.isLoading ? (
                       <div className="flex items-center justify-center gap-2 py-5 text-muted-foreground">
                         <Loader2 className="size-4 animate-spin" />
@@ -1493,12 +1583,14 @@ export function SubmitRequestWizardDialog({
                           ? homeQuery.error.message
                           : "请检查群晖 API 账号配置与网络连通性"}
                       </div>
-                    ) : (homeQuery.data?.items ?? []).length === 0 ? (
+                    ) : homeItemsFiltered.length === 0 ? (
                       <div className="py-5 text-center text-muted-foreground">
-                        该目录为空。请先点右上角「去群晖上传文件」将文件放入您的 home 目录。
+                        {homeSearch
+                          ? `当前目录未找到匹配「${homeSearch}」的文件夹或文件`
+                          : "该目录为空。可点上方「/home」或「返回上级目录」切换文件夹，或去群晖上传文件。"}
                       </div>
                     ) : (
-                      (homeQuery.data?.items ?? []).map((it) => {
+                      homeItemsFiltered.map((it) => {
                         const checked =
                           !it.isdir &&
                           selectedFiles.some((f) => f.sourcePath === it.path);
@@ -1512,9 +1604,11 @@ export function SubmitRequestWizardDialog({
                                 : void toggleHomeFile(it.path, it.name)
                             }
                             className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs ${
-                              checked
-                                ? "bg-primary/10 font-semibold text-primary"
-                                : "hover:bg-muted/30"
+                              it.isdir
+                                ? "bg-amber-50/35 font-medium hover:bg-amber-50/80 dark:bg-amber-950/15 dark:hover:bg-amber-950/30"
+                                : checked
+                                  ? "bg-primary/10 font-semibold text-primary"
+                                  : "hover:bg-muted/30"
                             }`}
                           >
                             <span className="flex min-w-0 items-center gap-2">
@@ -1534,7 +1628,7 @@ export function SubmitRequestWizardDialog({
                             </span>
                             <span className="shrink-0 text-[11px] text-muted-foreground">
                               {it.isdir
-                                ? "进入文件夹 →"
+                                ? "进入子文件夹 →"
                                 : `${(it.size / 1024).toFixed(0)} KB`}
                             </span>
                           </button>

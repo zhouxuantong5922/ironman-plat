@@ -80,6 +80,7 @@ export function DmsGovernanceModal({
   const members = membersQuery.data?.items ?? [];
   const filteredMembers = useMemo(() => {
     const q = kw.trim().toLowerCase();
+    const qCompact = q.replace(/\s+/g, "");
     const ctrlSet = new Set(controllerIds);
     const mgrSet = new Set(managerIds);
     return members.filter((m) => {
@@ -88,6 +89,9 @@ export function DmsGovernanceModal({
       if (!q) return true;
       return (
         m.name.toLowerCase().includes(q) ||
+        (m.pinyin || "").toLowerCase().includes(qCompact) ||
+        (m.pinyin_initials || "").toLowerCase().includes(qCompact) ||
+        (m.nas_username || "").toLowerCase().includes(qCompact) ||
         (m.dept_name || "").toLowerCase().includes(q) ||
         (m.title || "").toLowerCase().includes(q)
       );
@@ -185,11 +189,21 @@ export function DmsGovernanceModal({
                 <div className="relative min-w-[220px] flex-1">
                   <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
                   <Input
-                    className="h-8 pl-8 text-xs"
-                    placeholder="搜姓名 / 部门 / 职位..."
+                    className="h-8 pl-8 pr-7 text-xs"
+                    placeholder="搜姓名 / 全拼 / 首字母 / 部门（如：刘、liu、lbt）..."
                     value={kw}
                     onChange={(e) => setKw(e.target.value)}
                   />
+                  {kw && (
+                    <button
+                      type="button"
+                      onClick={() => setKw("")}
+                      className="absolute right-2 top-2 text-muted-foreground hover:text-foreground"
+                      title="清空搜索"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  )}
                 </div>
                 <div className="flex gap-1">
                   {[
@@ -225,7 +239,27 @@ export function DmsGovernanceModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y">
-                      {filteredMembers.map((m) => {
+                      {filteredMembers.length === 0 ? (
+                        <tr>
+                          <td colSpan={3} className="px-3 py-6 text-center text-muted-foreground">
+                            <div>
+                              未找到匹配「{kw || "当前条件"}」的人员
+                            </div>
+                            {roleFilter !== "all" && kw.trim() && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                className="mt-2"
+                                onClick={() => setRoleFilter("all")}
+                              >
+                                当前仅在「{roleFilter === "controllers" ? "已选文控" : "已选主管"}」中筛选 · 点此切回「全员」查找
+                              </Button>
+                            )}
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredMembers.map((m) => {
                         const isCtrl = controllerIds.includes(m.id);
                         const isMgr = managerIds.includes(m.id);
                         return (
@@ -233,6 +267,11 @@ export function DmsGovernanceModal({
                             <td className="px-3 py-2">
                               <div className="flex items-center gap-1.5 font-medium">
                                 <span>{m.name}</span>
+                                {m.pinyin && (
+                                  <span className="font-mono text-[10px] font-normal text-muted-foreground">
+                                    {m.pinyin}
+                                  </span>
+                                )}
                                 {m.is_admin && (
                                   <Badge variant="outline" className="px-1 py-0 text-[9px]">
                                     管理员
@@ -276,7 +315,8 @@ export function DmsGovernanceModal({
                             </td>
                           </tr>
                         );
-                      })}
+                      })
+                      )}
                     </tbody>
                   </table>
                 )}

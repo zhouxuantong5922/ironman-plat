@@ -323,6 +323,8 @@ class DmsDocumentItem(BaseModel):
 class DmsDocumentListResponse(BaseModel):
     items: list[DmsDocumentItem]
     total: int
+    page: int = 1
+    page_size: int = 20
 
 
 class DmsDocumentVersionItem(BaseModel):
@@ -400,6 +402,9 @@ class DmsGovernanceSettingsUpdateRequest(BaseModel):
 class DmsRoleMemberItem(BaseModel):
     id: str
     name: str
+    nas_username: str | None = None
+    pinyin: str | None = None
+    pinyin_initials: str | None = None
     dept_name: str | None = None
     title: str | None = None
     is_controller: bool = False
@@ -517,6 +522,9 @@ class DmsProjectListResponse(BaseModel):
 class DmsReviewerOption(BaseModel):
     id: str
     name: str
+    nas_username: str | None = None
+    pinyin: str | None = None
+    pinyin_initials: str | None = None
     dept_name: str | None = None
     title: str | None = None
     roles: list[str] = Field(default_factory=list)

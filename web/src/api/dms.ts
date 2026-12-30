@@ -132,6 +132,9 @@ export interface DmsRecodeCopyPayload {
 export interface DmsReviewerOption {
   readonly id: string;
   readonly name: string;
+  readonly nas_username?: string | null;
+  readonly pinyin?: string | null;
+  readonly pinyin_initials?: string | null;
   readonly dept_name: string | null;
   readonly title: string | null;
   readonly roles: readonly string[];
@@ -150,6 +153,9 @@ export interface DmsGovernanceSettingsItem {
 export interface DmsRoleMemberItem {
   readonly id: string;
   readonly name: string;
+  readonly nas_username?: string | null;
+  readonly pinyin?: string | null;
+  readonly pinyin_initials?: string | null;
   readonly dept_name: string | null;
   readonly title: string | null;
   readonly is_controller: boolean;
@@ -516,9 +522,13 @@ export const updateDmsRoleMembersApi = (payload: {
     body: JSON.stringify(payload),
   });
 
-export const fetchDmsHomeFiles = (subpath?: string) => {
+export const fetchDmsHomeFiles = (subpath?: string | null) => {
   const sp = new URLSearchParams();
-  if (subpath) sp.set("subpath", subpath);
+  // subpath 为 null/undefined 时不传参（由后端自动定位默认同步目录 Backup[/<电脑名>]）；
+  // subpath 为 "" 时显式传 subpath= 回到 /home 根目录
+  if (subpath !== undefined && subpath !== null) {
+    sp.set("subpath", subpath);
+  }
   const qs = sp.toString();
   return dmsFetchJson<DmsHomeBrowseResponse>(
     `/api/dms/home-files${qs ? `?${qs}` : ""}`,
@@ -628,6 +638,12 @@ export const cancelDmsCheckoutApi = (checkoutId: string) =>
     { method: "POST" },
   );
 
+export type DmsDocSortBy =
+  | "updated_desc"
+  | "effective_desc"
+  | "updated_asc"
+  | "doc_code_asc";
+
 export const fetchDmsDocuments = (params?: {
   readonly q?: string;
   readonly root_zone?: string;
@@ -635,6 +651,9 @@ export const fetchDmsDocuments = (params?: {
   readonly project_code?: string;
   readonly project_subdir?: string;
   readonly dept_name?: string;
+  readonly sort_by?: DmsDocSortBy;
+  readonly page?: number;
+  readonly page_size?: number;
 }) => {
   const sp = new URLSearchParams();
   if (params?.q) sp.set("q", params.q);
@@ -643,10 +662,15 @@ export const fetchDmsDocuments = (params?: {
   if (params?.project_code) sp.set("project_code", params.project_code);
   if (params?.project_subdir) sp.set("project_subdir", params.project_subdir);
   if (params?.dept_name) sp.set("dept_name", params.dept_name);
+  if (params?.sort_by) sp.set("sort_by", params.sort_by);
+  if (params?.page) sp.set("page", String(params.page));
+  if (params?.page_size) sp.set("page_size", String(params.page_size));
   const qs = sp.toString();
   return dmsFetchJson<{
     readonly items: readonly DmsDocumentItem[];
     readonly total: number;
+    readonly page: number;
+    readonly page_size: number;
   }>(`/api/dms/documents${qs ? `?${qs}` : ""}`);
 };
 

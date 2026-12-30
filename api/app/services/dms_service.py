@@ -36,6 +36,7 @@ from app.services.dingtalk_notify_service import send_dingtalk_work_card
 from app.services.dms_encryption_guard import inspect_file_header
 from app.services.nas_username_service import (
     chinese_name_to_pinyin_account,
+    chinese_text_to_pinyin_pair,
     sanitize_account_token,
 )
 
@@ -1017,7 +1018,7 @@ async def list_dms_role_members(
         await db.execute(
             text(
                 """
-                SELECT u.id, u.name, u.title, d.name AS dept_name,
+                SELECT u.id, u.name, u.nas_username, u.title, d.name AS dept_name,
                        COALESCE(
                            ARRAY_AGG(r.role_code) FILTER (WHERE r.role_code IS NOT NULL),
                            ARRAY[]::text[]
@@ -1026,7 +1027,7 @@ async def list_dms_role_members(
                 LEFT JOIN sys_departments d ON d.id = u.primary_dept_id
                 LEFT JOIN sys_user_roles r ON r.user_id = u.id
                 WHERE u.is_active = true
-                GROUP BY u.id, u.name, u.title, d.name
+                GROUP BY u.id, u.name, u.nas_username, u.title, d.name
                 ORDER BY u.name ASC
                 LIMIT 300
                 """
@@ -1036,10 +1037,15 @@ async def list_dms_role_members(
     items: list[dict[str, Any]] = []
     for r in rows:
         role_set = {str(x).lower() for x in (r["roles"] or [])}
+        uname = str(r["name"])
+        py_full, py_init = chinese_text_to_pinyin_pair(uname)
         items.append(
             {
                 "id": str(r["id"]),
-                "name": str(r["name"]),
+                "name": uname,
+                "nas_username": str(r["nas_username"]) if r["nas_username"] else None,
+                "pinyin": py_full or None,
+                "pinyin_initials": py_init or None,
                 "dept_name": str(r["dept_name"]) if r["dept_name"] else None,
                 "title": str(r["title"]) if r["title"] else None,
                 "is_controller": "dms_controller" in role_set,
@@ -1273,32 +1279,73 @@ async def _enforce_plaintext_or_raise(
 
 # ==================== 1. 个人 home 目录浏览 & 检出修订草稿 ====================
 
+async def _resolve_default_home_start_path(
+    syno: SynologyClient,
+    *,
+    user_root: str,
+) -> tuple[str, list[dict[str, Any]] | None]:
+    """live 模式下自动定位员工同步目录（如 /homes/<全拼>/Backup 或其下唯一电脑名子目录），不存在则平滑回退到 user_root。"""
+    default_sub = (settings.SYNOLOGY_HOME_DEFAULT_SUBPATH or "").strip().strip("/")
+    if not default_sub or syno.mode != "live":
+        return user_root, None
+    backup_path = f"{user_root}/{default_sub}"
+    try:
+        backup_items = await syno.list_folder(folder_path=backup_path)
+    except HTTPException:
+        return user_root, None
+    # 若 Backup 下刚好只有 1 个电脑名子目录且没有散落文件（Synology Drive 典型单机备份结构），再自动下钻一层直达
+    dirs = [it for it in backup_items if it.get("isdir")]
+    files = [it for it in backup_items if not it.get("isdir")]
+    if len(dirs) == 1 and len(files) == 0:
+        pc_path = str(dirs[0]["path"])
+        try:
+            pc_items = await syno.list_folder(folder_path=pc_path)
+            return pc_path, pc_items
+        except HTTPException:
+            return backup_path, backup_items
+    return backup_path, backup_items
+
+
 async def browse_user_home_files(
     db: AsyncSession,
     *,
     user: dict[str, Any],
     subpath: str | None = None,
 ) -> dict[str, Any]:
-    """只读浏览当前登录员工自己的群晖 /homes/<全拼>/ 目录（严禁跨人越权）。"""
+    """只读浏览当前登录员工自己的群晖 /homes/<全拼>/ 目录（严禁跨人越权；首次打开优先直达 Backup 同步目录）。"""
     nas_username = await resolve_user_nas_username(db, user)
     homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
     user_root = f"{homes_root}/{nas_username}"
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
 
-    clean_sub = (subpath or "").strip().strip("/")
-    if ".." in clean_sub.split("/"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="非法的相对路径，严禁跨目录越权访问",
+    raw_items: list[dict[str, Any]] | None = None
+    if subpath is None:
+        # 未显式指定 subpath：live 模式自动定位到 Backup[/<唯一电脑名>]
+        async with SynologyClient(mode=eff_mode) as syno:
+            current_path, preloaded = await _resolve_default_home_start_path(
+                syno, user_root=user_root
+            )
+            raw_items = preloaded if preloaded is not None else await syno.list_folder(folder_path=current_path)
+        clean_sub = (
+            current_path[len(user_root) + 1 :]
+            if current_path.startswith(f"{user_root}/")
+            else ""
         )
-    current_path = f"{user_root}/{clean_sub}" if clean_sub else user_root
+    else:
+        clean_sub = subpath.strip().strip("/")
+        if ".." in clean_sub.split("/"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="非法的相对路径，严禁跨目录越权访问",
+            )
+        current_path = f"{user_root}/{clean_sub}" if clean_sub else user_root
+        async with SynologyClient(mode=eff_mode) as syno:
+            raw_items = await syno.list_folder(folder_path=current_path)
+
     parent_path: str | None = None
     if clean_sub:
         parent_sub = "/".join(clean_sub.split("/")[:-1])
         parent_path = f"{user_root}/{parent_sub}" if parent_sub else user_root
-
-    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
-    async with SynologyClient(mode=eff_mode) as syno:
-        raw_items = await syno.list_folder(folder_path=current_path)
 
     # 在 mock 模式下，若浏览「待修订草稿」目录，自动把本用户已检出的真实修订草稿展示出来
     if eff_mode != "live" and current_path.endswith("/待修订草稿"):
@@ -1945,7 +1992,7 @@ async def get_dms_overview(
         await db.execute(
             text(
                 """
-                SELECT u.id, u.name, u.title, d.name AS dept_name,
+                SELECT u.id, u.name, u.nas_username, u.title, d.name AS dept_name,
                        COALESCE(
                            ARRAY_AGG(r.role_code ORDER BY r.role_code)
                            FILTER (WHERE r.role_code IS NOT NULL),
@@ -1955,23 +2002,29 @@ async def get_dms_overview(
                 LEFT JOIN sys_departments d ON d.id = u.primary_dept_id
                 LEFT JOIN sys_user_roles r ON r.user_id = u.id
                 WHERE u.is_active = true
-                GROUP BY u.id, u.name, u.title, d.name
+                GROUP BY u.id, u.name, u.nas_username, u.title, d.name
                 ORDER BY u.name ASC
                 LIMIT 200
                 """
             )
         )
     ).mappings().all()
-    reviewers = [
-        {
-            "id": str(r["id"]),
-            "name": str(r["name"]),
-            "dept_name": str(r["dept_name"]) if r["dept_name"] else None,
-            "title": str(r["title"]) if r["title"] else None,
-            "roles": [str(x) for x in (r["roles"] or [])],
-        }
-        for r in reviewer_rows
-    ]
+    reviewers = []
+    for r in reviewer_rows:
+        uname = str(r["name"])
+        py_full, py_init = chinese_text_to_pinyin_pair(uname)
+        reviewers.append(
+            {
+                "id": str(r["id"]),
+                "name": uname,
+                "nas_username": str(r["nas_username"]) if r["nas_username"] else None,
+                "pinyin": py_full or None,
+                "pinyin_initials": py_init or None,
+                "dept_name": str(r["dept_name"]) if r["dept_name"] else None,
+                "title": str(r["title"]) if r["title"] else None,
+                "roles": [str(x) for x in (r["roles"] or [])],
+            }
+        )
 
     controllers = [
         r for r in reviewers if "dms_controller" in {x.lower() for x in r["roles"]}
@@ -1988,6 +2041,20 @@ async def get_dms_overview(
     can_view_smb = is_admin or bool(eff_roles & {"eng_tech", "rd_center"})
     my_nas_username = await resolve_user_nas_username(db, user)
     homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
+    user_home_nas_path = f"{homes_root}/{my_nas_username}"
+    default_home_sub = (settings.SYNOLOGY_HOME_DEFAULT_SUBPATH or "").strip().strip("/")
+    syno_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    if default_home_sub:
+        if syno_mode == "live":
+            try:
+                async with SynologyClient(mode="live") as syno:
+                    user_home_nas_path, _ = await _resolve_default_home_start_path(
+                        syno, user_root=user_home_nas_path
+                    )
+            except Exception:
+                logger.debug("探测个人 Backup 同步目录失败，回退 /home 根目录", exc_info=True)
+        else:
+            user_home_nas_path = f"{user_home_nas_path}/{default_home_sub}"
     synology_web_url = (
         settings.SYNOLOGY_WEB_URL.strip()
         or settings.SYNOLOGY_BASE_URL.strip()
@@ -2080,7 +2147,7 @@ async def get_dms_overview(
         "synology_mode": (settings.SYNOLOGY_MODE or "mock").strip().lower(),
         "synology_base_url": settings.SYNOLOGY_BASE_URL.strip(),
         "synology_web_url": synology_web_url,
-        "synology_home_url": build_synology_web_url(nas_path=f"{homes_root}/{my_nas_username}"),
+        "synology_home_url": build_synology_web_url(nas_path=user_home_nas_path),
         "my_nas_username": my_nas_username,
         "dingtalk_notify_mode": (settings.DINGTALK_SYNC_MODE or "mock").strip().lower(),
         "can_view_smb_source": can_view_smb,
@@ -2104,10 +2171,16 @@ async def list_documents(
     project_code: str | None = None,
     project_subdir: str | None = None,
     dept_name: str | None = None,
+    sort_by: str = "updated_desc",
+    page: int = 1,
+    page_size: int | None = None,
     limit: int = 100,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     conds = ["1=1"]
-    params: dict[str, Any] = {"lim": max(1, min(300, int(limit)))}
+    eff_page = max(1, int(page))
+    eff_size = max(1, min(300, int(page_size if page_size is not None else limit)))
+    offset = (eff_page - 1) * eff_size
+    params: dict[str, Any] = {"lim": eff_size, "off": offset}
     if status_filter in ("active", "obsolete"):
         conds.append("d.status = :st")
         params["st"] = status_filter
@@ -2126,10 +2199,28 @@ async def list_documents(
     if q and q.strip():
         conds.append(
             "(d.title ILIKE :q OR d.doc_code ILIKE :q OR d.file_name ILIKE :q "
+            "OR COALESCE(d.dept_name, '') ILIKE :q OR COALESCE(d.project_subdir, '') ILIKE :q "
             "OR COALESCE(d.project_code, '') ILIKE :q OR COALESCE(d.project_name, '') ILIKE :q)"
         )
         params["q"] = f"%{q.strip()}%"
 
+    order_sql = {
+        "updated_desc": "d.updated_at DESC, d.effective_at DESC, d.created_at DESC",
+        "effective_desc": "d.effective_at DESC, d.updated_at DESC, d.created_at DESC",
+        "updated_asc": "d.updated_at ASC, d.effective_at ASC, d.created_at ASC",
+        "doc_code_asc": "d.doc_code ASC, d.updated_at DESC",
+    }.get(sort_by, "d.updated_at DESC, d.effective_at DESC, d.created_at DESC")
+
+    where_sql = " AND ".join(conds)
+    total = int(
+        (
+            await db.execute(
+                text(f"SELECT COUNT(*) FROM dms_documents d WHERE {where_sql}"),
+                params,
+            )
+        ).scalar_one()
+        or 0
+    )
     rows = (
         await db.execute(
             text(
@@ -2137,15 +2228,20 @@ async def list_documents(
                 SELECT d.*,
                        (SELECT COUNT(*) FROM dms_document_versions v WHERE v.document_id = d.id) AS version_count
                 FROM dms_documents d
-                WHERE {' AND '.join(conds)}
-                ORDER BY d.updated_at DESC, d.created_at DESC
-                LIMIT :lim
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                LIMIT :lim OFFSET :off
                 """
             ),
             params,
         )
     ).mappings().all()
-    return [_serialize_doc(r, version_count=int(r["version_count"] or 1)) for r in rows]
+    return {
+        "items": [_serialize_doc(r, version_count=int(r["version_count"] or 1)) for r in rows],
+        "total": total,
+        "page": eff_page,
+        "page_size": eff_size,
+    }
 
 
 async def get_document_detail(db: AsyncSession, doc_id: str) -> dict[str, Any]:

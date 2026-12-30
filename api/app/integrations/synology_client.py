@@ -399,17 +399,32 @@ class SynologyClient:
         )
         items: list[dict[str, Any]] = []
         for f in data.get("files") or []:
+            fname = str(f.get("name") or "")
+            # 过滤群晖系统隐藏目录与索引元数据
+            if not fname or fname.startswith(("#", "@", ".")) or fname in ("Thumbs.db",):
+                continue
             add = f.get("additional") or {}
             t_obj = add.get("time") or {}
             items.append(
                 {
-                    "name": str(f.get("name") or ""),
+                    "name": fname,
                     "path": str(f.get("path") or ""),
                     "isdir": bool(f.get("isdir")),
                     "size": int(add.get("size") or 0),
                     "mtime": int(t_obj.get("mtime") or 0),
                 }
             )
+        # 文件夹永远置顶（Backup / 待修订草稿优先），文件按修改时间倒序，避免子文件夹被新文件顶出可视区
+        items.sort(
+            key=lambda it: (
+                0 if it["isdir"] else 1,
+                0
+                if it["isdir"] and it["name"].lower() == "backup"
+                else (1 if it["isdir"] and it["name"] == "待修订草稿" else 2),
+                it["name"].lower() if it["isdir"] else "",
+                -int(it["mtime"]) if not it["isdir"] else 0,
+            )
+        )
         return items
 
     async def get_file_info(self, *, path: str) -> dict[str, Any] | None:
@@ -621,7 +636,13 @@ class SynologyClient:
 
 
 def build_synology_web_url(*, nas_path: str | None = None) -> str:
-    """构造可配置的群晖 Web 端跳转 URL（上传/查看/下载流量全部转出到群晖自身）。"""
+    """构造可配置的群晖 Web 端跳转 URL（上传/查看/下载流量全部转出到群晖自身）。
+
+    重要：后端服务账号调 FileStation API 使用 `/homes/<全拼>/...`，但员工浏览器登录
+    群晖 File Station 时个人目录入口为 `/home`（普通员工无权打开 `/homes`，管理员打开
+    `/homes/<全拼>` 也会落在 `/homes` 总列表），因此跳转到浏览器前自动将
+    `/homes/<全拼>(/<子路径>)?` 映射为 `/home(/<子路径>)?`。
+    """
     from urllib.parse import quote
 
     base = (
@@ -631,7 +652,20 @@ def build_synology_web_url(*, nas_path: str | None = None) -> str:
     ).rstrip("/")
     if not nas_path:
         return base
-    return f"{base}/?launchApp=SYNO.SDS.App.FileStation3.Instance&launchParam=openfile%3D{quote(nas_path)}"
+
+    norm = "/" + nas_path.strip("/")
+    homes_root = "/" + (settings.SYNOLOGY_HOMES_ROOT or "/homes").strip("/")
+    if norm == homes_root:
+        browser_path = "/home"
+    elif norm.startswith(f"{homes_root}/"):
+        # 去掉 /homes/<username>，映射为当前登录员工自己的 /home[/<subpath>]
+        rel_after_homes = norm[len(homes_root) + 1 :]
+        parts = rel_after_homes.split("/", 1)
+        browser_path = f"/home/{parts[1]}" if len(parts) > 1 and parts[1] else "/home"
+    else:
+        browser_path = norm
+
+    return f"{base}/?launchApp=SYNO.SDS.App.FileStation3.Instance&launchParam=openfile%3D{quote(browser_path)}"
 
 
 def json_list_param(items: list[str]) -> str:

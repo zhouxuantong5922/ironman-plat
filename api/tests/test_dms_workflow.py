@@ -173,6 +173,8 @@ async def test_dms_nas_native_control_plane_full_lifecycle() -> None:
             home_root = home_data["home_root"]
             assert home_root == "/homes/ceshiyuangong"
             assert home_data["synology_home_url"].startswith("http://192.168.60.205:5000/")
+            assert "openfile%3D/home" in home_data["synology_home_url"]
+            assert "/homes/" not in home_data["synology_home_url"]
 
             # 2) 移交前实时校验：源图 .SLDPRT 拦截 + 非规范文件名警告 + 规范文件名通过
             bad_cad = await ac.post(

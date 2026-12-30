@@ -19,6 +19,8 @@ import {
   FolderOpen,
   Hash,
   History,
+  LayoutGrid,
+  List,
   Search,
   Settings2,
   ShieldCheck,
@@ -34,6 +36,7 @@ import {
   DMS_PROJECT_SUBDIRS,
   type DmsActionType,
   type DmsChangeRequestItem,
+  type DmsDocSortBy,
   type DmsDocumentItem,
   type DmsDraftCheckoutItem,
   type DmsRootZone,
@@ -98,6 +101,10 @@ export default function DmsWorkspacePage() {
   const [searchText, setSearchText] = useState("");
   const [selectedZone, setSelectedZone] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
+  const [docViewMode, setDocViewMode] = useState<"table" | "card">("table");
+  const [docSortBy, setDocSortBy] = useState<DmsDocSortBy>("updated_desc");
+  const [docPage, setDocPage] = useState(1);
+  const [docPageSize, setDocPageSize] = useState(20);
   const [selectedProjectCode, setSelectedProjectCode] = useState<string>("");
   const [selectedSubdir, setSelectedSubdir] = useState<string>("正式发布图纸_PDF");
   const [reqFilter, setReqFilter] = useState<string>("all");
@@ -149,6 +156,9 @@ export default function DmsWorkspacePage() {
       searchText,
       selectedZone,
       selectedCategory,
+      docSortBy,
+      docPage,
+      docPageSize,
     ],
     queryFn: () =>
       fetchDmsDocuments({
@@ -159,11 +169,14 @@ export default function DmsWorkspacePage() {
         project_subdir:
           selectedCategory && !isDeptBasedZone ? selectedCategory : undefined,
         status: "active",
+        sort_by: docSortBy,
+        page: docPage,
+        page_size: docPageSize,
       }),
   });
   const allActiveDocsQuery = useQuery({
     queryKey: ["dms", "documents", "active-all"],
-    queryFn: () => fetchDmsDocuments({ status: "active" }),
+    queryFn: () => fetchDmsDocuments({ status: "active", page: 1, page_size: 200 }),
   });
   const obsoleteDocsQuery = useQuery({
     queryKey: ["dms", "documents", "obsolete", searchText],
@@ -201,6 +214,8 @@ export default function DmsWorkspacePage() {
   const ov = overviewQuery.data;
   const myCheckouts = checkoutsQuery.data?.items ?? [];
   const activeDocs = activeDocsQuery.data?.items ?? [];
+  const activeDocsTotal = activeDocsQuery.data?.total ?? activeDocs.length;
+  const activeDocsTotalPages = Math.max(1, Math.ceil(activeDocsTotal / docPageSize));
   const allActiveDocs = allActiveDocsQuery.data?.items ?? activeDocs;
   const obsoleteDocs = obsoleteDocsQuery.data?.items ?? [];
   const projects = projectsQuery.data?.items ?? [];
@@ -759,17 +774,65 @@ export default function DmsWorkspacePage() {
             </div>
           )}
 
-          {/* 搜索框 + 当前分区的二级分类/部门快捷过滤条 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="relative min-w-[260px] flex-1 max-w-md">
-              <Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-              <Input
-                className="h-9 pl-8 text-xs"
-                placeholder="输入制度名 / 部门名 / 项目号 / 图号秒搜全域唯一最新版..."
-                value={searchText}
-                onChange={(e) => setSearchText(e.target.value)}
-              />
+          {/* 搜索框 + 排序 + 表格/卡片视图切换 + 分区筛选条 */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="relative min-w-[260px] flex-1 max-w-md">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+                <Input
+                  className="h-9 pl-8 text-xs"
+                  placeholder="输入制度名 / 部门名 / 项目号 / 图号秒搜全域唯一最新版..."
+                  value={searchText}
+                  onChange={(e) => {
+                    setSearchText(e.target.value);
+                    setDocPage(1);
+                  }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+                  value={docSortBy}
+                  onChange={(e) => {
+                    setDocSortBy(e.target.value as DmsDocSortBy);
+                    setDocPage(1);
+                  }}
+                  title="排序方式"
+                >
+                  <option value="updated_desc">按更新时间倒序（最新在前）</option>
+                  <option value="effective_desc">按生效日期倒序</option>
+                  <option value="updated_asc">按更新时间正序（最早在前）</option>
+                  <option value="doc_code_asc">按文档编码升序</option>
+                </select>
+                <div className="inline-flex rounded-lg border bg-background p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setDocViewMode("table")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                      docViewMode === "table"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <List className="size-3.5" />
+                    表格
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDocViewMode("card")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                      docViewMode === "card"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <LayoutGrid className="size-3.5" />
+                    卡片
+                  </button>
+                </div>
+              </div>
             </div>
+
             <div className="flex flex-wrap items-center gap-1.5">
               {ZONE_TILES.map((z) => {
                 const cnt = z.key
@@ -783,6 +846,7 @@ export default function DmsWorkspacePage() {
                     onClick={() => {
                       setSelectedZone(z.key);
                       setSelectedCategory("");
+                      setDocPage(1);
                     }}
                   >
                     {z.label} ({cnt})
@@ -802,7 +866,10 @@ export default function DmsWorkspacePage() {
               <Button
                 size="xs"
                 variant={!selectedCategory ? "default" : "outline"}
-                onClick={() => setSelectedCategory("")}
+                onClick={() => {
+                  setSelectedCategory("");
+                  setDocPage(1);
+                }}
               >
                 全部
               </Button>
@@ -811,9 +878,10 @@ export default function DmsWorkspacePage() {
                   key={cat}
                   size="xs"
                   variant={selectedCategory === cat ? "default" : "outline"}
-                  onClick={() =>
-                    setSelectedCategory(selectedCategory === cat ? "" : cat)
-                  }
+                  onClick={() => {
+                    setSelectedCategory(selectedCategory === cat ? "" : cat);
+                    setDocPage(1);
+                  }}
                 >
                   {cat}
                 </Button>
@@ -841,6 +909,121 @@ export default function DmsWorkspacePage() {
                 </Button>
               </CardContent>
             </Card>
+          ) : docViewMode === "table" ? (
+            <div className="overflow-x-auto rounded-xl border bg-background">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold">文档编码 & 名称</th>
+                    <th className="px-3 py-2.5 font-semibold">受控区 / 分类</th>
+                    <th className="px-3 py-2.5 font-semibold">版本</th>
+                    <th className="px-3 py-2.5 font-semibold">文控签发</th>
+                    <th className="px-3 py-2.5 font-semibold">更新时间 / 生效日</th>
+                    <th className="px-3 py-2.5 text-right font-semibold">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {activeDocs.map((doc) => (
+                    <tr key={doc.id} className="hover:bg-muted/25">
+                      <td className="max-w-[360px] px-3 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setDetailDocId(doc.id)}
+                          className="block w-full text-left"
+                        >
+                          <div className="truncate font-semibold text-foreground hover:text-primary">
+                            {doc.title}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px]">
+                            <span className="font-semibold text-primary">{doc.doc_code}</span>
+                            <span className="truncate text-[10px] text-muted-foreground">
+                              {doc.file_name}
+                            </span>
+                          </div>
+                        </button>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex flex-wrap gap-1">
+                          <Badge variant="outline" className="text-[10px]">
+                            {doc.root_zone.replace(/^[A-Z]+_/, "")}
+                          </Badge>
+                          {doc.dept_name &&
+                            (doc.root_zone === "DEPT_部门受控区" ||
+                              doc.root_zone === "SUB_摩世勒独立区") && (
+                              <Badge variant="secondary" className="text-[10px]">
+                                {doc.dept_name}
+                              </Badge>
+                            )}
+                          {doc.project_code && (
+                            <Badge variant="secondary" className="font-mono text-[10px]">
+                              {doc.project_code}
+                            </Badge>
+                          )}
+                          {doc.project_subdir && (
+                            <Badge variant="outline" className="text-[10px]">
+                              {doc.project_subdir}
+                            </Badge>
+                          )}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <div className="flex items-center gap-1.5">
+                          <Badge className="bg-emerald-600 font-mono text-[10px] text-white">
+                            {doc.current_version}
+                          </Badge>
+                          {doc.version_count > 1 && (
+                            <span className="text-[10px] text-sky-700 dark:text-sky-300">
+                              共{doc.version_count}版
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-muted-foreground">
+                        {doc.controller_name || "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                        <div>{(doc.updated_at || doc.effective_at).replace("T", " ").slice(0, 16)}</div>
+                        <div className="text-[10px] opacity-75">
+                          生效 {doc.effective_at.slice(0, 10)}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <a
+                            href={doc.synology_open_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+                          >
+                            <ExternalLink className="size-3" />
+                            群晖查看
+                          </a>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => setDetailDocId(doc.id)}
+                          >
+                            <History className="size-3" />
+                            升版/详情
+                          </Button>
+                          {doc.root_zone !== "AI_知识语料库" && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => openWizard("to_ai", doc)}
+                              title="移交脱敏副本至 AI 知识语料库"
+                            >
+                              <Bot className="size-3" />
+                              转 AI
+                            </Button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           ) : (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
               {activeDocs.map((doc) => (
@@ -930,6 +1113,50 @@ export default function DmsWorkspacePage() {
                   </CardContent>
                 </Card>
               ))}
+            </div>
+          )}
+
+          {/* 服务端分页栏 */}
+          {activeDocsTotal > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/15 px-3 py-2 text-xs">
+              <div className="text-muted-foreground">
+                共 <strong className="font-mono text-foreground">{activeDocsTotal}</strong> 份正式受控文档 · 第{" "}
+                <strong className="font-mono text-foreground">{docPage}</strong> / {activeDocsTotalPages} 页
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                  value={docPageSize}
+                  onChange={(e) => {
+                    setDocPageSize(Number(e.target.value));
+                    setDocPage(1);
+                  }}
+                >
+                  {[10, 20, 50, 100].map((sz) => (
+                    <option key={sz} value={sz}>
+                      每页 {sz} 条
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={docPage <= 1}
+                  onClick={() => setDocPage((p) => Math.max(1, p - 1))}
+                >
+                  上一页
+                </Button>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={docPage >= activeDocsTotalPages}
+                  onClick={() =>
+                    setDocPage((p) => Math.min(activeDocsTotalPages, p + 1))
+                  }
+                >
+                  下一页
+                </Button>
+              </div>
             </div>
           )}
         </TabsContent>

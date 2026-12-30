@@ -117,6 +117,39 @@ def chinese_name_to_pinyin_account(name: str | None, fallback: str = "user") -> 
     return normalized[:48]
 
 
+def chinese_text_to_pinyin_pair(text: str | None) -> tuple[str, str]:
+    """返回中文文本的 (全拼, 首字母缩写)，用于汉字/全拼/简拼模糊检索（如 刘保彤 -> liubaotong, lbt）。"""
+    clean = (text or "").strip()
+    if not clean:
+        return "", ""
+    full_parts: list[str] = []
+    init_parts: list[str] = []
+    rest = clean
+    if len(clean) >= 2 and clean[:2] in COMPOUND_SURNAMES:
+        py = COMPOUND_SURNAMES[clean[:2]]
+        full_parts.append(py)
+        init_parts.extend(
+            p[0] for p in lazy_pinyin(clean[:2], style=Style.FIRST_LETTER, errors="ignore") if p
+        )
+        rest = clean[2:]
+    elif clean[0] in POLYPHONE_SURNAMES:
+        py = POLYPHONE_SURNAMES[clean[0]]
+        full_parts.append(py)
+        init_parts.append(py[0])
+        rest = clean[1:]
+
+    if rest:
+        for ch_py in lazy_pinyin(rest, style=Style.NORMAL, errors="default"):
+            tok = sanitize_account_token(ch_py.replace("ü", "v"))
+            if tok:
+                full_parts.append(tok)
+                init_parts.append(tok[0])
+
+    full_str = sanitize_account_token("".join(full_parts))
+    init_str = sanitize_account_token("".join(init_parts))
+    return full_str, init_str
+
+
 async def backfill_nas_usernames(
     db: AsyncSession,
     *,
