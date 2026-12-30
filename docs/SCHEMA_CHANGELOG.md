@@ -1,6 +1,6 @@
 # 数据库表结构变更台账（SCHEMA_CHANGELOG）
 
-> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-30 03:12 UTC）。
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-30 04:44 UTC）。
 > 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
 
 ## 版本演进总览
@@ -26,6 +26,7 @@
 | 17 | `f8a9b0c1d2e3` | `e7f8a9b0c1d2` | Phase 1: public OIDC IdP hub tables + sys_users.nas_username + NAS sync logs | `oidc_clients`, `oidc_auth_codes`, `oidc_login_audits`, `dms_nas_sync_logs` | +`sys_users.nas_username` |
 | 18 | `a1b2c3d4e5f7` | `f8a9b0c1d2e3` | Phase 2: Synology DMS document control tables (documents, versions, change requests, share links, audits) | `dms_documents`, `dms_document_versions`, `dms_change_requests`, `dms_share_links`, `dms_audit_logs` | - |
 | 19 | `b2c3d4e5f6a8` | `a1b2c3d4e5f7` | Phase 2.1: NAS-native zero-traffic transfer, formal-to-home draft checkouts, and to_ai workflow | `dms_draft_checkouts` | +`dms_change_requests.source_nas_path`, +`dms_change_requests.checkout_id`, +`dms_change_requests.ai_category` |
+| 20 | `c3d4e5f6a7b9` | `b2c3d4e5f6a8` | DMS doc_code on change requests for explicit coding, auto-generation, and non-destructive recode copy. | - | +`dms_change_requests.doc_code` |
 
 ## 发版前 DDL 干跑预览命令（不修改数据库）
 

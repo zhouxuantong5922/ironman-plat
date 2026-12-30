@@ -396,13 +396,22 @@ export default function DmsWorkspacePage() {
         </Card>
       )}
 
-      {/* 可视化交互式 4 场景操作流程图（一眼看懂要做什么，点按钮直接办） */}
+      {/* 可视化交互式操作流程图（默认普通员工 Tab；文控/主管专属 Tab + 待审提醒标记） */}
       {showGuide && (
         <DmsProcessGuide
           myNasUsername={ov?.my_nas_username || ""}
           synologyHomeUrl={ov?.synology_home_url}
           myCheckoutCount={myCheckouts.length}
-          pendingApprovalCount={pendingTotal}
+          pendingManagerCount={ov?.pending_manager_count ?? 0}
+          pendingControllerCount={ov?.pending_controller_count ?? 0}
+          isControllerOrAdmin={
+            Boolean(user?.is_admin) ||
+            (user?.effective_role_codes ?? user?.roles ?? []).some((r) =>
+              ["admin", "it_admin", "exec", "qa", "dms_controller"].includes(
+                String(r).toLowerCase(),
+              ),
+            )
+          }
           onStartAction={(act) => openWizard(act)}
           onOpenCodingRules={() => setShowCodingRules(true)}
           onJumpTab={(t) =>
@@ -451,7 +460,7 @@ export default function DmsWorkspacePage() {
                     size="xs"
                     onClick={() => openWizard("upgrade", null, co)}
                   >
-                    改完了 · 提交移交审核
+                    改完了 · 传递送审
                   </Button>
                   <Button
                     size="xs"

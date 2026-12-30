@@ -2,17 +2,21 @@ import {
   Archive,
   ArrowRight,
   Ban,
+  BellRing,
   Bot,
   CheckCircle2,
   ClipboardCheck,
   CopyPlus,
   ExternalLink,
   FilePlus2,
-  FileUp,
   FolderOpen,
   Hash,
   Search,
+  Send,
+  ShieldCheck,
   Sparkles,
+  User,
+  UserCheck,
 } from "lucide-react";
 import { useState } from "react";
 import type { DmsActionType } from "../../api/dms";
@@ -20,7 +24,9 @@ import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
 import { Card, CardContent } from "#components/ui/card";
 
-type FlowScenarioKey = "publish" | "upgrade" | "recode" | "ai_obsolete";
+type RoleTabKey = "user" | "controller";
+type UserScenarioKey = "publish" | "upgrade" | "recode" | "to_ai" | "obsolete";
+type ControllerScenarioKey = "manager_approve" | "controller_execute" | "controller_obsolete";
 
 interface FlowStepNode {
   readonly step: number;
@@ -30,166 +36,321 @@ interface FlowStepNode {
   readonly desc: string;
 }
 
-interface FlowScenarioDef {
-  readonly key: FlowScenarioKey;
+interface FlowScenarioDef<K extends string> {
+  readonly key: K;
   readonly label: string;
-  readonly badge: string;
+  readonly buttonHint: string;
   readonly accentBorder: string;
   readonly accentBg: string;
   readonly summary: string;
   readonly steps: readonly FlowStepNode[];
 }
 
-const FLOW_SCENARIOS: readonly FlowScenarioDef[] = [
+const USER_SCENARIOS: readonly FlowScenarioDef<UserScenarioKey>[] = [
   {
     key: "publish",
-    label: "我要发新文件",
-    badge: "首次发布",
+    label: "发新文件",
+    buttonHint: "点「发起移交」",
     accentBorder: "border-blue-200 dark:border-blue-900",
     accentBg: "bg-blue-50/40 dark:bg-blue-950/20",
-    summary: "把你写好的新制度、部门文件或项目图纸正式发给大家用（原文件在你的 home 永久保留）",
+    summary: "新制度、部门文档或项目图纸首次上架正式区（您的 home 原文件永久保留不覆盖）",
     steps: [
       {
         step: 1,
         who: "你在群晖",
         whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
-        title: "文件先放进你的群晖 home",
-        desc: "通过群晖网页或本机 Drive 放进 /homes/你的全拼/；大文件直走内网 NAS，不经过平台上传。",
+        title: "文件先放进群晖 home",
+        desc: "上传或通过 Drive 放进 /homes/你的全拼/；大文件直走内网 NAS，不经过平台上传。",
       },
       {
         step: 2,
         who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "选目标目录 + 勾选文件",
-        desc: "点下方「立即发起发布」，选好公司公共/部门/项目等目标区，并勾选 home 里 1 个或多个文件。",
+        title: "点「发起移交」选目录与文件",
+        desc: "选定公共/部门/项目/摩世勒等目标受控区，勾选 home 里 1 个或多个待发文件。",
       },
       {
         step: 3,
         who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
         title: "自动生成编码（可逐一微调）",
-        desc: "系统按规范自动分配编码，可逐个/分段修改；移交时由 NAS 另存新编码副本，绝不覆盖原文件。",
+        desc: "按标准规范自动生成编码，可逐段修改；NAS 按新编码另拷副本入待审箱，原稿不动。",
       },
       {
         step: 4,
-        who: "审批 → NAS 自动上架",
+        who: "主管+文控 → NAS",
         whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-        title: "主管审批 + 文控核验上架",
-        desc: "主管收到钉钉待办卡片一键同意，文控三项核验后由 NAS 自动移入正式受控区对外生效。",
+        title: "等待审批通过自动上架",
+        desc: "主管钉钉审批、文控三项核验后，由 NAS 自动移入正式区生效，全员即可查到最新版。",
       },
     ],
   },
   {
     key: "upgrade",
-    label: "我要修改已发布文件",
-    badge: "升版修订",
+    label: "修改正式文件",
+    buttonHint: "先「检出」再「传递」",
     accentBorder: "border-emerald-200 dark:border-emerald-900",
     accentBg: "bg-emerald-50/40 dark:bg-emerald-950/20",
-    summary: "修改正式区已有文件（V1.0 → V1.1 / V2.0）：先检出草稿改，正式区原版照常不断供",
+    summary: "修订已发布的正式文档（V1.0 → V1.1 / V2.0）：先检出草稿到 home 修改，再点传递送审",
     steps: [
       {
         step: 1,
         who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "找到原文档点「检出修订草稿」",
-        desc: "在下方搜索找到目标文档，点开详情后选「小修订 V1.1」或「大改版 V2.0」点击检出。",
+        title: "点「检出修订草稿」",
+        desc: "搜到目标正式文档点开详情，选小修订(V1.1)或大改版(V2.0)点检出；正式区原版照常不断供。",
       },
       {
         step: 2,
-        who: "NAS 自动拷贝",
+        who: "你在群晖",
         whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
-        title: "新版草稿拷入你的 home",
-        desc: "正式区旧版继续保留供车间/同事正常使用；NAS 自动拷贝一份带新版本号的草稿到你 home/待修订草稿/。",
+        title: "打开 home 草稿完成修改",
+        desc: "NAS 已自动拷贝一份带新版本号的草稿到 /homes/你的全拼/待修订草稿/，直接跳群晖修改保存。",
       },
       {
         step: 3,
-        who: "群晖修改 → 平台提交",
+        who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "改完这份草稿点提交移交",
-        desc: "在群晖或本机 Drive 改完这份指定草稿后，回平台顶部草稿条点「改完了 · 提交移交审核」。",
+        title: "点「传递送审」移交待审箱",
+        desc: "改完后回到页面顶部草稿条，点「改完了 · 传递送审」，填写修改说明后传递至待审区。",
       },
       {
         step: 4,
-        who: "审批 → NAS 原子替换",
+        who: "审批 → NAS 替换",
         whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-        title: "旧版入冷库 + 新版上架",
-        desc: "主管与文控通过后，NAS 自动把旧版移入冷库（加 _已替代_日期）并把新版上架正式区。",
+        title: "旧版退冷库 + 新版生效",
+        desc: "主管与文控审批通过后，NAS 自动把旧版移入冷库（_已替代_日期）并把新版上架正式区。",
       },
     ],
   },
   {
     key: "recode",
-    label: "我要改编码 / 另存新份",
-    badge: "不覆盖原稿",
+    label: "改编码 / 另存新份",
+    buttonHint: "点「改编码另存新份」",
     accentBorder: "border-violet-200 dark:border-violet-900",
     accentBg: "bg-violet-50/40 dark:bg-violet-950/20",
-    summary: "不管是给 home 文件重新编排编码，还是给已发布文档改编码，一律生成另外一份绝不覆盖原文件",
+    summary: "修改未发布稿或已发布文档的编码：一律另存生成新的一份，100% 不覆盖原文件",
     steps: [
       {
         step: 1,
-        who: "两种入口",
+        who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "选 home 文件或点开正式文档",
-        desc: "未发布稿在「发起移交」勾选；已发布文档在下方点开详情后点击「改编码另存新份」。",
+        title: "选定原文件或正式文档",
+        desc: "未发布稿在「发起移交」勾选；已发布文档点开详情后点击「改编码另存新份」。",
       },
       {
         step: 2,
-        who: "系统辅助",
+        who: "系统自动配码",
         whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
-        title: "查看编码规则并自动生成",
-        desc: "按所在分区（TR-PUB / TR-DEPT / 项目号 / MSL）自动避重生成下一流水号编码。",
+        title: "自动生成或逐段修改编码",
+        desc: "按所在分区规范自动生成不冲突新编码，支持逐段微调前缀、部门/分类码、年份与流水号。",
       },
       {
         step: 3,
-        who: "你在平台",
+        who: "NAS 拷贝另存",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "逐一或分段微调新编码",
-        desc: "可逐段修改前缀、分类/部门码、年份与流水号，并支持点击「另存编码副本到 home」。",
+        title: "另存新编码副本（不覆盖）",
+        desc: "home 稿可点「另存编码副本到 home」；正式文档提交后由 NAS 内部拷贝进待审箱，原版不动。",
       },
       {
         step: 4,
-        who: "NAS 另存新份",
+        who: "审批上架",
         whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-        title: "保留原文件，独立上架新份",
-        desc: "NAS 内部拷贝生成全新编码副本送审上架，你的原稿或原正式文档 100% 完整保留不动。",
+        title: "成为独立的新受控文档",
+        desc: "审批通过后以新编码独立上架正式区，原文件与原正式文档均完整保留可追溯。",
       },
     ],
   },
   {
-    key: "ai_obsolete",
-    label: "转 AI 语料 / 历史作废",
-    badge: "AI 与冷库",
-    accentBorder: "border-slate-300 dark:border-slate-700",
-    accentBg: "bg-slate-50/70 dark:bg-slate-900/30",
-    summary: "脱敏资料入库喂给内网 AI（WeKnora），或把停产/过期文件安全移入历史归档冷库（只移不删）",
+    key: "to_ai",
+    label: "移交 AI 语料库",
+    buttonHint: "点「转 AI」",
+    accentBorder: "border-cyan-200 dark:border-cyan-900",
+    accentBg: "bg-cyan-50/40 dark:bg-cyan-950/20",
+    summary: "将脱敏后的国标、标书、SOP 或常见问题移交到 AI 知识语料库供 WeKnora 内网检索",
     steps: [
       {
         step: 1,
         who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "选择目标文档（或脱敏稿）",
-        desc: "转 AI 可选现有非机密正式文档或 home 脱敏稿；作废直接选中要停用的现行正式文档。",
+        title: "确认脱敏后点「转 AI」",
+        desc: "在正式文档卡片点「转 AI」（机密文档需先在 home 脱敏后再从 home 勾选提交）。",
       },
       {
         step: 2,
         who: "你在平台",
         whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
-        title: "明确 AI 分类或作废原因",
-        desc: "转 AI 需指定语料分类（国标/脱敏标书/装配SOP/常见问题）；作废需填写停用说明。",
+        title: "选定 AI 分类与编码",
+        desc: "选择「国家与行业标准 / 脱敏标书与方案 / 3D装配SOP / 常见问题库」，自动生成 TR-AI 编码。",
       },
       {
         step: 3,
-        who: "主管 + 文控",
+        who: "主管+文控",
         whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
-        title: "脱敏/合规双级审批",
-        desc: "主管确认无客户机密或确认停用无影响，文控专员勾选三项合规核验后一键放行。",
+        title: "核验无涉密内容后放行",
+        desc: "部门主管与文控专员确认已脱敏、无客户价格与核心机密后点击通过。",
       },
       {
         step: 4,
-        who: "NAS 自动搬运",
+        who: "NAS 自动拷贝",
         whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
-        title: "入 AI 语料库 / 冷库封存",
-        desc: "转 AI 由 NAS 拷贝至 /AI_知识语料库（原版不动）；作废由 NAS 移入冷库加 _已作废_日期，永不物理删除。",
+        title: "入 /AI_知识语料库（原版保留）",
+        desc: "NAS 内部拷贝一份到对应 AI 目录供 WeKnora 只读摄取，原正式受控文档完全不受影响。",
+      },
+    ],
+  },
+  {
+    key: "obsolete",
+    label: "移动到废弃冷库",
+    buttonHint: "点「申请作废」",
+    accentBorder: "border-rose-200 dark:border-rose-900",
+    accentBg: "bg-rose-50/40 dark:bg-rose-950/20",
+    summary: "停产型号或过期制度需要废弃：走作废审批由 NAS 移入冷库封存，绝不物理删除",
+    steps: [
+      {
+        step: 1,
+        who: "你在平台",
+        whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
+        title: "找目标文档点「申请作废」",
+        desc: "在下方搜索找到需停用的正式文档，点开详情后点击红色「申请作废」按钮（或从向导选作废）。",
+      },
+      {
+        step: 2,
+        who: "你在平台",
+        whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
+        title: "填写作废原因并提交",
+        desc: "说明为何废弃（如型号停产、制度已被新文替代），选择审批主管与文控专员提交。",
+      },
+      {
+        step: 3,
+        who: "主管+文控",
+        whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
+        title: "主管确认 + 文控点审批通过",
+        desc: "主管确认业务无影响，文控专员核验后点击「通过并移入废弃冷库」。",
+      },
+      {
+        step: 4,
+        who: "NAS 只移不删",
+        whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+        title: "移入冷库加 _已作废_日期",
+        desc: "NAS 自动移至 /ARC_历史归档冷库/已作废文件/ 并禁止再次外发，历史仍可随时查证。",
+      },
+    ],
+  },
+];
+
+const CONTROLLER_SCENARIOS: readonly FlowScenarioDef<ControllerScenarioKey>[] = [
+  {
+    key: "manager_approve",
+    label: "主管审批把关",
+    buttonHint: "点「主管同意 / 退回」",
+    accentBorder: "border-amber-300 dark:border-amber-800",
+    accentBg: "bg-amber-50/50 dark:bg-amber-950/25",
+    summary: "部门主管收到钉钉待办卡片后，核对业务/技术内容，决定流转给文控或退回员工修订",
+    steps: [
+      {
+        step: 1,
+        who: "钉钉提醒",
+        whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
+        title: "进「审核与文控移交台」",
+        desc: "点击钉钉工作通知直达卡片，或切换下方「审核与文控移交台」筛选「待主管审批」。",
+      },
+      {
+        step: 2,
+        who: "群晖直看",
+        whoTone: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200",
+        title: "点「去群晖看待审稿」",
+        desc: "一键跳群晖待审箱（INBOX）核对图纸参数、制度条款或脱敏情况，不占平台带宽。",
+      },
+      {
+        step: 3,
+        who: "主管决策",
+        whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
+        title: "点「同意」或「退回修改」",
+        desc: "内容无误点「主管同意」自动钉钉通知文控专员；需修改点「退回」（升版自动恢复员工草稿检出态）。",
+      },
+      {
+        step: 4,
+        who: "自动流转",
+        whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+        title: "转入文控专员核验队列",
+        desc: "工单状态变为「待文控 NAS 移交」，全程留痕不可抵赖。",
+      },
+    ],
+  },
+  {
+    key: "controller_execute",
+    label: "文控核验上架 / 升版 / 转 AI",
+    buttonHint: "勾三项 → 点「审批通过」",
+    accentBorder: "border-blue-300 dark:border-blue-800",
+    accentBg: "bg-blue-50/50 dark:bg-blue-950/25",
+    summary: "14 名部门文控专员只需三项打勾 + 点一次审批按钮，由群晖 NAS 自动完成上架与归档，告别手工拖文件夹",
+    steps: [
+      {
+        step: 1,
+        who: "文控专员",
+        whoTone: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200",
+        title: "打开「待文控 NAS 移交」队列",
+        desc: "主管审批通过的工单会自动汇总至「审核与文控移交台」，带红点提示优先处理。",
+      },
+      {
+        step: 2,
+        who: "文控核验",
+        whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
+        title: "勾选三项合规核验",
+        desc: "依次核对并勾选：① 编码与文件名规范、② 版本号递增准确、③ 密级与目标目录归属正确。",
+      },
+      {
+        step: 3,
+        who: "文控点击审批",
+        whoTone: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200",
+        title: "点「审批通过并执行移交」",
+        desc: "未勾齐三项系统自动防错拦截；不符合规范可随时点「退回修改」并写明原因。",
+      },
+      {
+        step: 4,
+        who: "NAS 原子执行",
+        whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+        title: "自动上架 / 旧版退冷库 / 入 AI",
+        desc: "群晖内部秒级完成文件移交（升版失败自动回滚保不断供），并钉钉通知发起人已生效。",
+      },
+    ],
+  },
+  {
+    key: "controller_obsolete",
+    label: "文控审批废弃封存",
+    buttonHint: "核验 → 点「通过移入冷库」",
+    accentBorder: "border-rose-300 dark:border-rose-800",
+    accentBg: "bg-rose-50/50 dark:bg-rose-950/25",
+    summary: "文控专员审批作废单：严守「只移不删」铁律，一键封存至历史归档冷库并自动封禁外发",
+    steps: [
+      {
+        step: 1,
+        who: "文控专员",
+        whoTone: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200",
+        title: "定位「作废封存」待审工单",
+        desc: "在「审核与文控移交台」查看带红色「作废封存」徽章且主管已同意的工单。",
+      },
+      {
+        step: 2,
+        who: "文控核验",
+        whoTone: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
+        title: "核对作废路径与停用说明",
+        desc: "确认母公司落入 /ARC_历史归档冷库/已作废文件/（摩世勒自动隔离入子公司历史归档），勾选三项核验。",
+      },
+      {
+        step: 3,
+        who: "文控点击审批",
+        whoTone: "bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200",
+        title: "点「审批通过并封存」",
+        desc: "点击确认后，后端调用群晖 Move+Rename（代码级禁用 Delete），绝不会误删原文件。",
+      },
+      {
+        step: 4,
+        who: "自动封禁外发",
+        whoTone: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+        title: "正式区下架 + 历史冷库可查",
+        desc: "文件自动追加 _已作废_日期 后缀移入冷库，系统同步锁定禁止再次创建外发链接。",
       },
     ],
   },
@@ -199,7 +360,9 @@ interface DmsProcessGuideProps {
   readonly myNasUsername: string;
   readonly synologyHomeUrl?: string;
   readonly myCheckoutCount: number;
-  readonly pendingApprovalCount: number;
+  readonly pendingManagerCount: number;
+  readonly pendingControllerCount: number;
+  readonly isControllerOrAdmin: boolean;
   readonly onStartAction: (action: DmsActionType) => void;
   readonly onOpenCodingRules: () => void;
   readonly onJumpTab: (tab: "formal" | "approvals" | "archive") => void;
@@ -209,78 +372,222 @@ export function DmsProcessGuide({
   myNasUsername,
   synologyHomeUrl,
   myCheckoutCount,
-  pendingApprovalCount,
+  pendingManagerCount,
+  pendingControllerCount,
+  isControllerOrAdmin,
   onStartAction,
   onOpenCodingRules,
   onJumpTab,
 }: DmsProcessGuideProps) {
-  const [scenarioKey, setScenarioKey] = useState<FlowScenarioKey>("publish");
-  const active =
-    FLOW_SCENARIOS.find((s) => s.key === scenarioKey) ?? FLOW_SCENARIOS[0];
+  // 默认展示「普通用户」操作流程 Tab
+  const [roleTab, setRoleTab] = useState<RoleTabKey>("user");
+  const [userScenario, setUserScenario] = useState<UserScenarioKey>("publish");
+  const [controllerScenario, setControllerScenario] =
+    useState<ControllerScenarioKey>("controller_execute");
 
-  const scenarioIcon = (k: FlowScenarioKey) => {
+  const pendingTotal = pendingManagerCount + pendingControllerCount;
+
+  const activeUserDef =
+    USER_SCENARIOS.find((s) => s.key === userScenario) ?? USER_SCENARIOS[0];
+  const activeCtrlDef =
+    CONTROLLER_SCENARIOS.find((s) => s.key === controllerScenario) ??
+    CONTROLLER_SCENARIOS[0];
+  const activeDef = roleTab === "user" ? activeUserDef : activeCtrlDef;
+
+  const userScenarioIcon = (k: UserScenarioKey) => {
     switch (k) {
       case "publish":
         return <FilePlus2 className="size-3.5" />;
       case "upgrade":
-        return <FileUp className="size-3.5" />;
+        return <Send className="size-3.5" />;
       case "recode":
         return <CopyPlus className="size-3.5" />;
-      case "ai_obsolete":
+      case "to_ai":
         return <Bot className="size-3.5" />;
+      case "obsolete":
+        return <Ban className="size-3.5" />;
+    }
+  };
+
+  const ctrlScenarioIcon = (k: ControllerScenarioKey) => {
+    switch (k) {
+      case "manager_approve":
+        return <UserCheck className="size-3.5" />;
+      case "controller_execute":
+        return <ShieldCheck className="size-3.5" />;
+      case "controller_obsolete":
+        return <Archive className="size-3.5" />;
     }
   };
 
   return (
-    <Card size="sm" className={`${active.accentBorder} ${active.accentBg}`}>
+    <Card size="sm" className={`${activeDef.accentBorder} ${activeDef.accentBg}`}>
       <CardContent className="space-y-3 p-3.5 text-xs">
-        {/* 顶部场景选择条 */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 font-semibold text-foreground">
-            <Sparkles className="size-4 text-amber-500" />
-            <span>操作流程图 · 请点选你现在要办的事：</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {FLOW_SCENARIOS.map((sc) => {
-              const selected = sc.key === active.key;
-              return (
-                <button
-                  key={sc.key}
-                  type="button"
-                  onClick={() => setScenarioKey(sc.key)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                    selected
-                      ? "border-primary bg-primary text-primary-foreground shadow-xs"
-                      : "bg-background text-foreground hover:border-primary/50 hover:bg-muted/40"
-                  }`}
+        {/* 第一层：普通用户 vs 文控/审批专员 角色 Tab（默认普通用户；文控/待审增加醒目标记） */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="flex items-center gap-1.5 font-semibold text-foreground">
+              <Sparkles className="size-4 text-amber-500" />
+              操作流程指引：
+            </span>
+            <div className="inline-flex rounded-lg border bg-background p-0.5">
+              <button
+                type="button"
+                onClick={() => setRoleTab("user")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                  roleTab === "user"
+                    ? "bg-primary text-primary-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <User className="size-3.5" />
+                普通员工操作流程
+                <Badge
+                  variant={roleTab === "user" ? "secondary" : "outline"}
+                  className="px-1 py-0 text-[10px]"
                 >
-                  {scenarioIcon(sc.key)}
-                  <span>{sc.label}</span>
-                </button>
-              );
-            })}
+                  默认
+                </Badge>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRoleTab("controller")}
+                className={`relative inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                  roleTab === "controller"
+                    ? "bg-amber-600 text-white shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <ShieldCheck className="size-3.5" />
+                文控 / 主管审批流程
+                <Badge
+                  variant={roleTab === "controller" ? "secondary" : "outline"}
+                  className={
+                    roleTab === "controller"
+                      ? "bg-white/20 px-1 py-0 text-[10px] text-white"
+                      : "border-amber-400 px-1 py-0 text-[10px] text-amber-700 dark:text-amber-300"
+                  }
+                >
+                  文控标记
+                </Badge>
+                {pendingTotal > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    <span className="size-1.5 animate-pulse rounded-full bg-white" />
+                    待审 {pendingTotal}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
+
+          {/* 若为文控/管理员或存在待审工单，显示醒目文控提示标记条 */}
+          {(isControllerOrAdmin || pendingTotal > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-100/80 px-2.5 py-1 text-[11px] font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+              <BellRing className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+              <span>
+                <strong>【文控/审批标记】</strong>
+                {pendingTotal > 0
+                  ? `当前待主管审 ${pendingManagerCount} 笔 · 待文控核验 ${pendingControllerCount} 笔`
+                  : "您具备文控/管理权限，可切至「文控审批流程」查看核验要点"}
+              </span>
+              {pendingTotal > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onJumpTab("approvals")}
+                  className="ml-1 rounded bg-amber-700 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-800"
+                >
+                  立即审批 →
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* 场景一句话解释 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/80 px-3 py-1.5 text-[11px] text-muted-foreground">
+        {/* 第二层：当前角色下的具体动作场景按钮 */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {roleTab === "user"
+            ? USER_SCENARIOS.map((sc) => {
+                const selected = sc.key === userScenario;
+                return (
+                  <button
+                    key={sc.key}
+                    type="button"
+                    onClick={() => setUserScenario(sc.key)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                      selected
+                        ? "border-primary bg-primary text-primary-foreground shadow-xs"
+                        : "bg-background text-foreground hover:border-primary/50 hover:bg-muted/40"
+                    }`}
+                  >
+                    {userScenarioIcon(sc.key)}
+                    <span>{sc.label}</span>
+                    <span
+                      className={`rounded px-1 py-0.5 text-[10px] ${
+                        selected
+                          ? "bg-white/20 text-primary-foreground"
+                          : "bg-muted text-muted-foreground"
+                      }`}
+                    >
+                      {sc.buttonHint}
+                    </span>
+                  </button>
+                );
+              })
+            : CONTROLLER_SCENARIOS.map((sc) => {
+                const selected = sc.key === controllerScenario;
+                return (
+                  <button
+                    key={sc.key}
+                    type="button"
+                    onClick={() => setControllerScenario(sc.key)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                      selected
+                        ? "border-amber-600 bg-amber-600 text-white shadow-xs"
+                        : "bg-background text-foreground hover:border-amber-400 hover:bg-muted/40"
+                    }`}
+                  >
+                    {ctrlScenarioIcon(sc.key)}
+                    <span>{sc.label}</span>
+                    <span
+                      className={`rounded px-1 py-0.5 text-[10px] ${
+                        selected
+                          ? "bg-white/20 text-white"
+                          : "bg-muted text-muted-foreground"
+                      }`}
+                    >
+                      {sc.buttonHint}
+                    </span>
+                  </button>
+                );
+              })}
+        </div>
+
+        {/* 场景一句话摘要 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/85 px-3 py-1.5 text-[11px] text-muted-foreground">
           <span>
-            <strong className="text-foreground">{active.label}：</strong>
-            {active.summary}
+            <strong className="text-foreground">
+              {roleTab === "controller" ? "【文控/审批】" : ""}
+              {activeDef.label}：
+            </strong>
+            {activeDef.summary}
           </span>
           <span className="font-mono text-[10px]">
             你的个人目录：/homes/{myNasUsername || "你的全拼"}/
           </span>
         </div>
 
-        {/* 4 步可视化横排流程图 */}
+        {/* 第三层：4 步可视化横排流程图 */}
         <div className="grid gap-2 md:grid-cols-4">
-          {active.steps.map((st, idx) => (
+          {activeDef.steps.map((st, idx) => (
             <div key={st.step} className="relative flex items-stretch gap-1.5">
               <div className="flex flex-1 flex-col justify-between rounded-xl border bg-background p-3 shadow-2xs">
                 <div>
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-bold text-primary-foreground">
+                    <span
+                      className={`flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white ${
+                        roleTab === "controller" ? "bg-amber-600" : "bg-primary"
+                      }`}
+                    >
                       {st.step}
                     </span>
                     <span
@@ -297,7 +604,7 @@ export function DmsProcessGuide({
                   </p>
                 </div>
               </div>
-              {idx < active.steps.length - 1 && (
+              {idx < activeDef.steps.length - 1 && (
                 <div className="hidden items-center justify-center text-muted-foreground/70 md:flex">
                   <ArrowRight className="size-4 shrink-0" />
                 </div>
@@ -306,7 +613,7 @@ export function DmsProcessGuide({
           ))}
         </div>
 
-        {/* 底部直达行动按钮（看完流程直接点着做） */}
+        {/* 第四层：底部场景直达操作按钮（看完流程直接点） */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
             <Badge variant="outline" className="gap-1 font-normal">
@@ -320,7 +627,7 @@ export function DmsProcessGuide({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {active.key === "publish" && (
+            {roleTab === "user" && userScenario === "publish" && (
               <>
                 {synologyHomeUrl && (
                   <a
@@ -330,7 +637,7 @@ export function DmsProcessGuide({
                     className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
                   >
                     <ExternalLink className="size-3 text-sky-600" />
-                    第 1 步：去群晖 home 放文件
+                    ① 去群晖 home 放文件
                   </a>
                 )}
                 <Button size="xs" variant="outline" onClick={onOpenCodingRules}>
@@ -339,12 +646,12 @@ export function DmsProcessGuide({
                 </Button>
                 <Button size="xs" onClick={() => onStartAction("publish")}>
                   <FilePlus2 className="size-3.5" />
-                  第 2 步：立即发起首次发布
+                  ② 立即发起首次发布
                 </Button>
               </>
             )}
 
-            {active.key === "upgrade" && (
+            {roleTab === "user" && userScenario === "upgrade" && (
               <>
                 <Button
                   size="xs"
@@ -352,18 +659,20 @@ export function DmsProcessGuide({
                   onClick={() => onJumpTab("formal")}
                 >
                   <Search className="size-3" />
-                  去下方找文件 → 点「检出修订草稿」
+                  ① 找正式文档 → 点「检出修订草稿」
                 </Button>
-                {myCheckoutCount > 0 && (
-                  <Button size="xs" onClick={() => onStartAction("upgrade")}>
-                    <FileUp className="size-3.5" />
-                    提交我已检出的草稿 ({myCheckoutCount})
-                  </Button>
-                )}
+                <Button
+                  size="xs"
+                  onClick={() => onStartAction("upgrade")}
+                >
+                  <Send className="size-3.5" />
+                  ③ 改完了 · 点此传递送审
+                  {myCheckoutCount > 0 ? ` (${myCheckoutCount})` : ""}
+                </Button>
               </>
             )}
 
-            {active.key === "recode" && (
+            {roleTab === "user" && userScenario === "recode" && (
               <>
                 <Button size="xs" variant="outline" onClick={onOpenCodingRules}>
                   <Hash className="size-3" />
@@ -371,7 +680,7 @@ export function DmsProcessGuide({
                 </Button>
                 <Button size="xs" onClick={() => onStartAction("publish")}>
                   <FolderOpen className="size-3.5" />
-                  去 home 选文件自动编码并另存副本
+                  去 home 选文件改码另存副本
                 </Button>
                 <Button
                   size="xs"
@@ -379,34 +688,57 @@ export function DmsProcessGuide({
                   onClick={() => onJumpTab("formal")}
                 >
                   <CopyPlus className="size-3" />
-                  找已发布文档 → 改编码另存新份
+                  找正式文档 → 改编码另存新份
                 </Button>
               </>
             )}
 
-            {active.key === "ai_obsolete" && (
+            {roleTab === "user" && userScenario === "to_ai" && (
+              <Button size="xs" onClick={() => onStartAction("to_ai")}>
+                <Bot className="size-3.5" />
+                立即移交脱敏文件至 AI 语料库
+              </Button>
+            )}
+
+            {roleTab === "user" && userScenario === "obsolete" && (
               <>
-                <Button size="xs" onClick={() => onStartAction("to_ai")}>
-                  <Bot className="size-3.5" />
-                  移交脱敏文件至 AI 语料库
-                </Button>
                 <Button
                   size="xs"
                   variant="outline"
-                  className="text-rose-600 hover:text-rose-700"
+                  onClick={() => onJumpTab("formal")}
+                >
+                  <Search className="size-3" />
+                  去下方找文件点「申请作废」
+                </Button>
+                <Button
+                  size="xs"
+                  variant="destructive"
                   onClick={() => onStartAction("obsolete")}
                 >
                   <Ban className="size-3.5" />
-                  申请文件历史作废
+                  直接发起作废移入冷库
                 </Button>
+              </>
+            )}
+
+            {roleTab === "controller" && (
+              <>
                 <Button
                   size="xs"
                   variant="outline"
+                  onClick={() => onJumpTab("archive")}
+                >
+                  <Archive className="size-3" />
+                  查看历史归档与废弃冷库
+                </Button>
+                <Button
+                  size="xs"
+                  className="bg-amber-600 text-white hover:bg-amber-700"
                   onClick={() => onJumpTab("approvals")}
                 >
                   <ClipboardCheck className="size-3.5" />
-                  审核与文控移交台
-                  {pendingApprovalCount > 0 ? ` (${pendingApprovalCount})` : ""}
+                  进入审核与文控移交台
+                  {pendingTotal > 0 ? ` (待处理 ${pendingTotal})` : ""}
                 </Button>
               </>
             )}
