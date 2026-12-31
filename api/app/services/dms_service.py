@@ -3195,41 +3195,80 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
         entry["total_active_docs"] += 1
         docs_by_proj.setdefault(pcode, []).append(dict(r))
 
-    try:
-        erp_rows = (
-            await db.execute(
-                text(
-                    """
-                    SELECT DISTINCT doc_code, material_name
-                    FROM sync_ys_records
-                    WHERE unit_key = 'master_project'
-                      AND is_mock = false
-                      AND COALESCE(sync_status, 'active') = 'active'
-                      AND doc_code IS NOT NULL
-                      AND doc_code <> ''
-                    ORDER BY doc_code DESC
-                    LIMIT 12
-                    """
-                )
-            )
-        ).mappings().all()
-        for er in erp_rows:
-            pcode = str(er["doc_code"]).strip()
-            if pcode and pcode not in by_proj:
-                pname = str(er["material_name"] or pcode).strip()
-                nas_proj_dir = f"{proj_root}/储能_宁德项目/{pcode}_{pname}"
-                by_proj[pcode] = {
-                    "project_code": pcode,
-                    "project_name": pname,
-                    "business_line": "储能_宁德项目",
-                    "smb_source_hint": f"P:\\储能_宁德项目\\{pcode}_{pname}\\工程源图_CAD与SW",
-                    "synology_folder_url": build_synology_web_url(nas_path=nas_proj_dir),
-                    "total_active_docs": 0,
-                    "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
-                }
-                docs_by_proj.setdefault(pcode, [])
-    except Exception:
-        logger.debug("跳过补充 ERP 项目列表至文控项目视图", exc_info=True)
+    # 按实际读取群晖 NAS /PROJ_项目交付主库 下真实存在的业务线与项目目录（不再盲目塞 ERP 内部 YF 编号）
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    if eff_mode == "live":
+        try:
+            async with SynologyClient(mode="live") as syno:
+                top_entries = await syno.list_folder(folder_path=proj_root, limit=100)
+                subdir_set = set(STANDARD_PROJECT_SUBDIRS)
+                scanned_lines = 0
+                for top in top_entries:
+                    if not top.get("isdir"):
+                        continue
+                    top_name = str(top.get("name") or "").strip()
+                    top_path = str(top.get("path") or f"{proj_root}/{top_name}").strip()
+                    if not top_name or top_name.startswith((".", "@", "#")):
+                        continue
+                    if scanned_lines >= 12:
+                        break
+                    scanned_lines += 1
+                    try:
+                        children = await syno.list_folder(folder_path=top_path, limit=200)
+                    except (HTTPException, OSError, RuntimeError, ValueError) as sub_exc:
+                        logger.debug("跳过无法列举的项目子目录 %s: %s", top_path, sub_exc)
+                        continue
+                    child_dirs = [
+                        c
+                        for c in children
+                        if c.get("isdir")
+                        and str(c.get("name") or "").strip()
+                        and not str(c.get("name") or "").startswith((".", "@", "#"))
+                    ]
+                    child_names = {str(c.get("name") or "").strip() for c in child_dirs}
+                    # 兼容 1 层项目目录（直接在 /PROJ_项目交付主库/<项目目录>/ 下放 5 大分区）
+                    if child_names & subdir_set:
+                        if "_" in top_name:
+                            pcode, pname = top_name.split("_", 1)
+                        else:
+                            pcode, pname = top_name, top_name
+                        pcode = pcode.strip()
+                        pname = (pname or pcode).strip()
+                        if pcode and pcode not in by_proj:
+                            by_proj[pcode] = {
+                                "project_code": pcode,
+                                "project_name": pname,
+                                "business_line": "项目主库",
+                                "smb_source_hint": f"P:\\{top_name}\\工程源图_CAD与SW",
+                                "synology_folder_url": build_synology_web_url(nas_path=top_path),
+                                "total_active_docs": 0,
+                                "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
+                            }
+                            docs_by_proj.setdefault(pcode, [])
+                        continue
+                    # 标准 2 层结构：/PROJ_项目交付主库/<业务线>/<项目目录>
+                    for proj_dir in child_dirs:
+                        dir_name = str(proj_dir.get("name") or "").strip()
+                        dir_path = str(proj_dir.get("path") or f"{top_path}/{dir_name}").strip()
+                        if "_" in dir_name:
+                            pcode, pname = dir_name.split("_", 1)
+                        else:
+                            pcode, pname = dir_name, dir_name
+                        pcode = pcode.strip()
+                        pname = (pname or pcode).strip()
+                        if pcode and pcode not in by_proj:
+                            by_proj[pcode] = {
+                                "project_code": pcode,
+                                "project_name": pname,
+                                "business_line": top_name,
+                                "smb_source_hint": f"P:\\{top_name}\\{dir_name}\\工程源图_CAD与SW",
+                                "synology_folder_url": build_synology_web_url(nas_path=dir_path),
+                                "total_active_docs": 0,
+                                "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
+                            }
+                            docs_by_proj.setdefault(pcode, [])
+        except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("读取群晖真实项目主库目录失败，仅展示已归档项目: %s", exc)
 
     for pcode, entry in by_proj.items():
         comp = _evaluate_project_completeness(

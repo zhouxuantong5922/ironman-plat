@@ -29,7 +29,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import {
   cancelDmsCheckoutApi,
@@ -112,12 +112,46 @@ export default function DmsWorkspacePage() {
   const [docPage, setDocPage] = useState(1);
   const [docPageSize, setDocPageSize] = useState(20);
   const [selectedProjectCode, setSelectedProjectCode] = useState<string>("");
+  const [projectSearch, setProjectSearch] = useState<string>("");
+  const [showProjectCompleteness, setShowProjectCompleteness] = useState<boolean>(false);
   const [selectedSubdir, setSelectedSubdir] = useState<string>("正式发布图纸_PDF");
   const [reqFilter, setReqFilter] = useState<string>("all");
   const [reqSearch, setReqSearch] = useState<string>("");
   const [reqPage, setReqPage] = useState<number>(1);
   const [reqPageSize, setReqPageSize] = useState<number>(20);
   const [detailReqId, setDetailReqId] = useState<string | null>(null);
+  const workspaceTabsRef = useRef<HTMLDivElement | null>(null);
+  const approvalsSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const scrollToWorkspace = () => {
+    window.setTimeout(() => {
+      workspaceTabsRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }, 60);
+  };
+
+  const openApprovalDrawerWithSelfDelegate = (req: DmsChangeRequestItem) => {
+    const myUid = String(user?.id || "");
+    const targetRole: "manager" | "controller" =
+      req.status === "pending_manager" ? "manager" : "controller";
+    setDetailReqId(req.id);
+    setReassignReqId(req.id);
+    setReassignTargetRole(targetRole);
+    setReassignUserId(myUid);
+    setReassignReason("管理员明确转委派由本人代审");
+  };
+
+  const openApprovalDrawerWithReassign = (req: DmsChangeRequestItem) => {
+    const targetRole: "manager" | "controller" =
+      req.status === "pending_manager" ? "manager" : "controller";
+    setDetailReqId(req.id);
+    setReassignReqId(req.id);
+    setReassignTargetRole(targetRole);
+    setReassignUserId("");
+    setReassignReason("");
+  };
 
   // 向导、抽屉与治理设置状态
   const [governanceOpen, setGovernanceOpen] = useState(false);
@@ -550,6 +584,99 @@ export default function DmsWorkspacePage() {
         </Alert>
       )}
 
+      {/* 第 2 层：全局 KPI 统计概览条（置于流程指引之上，形成「全局统计 → 流程指引 → 业务工作台」清晰层级，支持一键点击钻取） */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+        {[
+          {
+            label: "现行唯一有效文档",
+            val: ov?.active_documents ?? 0,
+            tone: "text-emerald-600",
+            hint: "点击查看正式文件 →",
+            active: currentTab === "formal",
+            onClick: () => {
+              setSelectedZone("");
+              setSelectedCategory("");
+              setSearchText("");
+              setDocPage(1);
+              setShowGuide(false);
+              setSearchParams({}, { replace: true });
+              scrollToWorkspace();
+            },
+          },
+          {
+            label: "待部门主管审批",
+            val: ov?.pending_manager_count ?? 0,
+            tone: "text-amber-600",
+            hint: "点击钻取待主管审批 →",
+            active: currentTab === "approvals" && reqFilter === "pending_manager",
+            onClick: () => {
+              setReqFilter("pending_manager");
+              setReqPage(1);
+              setShowGuide(false);
+              setSearchParams({ tab: "approvals" }, { replace: true });
+              scrollToWorkspace();
+            },
+          },
+          {
+            label: "待文控 NAS 移交",
+            val: ov?.pending_controller_count ?? 0,
+            tone: "text-blue-600",
+            hint: "点击钻取待文控核验 →",
+            active: currentTab === "approvals" && reqFilter === "pending_controller",
+            onClick: () => {
+              setReqFilter("pending_controller");
+              setReqPage(1);
+              setShowGuide(false);
+              setSearchParams({ tab: "approvals" }, { replace: true });
+              scrollToWorkspace();
+            },
+          },
+          {
+            label: "冷库归档历史版",
+            val: ov?.archived_versions ?? 0,
+            tone: "text-slate-600 dark:text-slate-300",
+            hint: "点击查看冷库追溯 →",
+            active: currentTab === "archive",
+            onClick: () => {
+              setShowGuide(false);
+              setSearchParams({ tab: "archive" }, { replace: true });
+              scrollToWorkspace();
+            },
+          },
+          {
+            label: "我的待修订草稿",
+            val: ov?.my_checked_out_count ?? 0,
+            tone: "text-primary",
+            hint: myCheckouts.length > 0 ? "点击去传递送审 →" : "点击去检出修改 →",
+            active: false,
+            onClick: () => {
+              if (myCheckouts.length > 0) {
+                openWizard("upgrade", null, myCheckouts[0]);
+              } else {
+                openWizard("upgrade");
+              }
+            },
+          },
+        ].map((k) => (
+          <button
+            key={k.label}
+            type="button"
+            onClick={k.onClick}
+            className={`group rounded-xl border bg-card px-3.5 py-2.5 text-left shadow-2xs transition hover:-translate-y-0.5 hover:border-primary/60 hover:shadow-sm ${
+              k.active ? "border-primary bg-primary/5 ring-1 ring-primary/30" : ""
+            }`}
+          >
+            <div className="text-[11px] text-muted-foreground">{k.label}</div>
+            <div className={`mt-0.5 font-mono text-lg font-bold ${k.tone}`}>
+              {k.val}
+            </div>
+            <div className="mt-1 text-[10px] font-medium text-primary/75 group-hover:text-primary">
+              {k.hint}
+            </div>
+          </button>
+        ))}
+      </div>
+
       {/* 全域 6 大受控区标准编码规范速查表 */}
       {showCodingRules && (
         <Card size="sm" className="border-sky-200 bg-sky-50/40 dark:border-sky-900 dark:bg-sky-950/20">
@@ -637,7 +764,10 @@ export default function DmsWorkspacePage() {
                 setReqPage(1);
               }
             }
+            // 点击流程指引跳转到下方工作台时，自动收起大面积流程图卡片并滚动定位，避免中间菜单过多挡住审核列表
+            setShowGuide(false);
             setSearchParams(t === "formal" ? {} : { tab: t }, { replace: true });
+            scrollToWorkspace();
           }}
         />
       )}
@@ -700,7 +830,7 @@ export default function DmsWorkspacePage() {
       )}
 
       {banner && (
-        <Alert variant={banner.tone === "error" ? "destructive" : "default"}>
+        <Alert variant={banner.tone === "error" ? "destructive" : "default"} className="relative pr-9">
           {banner.tone === "error" ? (
             <AlertTriangle className="size-4" />
           ) : (
@@ -710,30 +840,19 @@ export default function DmsWorkspacePage() {
             {banner.tone === "error" ? "操作提示" : "执行成功"}
           </AlertTitle>
           <AlertDescription className="text-xs">{banner.text}</AlertDescription>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="absolute right-2.5 top-2.5 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+            title="关闭提示条"
+          >
+            <X className="size-3.5" />
+          </button>
         </Alert>
       )}
 
-      {/* KPI 概览条 */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-        {[
-          { label: "现行唯一有效文档", val: ov?.active_documents ?? 0, tone: "text-emerald-600" },
-          { label: "待部门主管审批", val: ov?.pending_manager_count ?? 0, tone: "text-amber-600" },
-          { label: "待文控 NAS 移交", val: ov?.pending_controller_count ?? 0, tone: "text-blue-600" },
-          { label: "冷库归档历史版", val: ov?.archived_versions ?? 0, tone: "text-slate-600 dark:text-slate-300" },
-          { label: "我的待修订草稿", val: ov?.my_checked_out_count ?? 0, tone: "text-primary" },
-        ].map((k) => (
-          <Card key={k.label} size="sm">
-            <CardContent className="px-3.5 py-2.5">
-              <div className="text-[11px] text-muted-foreground">{k.label}</div>
-              <div className={`mt-0.5 font-mono text-lg font-bold ${k.tone}`}>
-                {k.val}
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
       {/* 4 大工作台视角 */}
+      <div ref={workspaceTabsRef} className="scroll-mt-4">
       <Tabs
         value={currentTab}
         onValueChange={(v) => {
@@ -1064,20 +1183,22 @@ export default function DmsWorkspacePage() {
                             className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
                           >
                             <ExternalLink className="size-3" />
-                            群晖查看
+                            去群晖查看
                           </a>
                           <Button
                             size="xs"
                             variant="outline"
                             onClick={() => setDetailDocId(doc.id)}
+                            title="查看版本链、检出修订草稿、改编码或创建受控外发链接"
                           >
-                            <History className="size-3" />
-                            升版/详情
+                            <History className="size-3 text-primary" />
+                            升版 / 外发
                           </Button>
                           {doc.root_zone !== "AI_知识语料库" && (
                             <Button
                               size="xs"
-                              variant="ghost"
+                              variant="outline"
+                              className="border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300"
                               onClick={() => openWizard("to_ai", doc)}
                               title="移交脱敏副本至 AI 知识语料库"
                             >
@@ -1085,6 +1206,16 @@ export default function DmsWorkspacePage() {
                               转 AI
                             </Button>
                           )}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300"
+                            onClick={() => openWizard("obsolete", doc)}
+                            title="申请作废并移入历史归档冷库（部门主管必审）"
+                          >
+                            <Archive className="size-3" />
+                            作废
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -1163,13 +1294,14 @@ export default function DmsWorkspacePage() {
                         variant="outline"
                         onClick={() => setDetailDocId(doc.id)}
                       >
-                        <History className="size-3" />
-                        检出升版 / 版本历史
+                        <History className="size-3 text-primary" />
+                        升版 / 外发
                       </Button>
                       {doc.root_zone !== "AI_知识语料库" && (
                         <Button
                           size="xs"
-                          variant="ghost"
+                          variant="outline"
+                          className="border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300"
                           onClick={() => openWizard("to_ai", doc)}
                           title="移交脱敏副本至 AI 知识语料库"
                         >
@@ -1177,6 +1309,16 @@ export default function DmsWorkspacePage() {
                           转 AI
                         </Button>
                       )}
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300"
+                        onClick={() => openWizard("obsolete", doc)}
+                        title="申请作废并移入历史归档冷库"
+                      >
+                        <Archive className="size-3" />
+                        作废
+                      </Button>
                     </div>
                   </CardContent>
                 </Card>
@@ -1229,22 +1371,93 @@ export default function DmsWorkspacePage() {
           )}
         </TabsContent>
 
-        {/* Tab 2: 按项目找图（5 大标准分区） */}
-        <TabsContent value="projects" className="space-y-4">
+        {/* Tab 2: 按项目找图（5 大标准分区 · 按群晖实际目录与已归档项目展示） */}
+        <TabsContent value="projects" className="space-y-3">
+          {/* 极简 1 行本页使用指引 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/60 px-3.5 py-2 text-xs text-sky-950 dark:border-sky-900 dark:bg-sky-950/25 dark:text-sky-200">
+            <span>
+              <strong>本页怎么用：</strong>
+              ① 左侧搜/选群晖实际存在的项目 → ② 点下方 5 大分区直接找图或去群晖打开 → ③ 缺文件点 <strong>「向本分区发起移交」</strong> 即可补传。
+            </span>
+            <Button
+              size="xs"
+              onClick={() => openWizard("publish", null, null, "PROJ_项目交付主库")}
+            >
+              <FilePlus2 className="size-3.5" />
+              向新/已有项目发起移交
+            </Button>
+          </div>
+
           {projects.length === 0 ? (
             <Card>
-              <CardContent className="py-10 text-center text-xs text-muted-foreground">
-                暂无已归档项目文档。移交项目图纸时明确项目编号（如 IMA202601），系统自动按 5 大标准子目录聚合呈现。
+              <CardContent className="space-y-3 py-10 text-center text-xs">
+                <div className="font-medium text-foreground">
+                  当前群晖「项目交付主库」下暂未发现真实项目目录，也尚无已归档项目文档。
+                </div>
+                <p className="text-muted-foreground">
+                  本列表已严格按<strong>群晖实际目录 + 已归档项目文档</strong>实时读取，不再展示无关占位项目。
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button
+                    size="sm"
+                    onClick={() => openWizard("publish", null, null, "PROJ_项目交付主库")}
+                  >
+                    <FilePlus2 className="size-3.5" />
+                    发起首个项目文件移交
+                  </Button>
+                  {ov?.zones.find((z) => z.key === "PROJ_项目交付主库")?.synology_open_url && (
+                    <a
+                      href={ov.zones.find((z) => z.key === "PROJ_项目交付主库")!.synology_open_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border bg-background px-3 text-xs font-medium hover:bg-muted"
+                    >
+                      <ExternalLink className="size-3.5" />
+                      在群晖查看项目主库目录
+                    </a>
+                  )}
+                </div>
               </CardContent>
             </Card>
-          ) : (
+          ) : (() => {
+            const q = projectSearch.trim().toLowerCase();
+            const filteredProjects = projects.filter((p) =>
+              !q
+                ? true
+                : p.project_code.toLowerCase().includes(q) ||
+                  p.project_name.toLowerCase().includes(q) ||
+                  p.business_line.toLowerCase().includes(q),
+            );
+            return (
             <div className="grid gap-4 lg:grid-cols-4">
               <div className="space-y-2 lg:col-span-1">
                 <div className="text-xs font-semibold text-muted-foreground">
-                  项目交付主库 ({projects.length})
+                  真实项目列表 ({filteredProjects.length}/{projects.length})
+                </div>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+                  <Input
+                    className="h-8 pl-8 pr-7 text-xs"
+                    placeholder="搜项目号 / 项目名 / 业务线..."
+                    value={projectSearch}
+                    onChange={(e) => setProjectSearch(e.target.value)}
+                  />
+                  {projectSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setProjectSearch("")}
+                      className="absolute right-2 top-2 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  )}
                 </div>
                 <div className="max-h-[540px] space-y-1.5 overflow-y-auto pr-1">
-                  {projects.map((p) => {
+                  {filteredProjects.length === 0 ? (
+                    <div className="rounded-xl border border-dashed py-6 text-center text-[11px] text-muted-foreground">
+                      未找到匹配「{projectSearch}」的项目
+                    </div>
+                  ) : filteredProjects.map((p) => {
                     const selected = p.project_code === effectiveProjectCode;
                     return (
                       <button
@@ -1261,11 +1474,16 @@ export default function DmsWorkspacePage() {
                           <div className="truncate font-mono font-semibold">
                             {p.project_code}
                           </div>
-                          <div className="truncate text-[11px] text-muted-foreground">
-                            {p.project_name}
-                          </div>
-                          {(p.required_total ?? 0) > 0 && (
-                            <div className="mt-1 flex items-center gap-1.5 text-[10px]">
+                          {p.project_name && p.project_name !== p.project_code && (
+                            <div className="truncate text-[11px] text-muted-foreground">
+                              {p.project_name}
+                            </div>
+                          )}
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
+                            <span className="rounded bg-muted px-1.5 py-0.5">
+                              {p.business_line}
+                            </span>
+                            {(p.required_total ?? 0) > 0 && (
                               <span
                                 className={`rounded px-1.5 py-0.5 font-medium ${
                                   (p.completion_rate ?? 0) >= 100
@@ -1273,12 +1491,14 @@ export default function DmsWorkspacePage() {
                                     : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
                                 }`}
                               >
-                                完备 {p.required_met ?? 0}/{p.required_total ?? 0} ({p.completion_rate ?? 0}%)
+                                齐套 {p.required_met ?? 0}/{p.required_total ?? 0}
                               </span>
-                            </div>
-                          )}
+                            )}
+                          </div>
                         </div>
-                        <Badge variant="secondary">{p.total_active_docs}</Badge>
+                        <Badge variant="secondary" title="已归档受控文件数">
+                          {p.total_active_docs} 份
+                        </Badge>
                       </button>
                     );
                   })}
@@ -1290,11 +1510,33 @@ export default function DmsWorkspacePage() {
                   <Card size="sm">
                     <CardHeader className="pb-2">
                       <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                        <span>
-                          {activeProject.project_code} · {activeProject.project_name}
-                        </span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold">
+                            {activeProject.project_code}
+                          </span>
+                          {activeProject.project_name &&
+                            activeProject.project_name !== activeProject.project_code && (
+                              <span className="font-normal text-muted-foreground">
+                                · {activeProject.project_name}
+                              </span>
+                            )}
                           <Badge variant="outline">{activeProject.business_line}</Badge>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            onClick={() =>
+                              openWizard("publish", null, null, "PROJ_项目交付主库", {
+                                business_line: activeProject.business_line,
+                                project_code: activeProject.project_code,
+                                project_name: activeProject.project_name,
+                                project_subdir: selectedSubdir,
+                              })
+                            }
+                          >
+                            <FilePlus2 className="size-3.5" />
+                            向本项目发起移交
+                          </Button>
                           <a
                             href={activeProject.synology_folder_url}
                             target="_blank"
@@ -1308,132 +1550,26 @@ export default function DmsWorkspacePage() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-3 text-xs">
-                      {/* 项目文档完备性检查看板（支持管理员设定标准 + 缺项一键补交） */}
-                      {projectCompletenessQuery.data && (
-                        <div className="space-y-2 rounded-xl border bg-muted/15 p-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-semibold text-foreground">
-                                项目文档完备性检查
-                              </span>
-                              <Badge
-                                variant={
-                                  projectCompletenessQuery.data.is_complete
-                                    ? "default"
-                                    : "outline"
-                                }
-                                className={
-                                  projectCompletenessQuery.data.is_complete
-                                    ? "bg-emerald-600 text-white"
-                                    : "border-amber-400 text-amber-800 dark:text-amber-300"
-                                }
-                              >
-                                必齐项 {projectCompletenessQuery.data.required_met}/
-                                {projectCompletenessQuery.data.required_total}（
-                                {projectCompletenessQuery.data.completion_rate}%）
-                              </Badge>
-                              {projectCompletenessQuery.data.optional_total > 0 && (
-                                <span className="text-[11px] text-muted-foreground">
-                                  建议项 {projectCompletenessQuery.data.optional_met}/
-                                  {projectCompletenessQuery.data.optional_total}
-                                </span>
-                              )}
-                            </div>
-                            {ov?.is_dms_admin && (
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                onClick={() => {
-                                  setGovernanceTab("completeness");
-                                  setGovernanceOpen(true);
-                                }}
-                              >
-                                <Settings2 className="size-3" />
-                                设定完备性标准
-                              </Button>
-                            )}
-                          </div>
-                          <div className="grid gap-1.5 sm:grid-cols-2">
-                            {projectCompletenessQuery.data.items.map((item) => (
-                              <div
-                                key={item.rule_code}
-                                className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
-                                  item.satisfied
-                                    ? "border-emerald-200 bg-emerald-50/50 dark:border-emerald-900 dark:bg-emerald-950/20"
-                                    : item.is_required
-                                      ? "border-rose-200 bg-rose-50/40 dark:border-rose-900 dark:bg-rose-950/20"
-                                      : "bg-background"
-                                }`}
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <span
-                                      className={`inline-block size-2 shrink-0 rounded-full ${
-                                        item.satisfied
-                                          ? "bg-emerald-600"
-                                          : item.is_required
-                                            ? "bg-rose-500"
-                                            : "bg-slate-400"
-                                      }`}
-                                    />
-                                    <span className="truncate font-medium">
-                                      {item.name}
-                                    </span>
-                                    <Badge
-                                      variant="outline"
-                                      className="px-1 py-0 text-[9px]"
-                                    >
-                                      {item.is_required ? "必齐" : "建议"}
-                                    </Badge>
-                                  </div>
-                                  <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
-                                    {item.project_subdir} · 已归档 {item.matched_count}/{item.min_count} 份
-                                  </div>
-                                </div>
-                                {item.satisfied ? (
-                                  <Badge
-                                    variant="outline"
-                                    className="shrink-0 border-emerald-300 text-[10px] text-emerald-700 dark:border-emerald-800 dark:text-emerald-300"
-                                  >
-                                    已齐
-                                  </Badge>
-                                ) : (
-                                  <Button
-                                    size="xs"
-                                    variant={item.is_required ? "default" : "outline"}
-                                    className="shrink-0"
-                                    onClick={() =>
-                                      openWizard("publish", null, null, "PROJ_项目交付主库", {
-                                        business_line: activeProject.business_line,
-                                        project_code: activeProject.project_code,
-                                        project_name: activeProject.project_name,
-                                        project_subdir: item.project_subdir,
-                                      })
-                                    }
-                                  >
-                                    去补交 →
-                                  </Button>
-                                )}
-                              </div>
-                            ))}
-                          </div>
+                      {/* 1. 主操作区优先：5 大标准分区找图标签 */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-muted-foreground">
+                          点选下方 5 大标准分区查看已归档图纸与文件：
                         </div>
-                      )}
-
-                      <div className="flex flex-wrap gap-1.5">
-                        {DMS_PROJECT_SUBDIRS.map((sub) => {
-                          const cnt = activeProject.subdir_counts[sub] ?? 0;
-                          return (
-                            <Button
-                              key={sub}
-                              size="xs"
-                              variant={selectedSubdir === sub ? "default" : "outline"}
-                              onClick={() => setSelectedSubdir(sub)}
-                            >
-                              {sub} ({cnt})
-                            </Button>
-                          );
-                        })}
+                        <div className="flex flex-wrap gap-1.5">
+                          {DMS_PROJECT_SUBDIRS.map((sub) => {
+                            const cnt = activeProject.subdir_counts[sub] ?? 0;
+                            return (
+                              <Button
+                                key={sub}
+                                size="xs"
+                                variant={selectedSubdir === sub ? "default" : "outline"}
+                                onClick={() => setSelectedSubdir(sub)}
+                              >
+                                {sub} ({cnt})
+                              </Button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       {selectedSubdir === "工程源图_CAD与SW" && (
@@ -1481,8 +1617,35 @@ export default function DmsWorkspacePage() {
                       )}
 
                       {(projectDocsQuery.data?.items ?? []).length === 0 ? (
-                        <div className="rounded-xl border border-dashed py-10 text-center text-muted-foreground">
-                          该项目「{selectedSubdir}」分区下暂无现行受控文件。
+                        <div className="space-y-2.5 rounded-xl border border-dashed bg-muted/10 py-8 text-center">
+                          <div className="text-xs font-medium text-muted-foreground">
+                            项目 <strong className="font-mono text-foreground">{activeProject.project_code}</strong> 的「{selectedSubdir}」分区下暂无已通过文控归档的正式文件。
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            <Button
+                              size="xs"
+                              onClick={() =>
+                                openWizard("publish", null, null, "PROJ_项目交付主库", {
+                                  business_line: activeProject.business_line,
+                                  project_code: activeProject.project_code,
+                                  project_name: activeProject.project_name,
+                                  project_subdir: selectedSubdir,
+                                })
+                              }
+                            >
+                              <FilePlus2 className="size-3.5" />
+                              向「{selectedSubdir}」发起移交
+                            </Button>
+                            <a
+                              href={activeProject.synology_folder_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
+                            >
+                              <ExternalLink className="size-3" />
+                              直接去群晖查看该项目文件夹
+                            </a>
+                          </div>
                         </div>
                       ) : (
                         <div className="divide-y rounded-xl border">
@@ -1525,23 +1688,223 @@ export default function DmsWorkspacePage() {
                                   variant="outline"
                                   onClick={() => setDetailDocId(doc.id)}
                                 >
-                                  检出/版本
+                                  <History className="size-3 text-primary" />
+                                  升版 / 外发
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  className="border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300"
+                                  onClick={() => openWizard("obsolete", doc)}
+                                >
+                                  <Archive className="size-3" />
+                                  作废
                                 </Button>
                               </div>
                             </div>
                           ))}
                         </div>
                       )}
+
+                      {/* 2. 项目文档完备性检查：默认清爽收起为 1 行进度条，按需展开缺项清单补交，不再霸屏 */}
+                      {projectCompletenessQuery.data && (() => {
+                        const comp = projectCompletenessQuery.data;
+                        const missingCount = comp.items.filter(
+                          (it) => !it.satisfied && it.is_required,
+                        ).length;
+                        return (
+                        <div className="space-y-2 rounded-xl border bg-muted/15 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-foreground">
+                                项目资料齐套检查（辅助）
+                              </span>
+                              <Badge
+                                variant={comp.is_complete ? "default" : "outline"}
+                                className={
+                                  comp.is_complete
+                                    ? "bg-emerald-600 text-white"
+                                    : "border-amber-400 text-amber-800 dark:text-amber-300"
+                                }
+                              >
+                                必齐 {comp.required_met}/{comp.required_total}（{comp.completion_rate}%）
+                              </Badge>
+                              <div className="hidden h-2 w-24 overflow-hidden rounded-full bg-muted sm:block">
+                                <div
+                                  className={`h-full transition-all ${
+                                    comp.is_complete ? "bg-emerald-600" : "bg-amber-500"
+                                  }`}
+                                  style={{ width: `${Math.min(100, comp.completion_rate)}%` }}
+                                />
+                              </div>
+                              {missingCount > 0 && !showProjectCompleteness && (
+                                <span className="text-[11px] text-muted-foreground">
+                                  还缺 {missingCount} 项必齐资料
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => setShowProjectCompleteness((v) => !v)}
+                              >
+                                {showProjectCompleteness ? (
+                                  <>
+                                    <ChevronUp className="size-3.5" />
+                                    收起齐套清单
+                                  </>
+                                ) : (
+                                  <>
+                                    <ChevronDown className="size-3.5" />
+                                    展开齐套清单并补交 ({comp.items.length}项)
+                                  </>
+                                )}
+                              </Button>
+                              {ov?.is_dms_admin && (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => {
+                                    setGovernanceTab("completeness");
+                                    setGovernanceOpen(true);
+                                  }}
+                                >
+                                  <Settings2 className="size-3" />
+                                  设定标准
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                          {showProjectCompleteness && (
+                            <div className="grid gap-1.5 pt-1 sm:grid-cols-2">
+                              {comp.items.map((item) => (
+                                <div
+                                  key={item.rule_code}
+                                  className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                                    item.satisfied
+                                      ? "border-emerald-200 bg-emerald-50/50 dark:border-emerald-900 dark:bg-emerald-950/20"
+                                      : item.is_required
+                                        ? "border-amber-200 bg-amber-50/40 dark:border-amber-900 dark:bg-amber-950/20"
+                                        : "bg-background"
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className={`inline-block size-2 shrink-0 rounded-full ${
+                                          item.satisfied
+                                            ? "bg-emerald-600"
+                                            : item.is_required
+                                              ? "bg-amber-500"
+                                              : "bg-slate-400"
+                                        }`}
+                                      />
+                                      <span className="truncate font-medium">
+                                        {item.name}
+                                      </span>
+                                      <Badge
+                                        variant="outline"
+                                        className="px-1 py-0 text-[9px]"
+                                      >
+                                        {item.is_required ? "必齐" : "建议"}
+                                      </Badge>
+                                    </div>
+                                    <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                                      {item.project_subdir} · 已归档 {item.matched_count}/{item.min_count} 份
+                                    </div>
+                                  </div>
+                                  {item.satisfied ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="shrink-0 border-emerald-300 text-[10px] text-emerald-700 dark:border-emerald-800 dark:text-emerald-300"
+                                    >
+                                      已齐
+                                    </Badge>
+                                  ) : (
+                                    <Button
+                                      size="xs"
+                                      variant={item.is_required ? "default" : "outline"}
+                                      className="shrink-0"
+                                      onClick={() =>
+                                        openWizard("publish", null, null, "PROJ_项目交付主库", {
+                                          business_line: activeProject.business_line,
+                                          project_code: activeProject.project_code,
+                                          project_name: activeProject.project_name,
+                                          project_subdir: item.project_subdir,
+                                        })
+                                      }
+                                    >
+                                      去补交 →
+                                    </Button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        );
+                      })()}
                     </CardContent>
                   </Card>
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
         </TabsContent>
 
-        {/* Tab 3: 审核与文控移交台（紧凑表格只展示基本字段 + 点击查看详情/审批抽屉 + 服务端分页） */}
+        {/* Tab 3: 审核与文控移交台（紧凑表格只展示基本字段 + 明显明确的操作按钮 + 右侧审批抽屉） */}
         <TabsContent value="approvals" className="space-y-3">
+          <div ref={approvalsSectionRef} className="scroll-mt-4 space-y-3">
+            {/* 醒目审批操作指引横幅：让任何人一眼明白去哪点审核/转委派/撤回 */}
+            {((ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0) > 0) && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                  myPendingTotal > 0
+                    ? "border-amber-300 bg-amber-50/80 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
+                    : "border-sky-200 bg-sky-50/70 text-sky-950 dark:border-sky-900 dark:bg-sky-950/25 dark:text-sky-200"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <ClipboardCheck className="size-4 shrink-0 text-amber-600" />
+                  {myPendingTotal > 0 ? (
+                    <span>
+                      <strong>您有 {myPendingTotal} 条待本人审核工单：</strong>
+                      请点击下方对应行右侧橙色 <strong>「去审核」</strong> 按钮，打开审批面板勾选核验并点击「通过」或「退回」。
+                    </span>
+                  ) : ov?.is_dms_admin ? (
+                    <span>
+                      <strong>
+                        当前有 {(ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0)} 条待审工单（指派给其他主管/文控，未直接转给您）：
+                      </strong>
+                      按「权责到人」原则仅被指派人可直接审核；管理员如需代审，请直接点击行右侧琥珀色{" "}
+                      <strong>「转委派 / 代审」</strong> 按钮留痕接手后即可审核通过。
+                    </span>
+                  ) : (
+                    <span>
+                      <strong>
+                        当前有 {(ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0)} 条待审工单：
+                      </strong>
+                      正等待指定主管/文控审核；本人发起的待审单可直接点击右侧 <strong>「改派」</strong> 或 <strong>「撤回」</strong>。
+                    </span>
+                  )}
+                </div>
+                {myPendingTotal > 0 && reqFilter !== "assigned_to_me" && (
+                  <Button
+                    size="xs"
+                    className="bg-amber-600 text-white hover:bg-amber-700"
+                    onClick={() => {
+                      setReqFilter("assigned_to_me");
+                      setReqPage(1);
+                    }}
+                  >
+                    只看转给我的待办 ({myPendingTotal})
+                  </Button>
+                )}
+              </div>
+            )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap gap-1.5">
               {[
@@ -1628,6 +1991,11 @@ export default function DmsWorkspacePage() {
                       tone: "bg-muted text-foreground",
                     };
                     const myUid = String(user?.id || "");
+                    const isAdmin = Boolean(ov?.is_dms_admin);
+                    const isApplicant = req.applicant_id === myUid;
+                    const isPending =
+                      req.status === "pending_manager" ||
+                      req.status === "pending_controller";
                     const isMyTurn =
                       (req.status === "pending_manager" && req.manager_id === myUid) ||
                       (req.status === "pending_controller" && req.controller_id === myUid);
@@ -1720,14 +2088,66 @@ export default function DmsWorkspacePage() {
                           className="whitespace-nowrap px-3 py-2.5 text-right"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <div className="inline-flex items-center gap-1">
-                            <Button
-                              size="xs"
-                              variant={isMyTurn ? "default" : "outline"}
-                              onClick={() => setDetailReqId(req.id)}
-                            >
-                              {isMyTurn ? "去审核" : "详情"}
-                            </Button>
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {isMyTurn ? (
+                              <Button
+                                size="xs"
+                                className="bg-amber-600 font-semibold text-white hover:bg-amber-700"
+                                onClick={() => setDetailReqId(req.id)}
+                              >
+                                <ClipboardCheck className="size-3.5" />
+                                去审核
+                              </Button>
+                            ) : isPending && isAdmin ? (
+                              <>
+                                <Button
+                                  size="xs"
+                                  className="bg-amber-600 font-semibold text-white hover:bg-amber-700"
+                                  onClick={() => openApprovalDrawerWithSelfDelegate(req)}
+                                  title="该单指派给了其他审批人，点击直接打开「管理员明确转委派代审」面板"
+                                >
+                                  <ArrowRightLeft className="size-3" />
+                                  转委派 / 代审
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => setDetailReqId(req.id)}
+                                >
+                                  查看详情
+                                </Button>
+                              </>
+                            ) : isPending && isApplicant ? (
+                              <>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  className="border-amber-300 text-amber-800 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-300"
+                                  onClick={() => openApprovalDrawerWithReassign(req)}
+                                >
+                                  <ArrowRightLeft className="size-3" />
+                                  改派审批人
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  className="border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300"
+                                  disabled={busyReqId === req.id}
+                                  onClick={() => void handleWithdrawRequest(req)}
+                                >
+                                  <Undo2 className="size-3" />
+                                  撤回
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => setDetailReqId(req.id)}
+                              >
+                                {isPending ? "查看审批" : "查看详情"}
+                              </Button>
+                            )}
                             {openUrl && (
                               <a
                                 href={openUrl}
@@ -1741,7 +2161,7 @@ export default function DmsWorkspacePage() {
                                 }
                               >
                                 <ExternalLink className="size-3" />
-                                群晖
+                                {req.status === "executed" ? "去群晖查看" : "去群晖核对"}
                               </a>
                             )}
                           </div>
@@ -1796,6 +2216,7 @@ export default function DmsWorkspacePage() {
               </div>
             </div>
           )}
+          </div>
         </TabsContent>
 
         {/* Tab 4: 历史归档与作废冷库 */}
@@ -1861,6 +2282,7 @@ export default function DmsWorkspacePage() {
           )}
         </TabsContent>
       </Tabs>
+      </div>
 
       {/* 右侧滑出：审批单详情、转委派留痕、钉钉通知回执与审批执行抽屉 */}
       {activeDetailReq && (() => {
@@ -2234,6 +2656,7 @@ export default function DmsWorkspacePage() {
                       <div className="flex flex-wrap gap-2">
                         <Button
                           size="xs"
+                          className="bg-emerald-600 font-semibold text-white hover:bg-emerald-700"
                           disabled={isBusy}
                           onClick={() => void handleManagerDecide(req, "approve")}
                         >
@@ -2251,8 +2674,32 @@ export default function DmsWorkspacePage() {
                       </div>
                     </div>
                   ) : (
-                    <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
-                      当前等待指定部门主管 <strong>{req.manager_name || "未指定"}</strong> 审批（仅被指派人可操作；如需变更请点上方「转委派主管」）。
+                    <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs dark:border-amber-900 dark:bg-amber-950/20">
+                      <div className="text-slate-700 dark:text-slate-300">
+                        当前等待指定部门主管 <strong>{req.manager_name || "未指定"}</strong> 审批（按权责到人原则，仅被指派主管本人可直接点通过）。
+                      </div>
+                      {(isAdmin || isApplicant) && (
+                        <div className="flex flex-wrap gap-2">
+                          {isAdmin && (
+                            <Button
+                              size="xs"
+                              className="bg-amber-600 font-semibold text-white hover:bg-amber-700"
+                              onClick={() => openApprovalDrawerWithSelfDelegate(req)}
+                            >
+                              <ArrowRightLeft className="size-3" />
+                              管理员明确转委派给我本人代审
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => openApprovalDrawerWithReassign(req)}
+                          >
+                            <ArrowRightLeft className="size-3" />
+                            转委派给其他部门主管
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   ))}
 
@@ -2321,6 +2768,7 @@ export default function DmsWorkspacePage() {
                       <div className="flex flex-wrap gap-2">
                         <Button
                           size="xs"
+                          className="bg-emerald-600 font-semibold text-white hover:bg-emerald-700"
                           disabled={
                             isBusy ||
                             !(chk.naming_ok && chk.version_ok && chk.security_ok)
@@ -2341,8 +2789,32 @@ export default function DmsWorkspacePage() {
                       </div>
                     </div>
                   ) : (
-                    <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
-                      当前等待归口文控专员 <strong>{req.controller_name || "未指定"}</strong> 核验移交（仅被指派文控本人可审；选错或管理员临时接手请先点上方「转委派」留痕）。
+                    <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs dark:border-amber-900 dark:bg-amber-950/20">
+                      <div className="text-slate-700 dark:text-slate-300">
+                        当前等待归口文控专员 <strong>{req.controller_name || "未指定"}</strong> 核验移交（按权责到人原则，仅被指派文控本人可直接点通过）。
+                      </div>
+                      {(isAdmin || isApplicant) && (
+                        <div className="flex flex-wrap gap-2">
+                          {isAdmin && (
+                            <Button
+                              size="xs"
+                              className="bg-amber-600 font-semibold text-white hover:bg-amber-700"
+                              onClick={() => openApprovalDrawerWithSelfDelegate(req)}
+                            >
+                              <ArrowRightLeft className="size-3" />
+                              管理员明确转委派给我本人代审
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => openApprovalDrawerWithReassign(req)}
+                          >
+                            <ArrowRightLeft className="size-3" />
+                            转委派给其他文控专员
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   ))}
               </div>
