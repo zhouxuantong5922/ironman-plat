@@ -3033,6 +3033,7 @@ export default function DmsWorkspacePage() {
           setGovernanceOpen(true);
         }}
         departments={ov?.departments ?? []}
+        zones={ov?.zones ?? []}
         codingRules={ov?.coding_rules ?? []}
         defaultDeptName={user?.dept_name}
         onClose={() => setWizardOpen(false)}

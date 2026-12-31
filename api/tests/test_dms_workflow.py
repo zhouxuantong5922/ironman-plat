@@ -1624,3 +1624,84 @@ def test_build_synology_web_url_dir_trailing_slash_and_encoding() -> None:
     assert unquote(u_file).endswith(
         "openfile=/PUB_公司制度与公共区/公司制度/TR-PUB-ZD-2026-001_通讯录_V1.0.xlsx"
     )
+
+
+@pytest.mark.asyncio
+async def test_dms_zone_categories_swr_cache_and_newly_added_merge() -> None:
+    """集成测试：受控区二级目录 SWR 缓存（先用缓存秒开 + 同步群晖后补充新增目录 + 新增目录自动推导拼音编码）。"""
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import dms_service
+
+    dms_service._ZONE_CATEGORIES_CACHE.clear()
+    users = await _seed_test_users()
+    app.dependency_overrides[get_current_user] = lambda: dict(users["emp"])
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # 1. 首次读取走缓存（瞬间返回，不阻塞，同时后台刷新 mock 默认列表）
+            r_cached = await ac.get(
+                "/api/dms/zone-categories",
+                params={"root_zone": "PUB_公司制度与公共区", "refresh": "false"},
+            )
+            assert r_cached.status_code == 200
+            d1 = r_cached.json()
+            assert d1["from_cache"] is True
+            assert "公司制度" in d1["categories"]
+            if dms_service._ZONE_CATEGORIES_BG_TASKS:
+                import asyncio
+
+                await asyncio.gather(*list(dms_service._ZONE_CATEGORIES_BG_TASKS))
+
+            # 2. 模拟群晖 NAS 在 PUB_公司制度与公共区 下新建了「培训资料文档与视频」二级目录
+            with patch.object(
+                dms_service,
+                "_fetch_live_zone_top_folders",
+                new=AsyncMock(
+                    return_value=[
+                        "公司制度",
+                        "公文模板",
+                        "培训资料文档与视频",
+                        "正版软件白名单下载",
+                    ]
+                ),
+            ):
+                r_live = await ac.get(
+                    "/api/dms/zone-categories",
+                    params={"root_zone": "PUB_公司制度与公共区", "refresh": "true"},
+                )
+                assert r_live.status_code == 200
+                d2 = r_live.json()
+                assert d2["from_cache"] is False
+                assert "培训资料文档与视频" in d2["categories"]
+                assert d2["newly_added"] == ["培训资料文档与视频"]
+
+            # 3. 再次读缓存已包含补充进来的「培训资料文档与视频」
+            r_after = await ac.get(
+                "/api/dms/zone-categories",
+                params={"root_zone": "PUB_公司制度与公共区", "refresh": "false"},
+            )
+            assert r_after.status_code == 200
+            assert "培训资料文档与视频" in r_after.json()["categories"]
+
+            # 4. 为新建二级目录自动生成编码时，自动按拼音首字母生成分类码（而非错落成 ZD）
+            gen = await ac.post(
+                "/api/dms/generate-doc-code",
+                json={
+                    "root_zone": "PUB_公司制度与公共区",
+                    "category": "培训资料文档与视频",
+                    "count": 1,
+                },
+            )
+            assert gen.status_code == 200
+            doc_code = gen.json()["items"][0]["doc_code"]
+            assert "-PXZL-" in doc_code
+    finally:
+        dms_service._ZONE_CATEGORIES_CACHE.clear()
+        app.dependency_overrides.pop(get_current_user, None)
+        await _cleanup_test_data(
+            doc_ids=[],
+            req_ids=[],
+            checkout_ids=[],
+            user_ids=[u["id"] for u in users.values()],
+        )
+        await main_engine.dispose()

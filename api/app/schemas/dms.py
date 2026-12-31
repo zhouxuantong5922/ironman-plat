@@ -64,6 +64,14 @@ class DmsZoneBrowseResponse(BaseModel):
     folders: list[DmsHomeFileItem]
 
 
+class DmsZoneCategoriesResponse(BaseModel):
+    root_zone: str
+    categories: list[str] = Field(default_factory=list)
+    newly_added: list[str] = Field(default_factory=list)
+    from_cache: bool = True
+    synced_at: str | None = None
+
+
 class DmsCodingRuleItem(BaseModel):
     root_zone: str
     label: str

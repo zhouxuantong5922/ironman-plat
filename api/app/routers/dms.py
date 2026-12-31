@@ -58,6 +58,7 @@ from app.schemas.dms import (
     DmsTransferValidateRequest,
     DmsTransferValidateResponse,
     DmsZoneBrowseResponse,
+    DmsZoneCategoriesResponse,
 )
 from app.services import dms_service
 
@@ -246,6 +247,20 @@ async def browse_zone_folders_endpoint(
 ) -> DmsZoneBrowseResponse:
     data = await dms_service.browse_zone_folders(root_zone=root_zone, subpath=subpath)
     return DmsZoneBrowseResponse(**data)
+
+
+@router.get(
+    "/zone-categories",
+    response_model=DmsZoneCategoriesResponse,
+    summary="获取受控区二级目录列表（支持先读缓存秒开 + 传 refresh=true 实时同步群晖并补充新增二级目录）",
+)
+async def list_zone_categories_endpoint(
+    root_zone: str = Query(..., description="顶层正式受控区"),
+    refresh: bool = Query(default=False, description="是否强制实时同步群晖最新二级目录"),
+    _user: dict[str, Any] = Depends(get_current_user),
+) -> DmsZoneCategoriesResponse:
+    data = await dms_service.get_zone_categories_swr(root_zone, refresh=refresh)
+    return DmsZoneCategoriesResponse(**data)
 
 
 @router.get(

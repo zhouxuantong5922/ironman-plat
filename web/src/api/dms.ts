@@ -69,6 +69,14 @@ export interface DmsZoneBrowseResponse {
   readonly folders: readonly DmsHomeFileItem[];
 }
 
+export interface DmsZoneCategoriesResponse {
+  readonly root_zone: string;
+  readonly categories: readonly string[];
+  readonly newly_added: readonly string[];
+  readonly from_cache: boolean;
+  readonly synced_at: string | null;
+}
+
 export interface DmsCodingRuleItem {
   readonly root_zone: DmsRootZone;
   readonly label: string;
@@ -667,6 +675,18 @@ export const fetchDmsZoneFolders = (rootZone: DmsRootZone, subpath?: string) => 
   if (subpath) sp.set("subpath", subpath);
   return dmsFetchJson<DmsZoneBrowseResponse>(
     `/api/dms/zone-folders?${sp.toString()}`,
+  );
+};
+
+export const fetchDmsZoneCategories = (
+  rootZone: DmsRootZone,
+  refresh = false,
+) => {
+  const sp = new URLSearchParams();
+  sp.set("root_zone", rootZone);
+  if (refresh) sp.set("refresh", "true");
+  return dmsFetchJson<DmsZoneCategoriesResponse>(
+    `/api/dms/zone-categories?${sp.toString()}`,
   );
 };
 

@@ -49,7 +49,9 @@ import {
   type DmsSecurityLevel,
   type DmsTransferValidateResponse,
   type DmsVersionBump,
+  type DmsZoneCatalogItem,
   fetchDmsHomeFiles,
+  fetchDmsZoneCategories,
   fetchDmsZoneFolders,
   generateDmsDocCodesApi,
   inspectDmsEncryptionApi,
@@ -85,6 +87,7 @@ interface SubmitRequestWizardDialogProps {
   readonly onOpenGovernance?: () => void;
   readonly onOpenCodingSettings?: () => void;
   readonly departments?: readonly string[];
+  readonly zones?: readonly DmsZoneCatalogItem[];
   readonly codingRules?: readonly DmsCodingRuleItem[];
   readonly defaultDeptName?: string | null;
   readonly onClose: () => void;
@@ -365,6 +368,7 @@ export function SubmitRequestWizardDialog({
   onOpenGovernance,
   onOpenCodingSettings,
   departments = [],
+  zones = [],
   codingRules = [],
   defaultDeptName,
   onClose,
@@ -422,6 +426,34 @@ export function SubmitRequestWizardDialog({
   const [quickCheckouts, setQuickCheckouts] = useState<readonly DmsDraftCheckoutItem[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // 6 大受控区二级目录 SWR 缓存（先读本地 localStorage + overview 缓存秒开，后台静默同步群晖有新增自动补充）
+  const ZONE_CAT_CACHE_KEY = "ironman.dms.zoneCategories.v1";
+  const [zoneCategoriesCache, setZoneCategoriesCache] = useState<
+    Readonly<Record<string, readonly string[]>>
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem(ZONE_CAT_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          const clean: Record<string, readonly string[]> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (Array.isArray(v)) {
+              clean[k] = v.map((x) => String(x || "").trim()).filter(Boolean);
+            }
+          }
+          return clean;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  });
+  const [syncingZoneCats, setSyncingZoneCats] = useState(false);
+  const [newlyAddedZoneCats, setNewlyAddedZoneCats] = useState<readonly string[]>([]);
+  const [zoneCatSyncNonce, setZoneCatSyncNonce] = useState(0);
+
   const isHomePickerMode =
     actionType === "publish" || (actionType === "to_ai" && aiSourceMode === "home");
 
@@ -447,6 +479,102 @@ export function SubmitRequestWizardDialog({
 
   const effZone: DmsRootZone =
     actionType === "to_ai" ? "AI_知识语料库" : rootZone;
+
+  const mergeUniqueNames = (
+    ...lists: readonly (readonly string[] | undefined)[]
+  ): readonly string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const list of lists) {
+      for (const item of list ?? []) {
+        const s = String(item || "").trim();
+        if (s && !seen.has(s)) {
+          seen.add(s);
+          out.push(s);
+        }
+      }
+    }
+    return out;
+  };
+
+  const getZoneDynamicCategories = (
+    zoneKey: DmsRootZone,
+    fallbackList: readonly string[],
+  ): readonly string[] => {
+    const fromOverview = zones.find((z) => z.key === zoneKey)?.categories;
+    const fromLocal = zoneCategoriesCache[zoneKey];
+    return mergeUniqueNames(fromLocal, fromOverview, fallbackList);
+  };
+
+  const pubCategoryOptions = useMemo(
+    () => getZoneDynamicCategories("PUB_公司制度与公共区", DMS_PUB_CATEGORIES),
+    [zoneCategoriesCache, zones],
+  );
+  const libCategoryOptions = useMemo(
+    () => getZoneDynamicCategories("LIB_研发标准件与通用库", DMS_LIB_CATEGORIES),
+    [zoneCategoriesCache, zones],
+  );
+  const subDeptOptions = useMemo(
+    () => getZoneDynamicCategories("SUB_摩世勒独立区", DMS_SUB_DEPTS),
+    [zoneCategoriesCache, zones],
+  );
+  const deptZoneFolderOptions = useMemo(
+    () => getZoneDynamicCategories("DEPT_部门受控区", deptOptions),
+    [zoneCategoriesCache, zones, deptOptions],
+  );
+  const businessLineOptions = useMemo(
+    () => getZoneDynamicCategories("PROJ_项目交付主库", DMS_BUSINESS_LINES),
+    [zoneCategoriesCache, zones],
+  );
+  const aiCategoryOptions = useMemo(
+    () => getZoneDynamicCategories("AI_知识语料库", DMS_AI_CATEGORIES),
+    [zoneCategoriesCache, zones],
+  );
+
+  // 打开向导或切换目标受控区时：先显示本地/概览缓存，同时后台静默同步群晖真实二级目录，有新增自动补充
+  useEffect(() => {
+    if (!open || (actionType !== "publish" && actionType !== "to_ai")) return;
+    let cancelled = false;
+    setSyncingZoneCats(true);
+    setNewlyAddedZoneCats([]);
+    void fetchDmsZoneCategories(effZone, true)
+      .then((res) => {
+        if (cancelled) return;
+        const fresh = res.categories ?? [];
+        if (fresh.length === 0) return;
+        setZoneCategoriesCache((prev) => {
+          const prevList = prev[effZone] ?? [];
+          const prevSet = new Set(prevList);
+          const merged = mergeUniqueNames(prevList, fresh);
+          const addedLocal = fresh.filter((x) => !prevSet.has(x));
+          const addedDisplay =
+            (res.newly_added?.length ?? 0) > 0
+              ? res.newly_added
+              : prevList.length > 0
+                ? addedLocal
+                : [];
+          if (addedDisplay.length > 0) {
+            setNewlyAddedZoneCats(addedDisplay);
+          }
+          const next = { ...prev, [effZone]: merged };
+          try {
+            window.localStorage.setItem(ZONE_CAT_CACHE_KEY, JSON.stringify(next));
+          } catch {
+            // ignore quota errors
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // 同步失败保持缓存展示，不打断操作
+      })
+      .finally(() => {
+        if (!cancelled) setSyncingZoneCats(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, actionType, effZone, zoneCatSyncNonce]);
 
   const currentRule = useMemo(
     () => codingRules.find((r) => r.root_zone === effZone) ?? null,
@@ -1895,7 +2023,19 @@ export function SubmitRequestWizardDialog({
 
                     {rootZone === "PUB_公司制度与公共区" && (
                       <label className="space-y-1">
-                        <span className="font-medium">公共区目标分类文件夹（决定分类码）*</span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-medium">公共区目标分类文件夹（决定分类码）*</span>
+                          <button
+                            type="button"
+                            onClick={() => setZoneCatSyncNonce((n) => n + 1)}
+                            disabled={syncingZoneCats}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50"
+                            title="立即同步群晖最新二级目录（先显缓存，有新增自动补充）"
+                          >
+                            <RefreshCw className={`size-2.5 ${syncingZoneCats ? "animate-spin" : ""}`} />
+                            {syncingZoneCats ? "同步中..." : "同步群晖目录"}
+                          </button>
+                        </div>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                           value={pubCategory}
@@ -1904,18 +2044,34 @@ export function SubmitRequestWizardDialog({
                             setTargetSubpath("");
                           }}
                         >
-                          {DMS_PUB_CATEGORIES.map((c) => (
+                          {pubCategoryOptions.map((c) => (
                             <option key={c} value={c}>
                               {c}
                             </option>
                           ))}
                         </select>
+                        {newlyAddedZoneCats.length > 0 && (
+                          <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            ✓ 已同步群晖新增目录：{newlyAddedZoneCats.join("、")}
+                          </div>
+                        )}
                       </label>
                     )}
 
                     {rootZone === "LIB_研发标准件与通用库" && (
                       <label className="space-y-1">
-                        <span className="font-medium">标准件库目标分类文件夹（决定分类码）*</span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-medium">标准件库目标分类文件夹（决定分类码）*</span>
+                          <button
+                            type="button"
+                            onClick={() => setZoneCatSyncNonce((n) => n + 1)}
+                            disabled={syncingZoneCats}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50"
+                          >
+                            <RefreshCw className={`size-2.5 ${syncingZoneCats ? "animate-spin" : ""}`} />
+                            {syncingZoneCats ? "同步中..." : "同步群晖目录"}
+                          </button>
+                        </div>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                           value={libCategory}
@@ -1924,20 +2080,36 @@ export function SubmitRequestWizardDialog({
                             setTargetSubpath("");
                           }}
                         >
-                          {DMS_LIB_CATEGORIES.map((c) => (
+                          {libCategoryOptions.map((c) => (
                             <option key={c} value={c}>
                               {c}
                             </option>
                           ))}
                         </select>
+                        {newlyAddedZoneCats.length > 0 && (
+                          <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            ✓ 已同步群晖新增目录：{newlyAddedZoneCats.join("、")}
+                          </div>
+                        )}
                       </label>
                     )}
 
                     {rootZone === "SUB_摩世勒独立区" && (
                       <label className="space-y-1">
-                        <span className="font-medium">
-                          摩世勒目标部门文件夹 *（决定 MSL 部门码 + 独立归档）
-                        </span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-medium">
+                            摩世勒目标部门文件夹 *（决定 MSL 部门码 + 独立归档）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setZoneCatSyncNonce((n) => n + 1)}
+                            disabled={syncingZoneCats}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50"
+                          >
+                            <RefreshCw className={`size-2.5 ${syncingZoneCats ? "animate-spin" : ""}`} />
+                            {syncingZoneCats ? "同步中..." : "同步群晖目录"}
+                          </button>
+                        </div>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                           value={subDeptName}
@@ -1946,22 +2118,40 @@ export function SubmitRequestWizardDialog({
                             setTargetSubpath("");
                           }}
                         >
-                          {DMS_SUB_DEPTS.map((d) => (
+                          {subDeptOptions.map((d) => (
                             <option key={d} value={d}>
                               {d}
                             </option>
                           ))}
                         </select>
+                        {newlyAddedZoneCats.length > 0 && (
+                          <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            ✓ 已同步群晖新增目录：{newlyAddedZoneCats.join("、")}
+                          </div>
+                        )}
                       </label>
                     )}
 
                     {rootZone !== "SUB_摩世勒独立区" && (
                       <label className="space-y-1">
-                        <span className="font-medium">
-                          {rootZone === "DEPT_部门受控区"
-                            ? "目标部门文件夹（决定部门码）*"
-                            : "起草 / 归口管理部门"}
-                        </span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-medium">
+                            {rootZone === "DEPT_部门受控区"
+                              ? "目标部门文件夹（决定部门码）*"
+                              : "起草 / 归口管理部门"}
+                          </span>
+                          {rootZone === "DEPT_部门受控区" && (
+                            <button
+                              type="button"
+                              onClick={() => setZoneCatSyncNonce((n) => n + 1)}
+                              disabled={syncingZoneCats}
+                              className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50"
+                            >
+                              <RefreshCw className={`size-2.5 ${syncingZoneCats ? "animate-spin" : ""}`} />
+                              {syncingZoneCats ? "同步中..." : "同步群晖目录"}
+                            </button>
+                          )}
+                        </div>
                         <select
                           className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                           value={deptName}
@@ -1972,33 +2162,59 @@ export function SubmitRequestWizardDialog({
                             }
                           }}
                         >
-                          {!deptOptions.includes(deptName) && deptName && (
-                            <option value={deptName}>{deptName}</option>
-                          )}
-                          {deptOptions.map((d) => (
+                          {!(rootZone === "DEPT_部门受控区"
+                            ? deptZoneFolderOptions
+                            : deptOptions
+                          ).includes(deptName) &&
+                            deptName && <option value={deptName}>{deptName}</option>}
+                          {(rootZone === "DEPT_部门受控区"
+                            ? deptZoneFolderOptions
+                            : deptOptions
+                          ).map((d) => (
                             <option key={d} value={d}>
                               {d}
                             </option>
                           ))}
                         </select>
+                        {rootZone === "DEPT_部门受控区" && newlyAddedZoneCats.length > 0 && (
+                          <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            ✓ 已同步群晖新增目录：{newlyAddedZoneCats.join("、")}
+                          </div>
+                        )}
                       </label>
                     )}
 
                     {rootZone === "PROJ_项目交付主库" && (
                       <>
                         <label className="space-y-1">
-                          <span className="font-medium">业务线目录 *</span>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-medium">业务线目录 *</span>
+                            <button
+                              type="button"
+                              onClick={() => setZoneCatSyncNonce((n) => n + 1)}
+                              disabled={syncingZoneCats}
+                              className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50"
+                            >
+                              <RefreshCw className={`size-2.5 ${syncingZoneCats ? "animate-spin" : ""}`} />
+                              {syncingZoneCats ? "同步中..." : "同步群晖目录"}
+                            </button>
+                          </div>
                           <select
                             className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                             value={businessLine}
                             onChange={(e) => setBusinessLine(e.target.value)}
                           >
-                            {DMS_BUSINESS_LINES.map((b) => (
+                            {businessLineOptions.map((b) => (
                               <option key={b} value={b}>
                                 {b}
                               </option>
                             ))}
                           </select>
+                          {newlyAddedZoneCats.length > 0 && (
+                            <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              ✓ 已同步群晖新增业务线：{newlyAddedZoneCats.join("、")}
+                            </div>
+                          )}
                         </label>
                         <label className="space-y-1">
                           <span className="font-medium">项目目标子文件夹（决定分区码）*</span>
@@ -2164,18 +2380,34 @@ export function SubmitRequestWizardDialog({
                     </label>
                   )}
                   <label className="space-y-1">
-                    <span className="font-medium">AI_知识语料库 目标分类目录（决定编码）*</span>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium">AI_知识语料库 目标分类目录（决定编码）*</span>
+                      <button
+                        type="button"
+                        onClick={() => setZoneCatSyncNonce((n) => n + 1)}
+                        disabled={syncingZoneCats}
+                        className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50"
+                      >
+                        <RefreshCw className={`size-2.5 ${syncingZoneCats ? "animate-spin" : ""}`} />
+                        {syncingZoneCats ? "同步中..." : "同步群晖目录"}
+                      </button>
+                    </div>
                     <select
                       className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs"
                       value={aiCategory}
                       onChange={(e) => setAiCategory(e.target.value)}
                     >
-                      {DMS_AI_CATEGORIES.map((c) => (
+                      {aiCategoryOptions.map((c) => (
                         <option key={c} value={c}>
                           {c}
                         </option>
                       ))}
                     </select>
+                    {newlyAddedZoneCats.length > 0 && (
+                      <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                        ✓ 已同步群晖新增目录：{newlyAddedZoneCats.join("、")}
+                      </div>
+                    )}
                   </label>
                   {aiSourceMode === "formal" && (
                     <div className="space-y-1 sm:col-span-2">

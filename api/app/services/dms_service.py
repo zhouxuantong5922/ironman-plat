@@ -17,6 +17,7 @@ import logging
 import mimetypes
 import re
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -101,6 +102,18 @@ AI_CATEGORIES: tuple[str, ...] = (
     "3D装配SOP",
     "常见问题库",
 )
+
+STANDARD_BUSINESS_LINES: tuple[str, ...] = (
+    "储能_宁德项目",
+    "工业消防_电力石油",
+    "外贸与海外项目",
+    "民用与建筑消防",
+)
+
+# 6 大受控区二级目录 SWR 缓存（先返回缓存秒开，后台异步同步群晖真实目录，有新增自动补充）
+_ZONE_CATEGORIES_CACHE_TTL_SECONDS = 300.0
+_ZONE_CATEGORIES_CACHE: dict[str, dict[str, Any]] = {}
+_ZONE_CATEGORIES_BG_TASKS: set[asyncio.Task[Any]] = set()
 
 _DOC_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-]{2,63}$")
 
@@ -556,6 +569,185 @@ async def _ensure_doc_code_unique(
         )
 
 
+def _derive_category_code(name: str, code_map: dict[str, str], fallback: str) -> str:
+    clean_name = (name or "").strip()
+    if clean_name in code_map:
+        return code_map[clean_name]
+    if clean_name:
+        _, initials = chinese_text_to_pinyin_pair(clean_name)
+        token = _sanitize_code_token(initials[:4] if initials else "", fallback="")
+        if token and len(token) >= 2:
+            return token
+    return next(iter(code_map.values()), fallback)
+
+
+def _default_zone_categories(
+    root_zone: str,
+    *,
+    departments: list[str] | None = None,
+) -> list[str]:
+    if root_zone == "PUB_公司制度与公共区":
+        return list(PUB_CATEGORIES)
+    if root_zone == "DEPT_部门受控区":
+        return list(departments) if departments else list(STANDARD_IRONMAN_DEPTS)
+    if root_zone == "PROJ_项目交付主库":
+        return list(STANDARD_BUSINESS_LINES)
+    if root_zone == "LIB_研发标准件与通用库":
+        return list(LIB_CATEGORIES)
+    if root_zone == "SUB_摩世勒独立区":
+        return list(SUB_DEPTS)
+    if root_zone == "AI_知识语料库":
+        return list(AI_CATEGORIES)
+    return []
+
+
+def _merge_unique_ordered(
+    primary: list[str],
+    secondary: list[str],
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in [*primary, *secondary]:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+async def _fetch_live_zone_top_folders(root_zone: str) -> list[str]:
+    zone_root = _zone_root_path(root_zone)
+    eff_mode = (settings.SYNOLOGY_MODE or "mock").strip().lower()
+    hidden_reserved = {"待审交稿箱", "历史归档"}
+    async with SynologyClient(mode=eff_mode) as syno:
+        raw_items = await syno.list_folder(folder_path=zone_root, limit=200)
+    names: list[str] = []
+    for it in raw_items:
+        if not bool(it.get("isdir")):
+            continue
+        nm = str(it.get("name") or "").strip()
+        if not nm or nm.startswith((".", "@", "#")):
+            continue
+        if root_zone == "SUB_摩世勒独立区" and nm in hidden_reserved:
+            continue
+        names.append(nm)
+    return names
+
+
+async def _refresh_zone_categories_cache(
+    root_zone: str,
+    *,
+    base_defaults: list[str] | None = None,
+) -> tuple[list[str], list[str], str]:
+    defaults = base_defaults if base_defaults is not None else _default_zone_categories(root_zone)
+    prev_entry = _ZONE_CATEGORIES_CACHE.get(root_zone)
+    prev_list = list(prev_entry["categories"]) if prev_entry else list(defaults)
+    prev_set = set(prev_list)
+
+    live_folders = await _fetch_live_zone_top_folders(root_zone)
+    # 保留已有顺序并将群晖新增目录补充进来（真实新增目录清晰可辨）
+    merged = _merge_unique_ordered(prev_list, live_folders)
+    newly_added = [name for name in live_folders if name not in prev_set]
+    synced_iso = utc_now_naive().isoformat()
+    _ZONE_CATEGORIES_CACHE[root_zone] = {
+        "categories": merged,
+        "synced_at_mono": time.monotonic(),
+        "synced_at": synced_iso,
+        "syncing": False,
+    }
+    return merged, newly_added, synced_iso
+
+
+def _schedule_bg_zone_categories_refresh(
+    root_zone: str,
+    *,
+    base_defaults: list[str] | None = None,
+) -> None:
+    entry = _ZONE_CATEGORIES_CACHE.get(root_zone)
+    if entry and entry.get("syncing"):
+        return
+    if entry is not None:
+        entry["syncing"] = True
+    else:
+        _ZONE_CATEGORIES_CACHE[root_zone] = {
+            "categories": list(base_defaults or _default_zone_categories(root_zone)),
+            "synced_at_mono": 0.0,
+            "synced_at": None,
+            "syncing": True,
+        }
+
+    async def _runner() -> None:
+        try:
+            await _refresh_zone_categories_cache(root_zone, base_defaults=base_defaults)
+        except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+            logger.debug("后台同步受控区 %s 二级目录失败: %s", root_zone, exc)
+            cur = _ZONE_CATEGORIES_CACHE.get(root_zone)
+            if cur is not None:
+                cur["syncing"] = False
+
+    try:
+        task = asyncio.create_task(_runner(), name=f"dms-zone-cats-{root_zone}")
+        _ZONE_CATEGORIES_BG_TASKS.add(task)
+        task.add_done_callback(_ZONE_CATEGORIES_BG_TASKS.discard)
+    except RuntimeError:
+        cur = _ZONE_CATEGORIES_CACHE.get(root_zone)
+        if cur is not None:
+            cur["syncing"] = False
+
+
+async def get_zone_categories_swr(
+    root_zone: str,
+    *,
+    refresh: bool = False,
+    base_defaults: list[str] | None = None,
+) -> dict[str, Any]:
+    """获取受控区二级目录列表（SWR 策略：默认先返回缓存秒开 + 后台异步同步群晖补增；refresh=True 时立即同步群晖并返回新增项）。"""
+    if root_zone not in ALL_ROOT_ZONES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的正式受控区：{root_zone}",
+        )
+    defaults = base_defaults if base_defaults is not None else _default_zone_categories(root_zone)
+    if refresh:
+        try:
+            merged, newly_added, synced_iso = await _refresh_zone_categories_cache(
+                root_zone, base_defaults=defaults
+            )
+            return {
+                "root_zone": root_zone,
+                "categories": merged,
+                "newly_added": newly_added,
+                "from_cache": False,
+                "synced_at": synced_iso,
+            }
+        except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("实时同步受控区 %s 二级目录失败，回退缓存: %s", root_zone, exc)
+
+    entry = _ZONE_CATEGORIES_CACHE.get(root_zone)
+    now_mono = time.monotonic()
+    if entry is None:
+        _schedule_bg_zone_categories_refresh(root_zone, base_defaults=defaults)
+        return {
+            "root_zone": root_zone,
+            "categories": list(defaults),
+            "newly_added": [],
+            "from_cache": True,
+            "synced_at": None,
+        }
+
+    cats = _merge_unique_ordered(list(entry["categories"]), defaults)
+    is_stale = (now_mono - float(entry.get("synced_at_mono") or 0.0)) >= _ZONE_CATEGORIES_CACHE_TTL_SECONDS
+    if is_stale and not entry.get("syncing"):
+        _schedule_bg_zone_categories_refresh(root_zone, base_defaults=defaults)
+    return {
+        "root_zone": root_zone,
+        "categories": cats,
+        "newly_added": [],
+        "from_cache": True,
+        "synced_at": entry.get("synced_at"),
+    }
+
+
 def _build_code_prefix_and_segments(
     *,
     root_zone: str,
@@ -600,7 +792,7 @@ def _build_code_prefix_and_segments(
         segs.append({"key": "org_zone", "label": prefix_label, "value": zone_prefix, "editable": True})
 
     if root_zone == "PUB_公司制度与公共区":
-        cat_code = custom_type_clean or code_map.get(eff_cat) or next(iter(code_map.values()), "ZD")
+        cat_code = custom_type_clean or _derive_category_code(eff_cat, code_map, "ZD")
         segs.append({"key": "cat", "label": "编码类型(分类码)", "value": cat_code, "editable": True})
     elif root_zone == "DEPT_部门受控区":
         d_code = custom_type_clean or _dept_to_short_code(dept_name, code_map)
@@ -609,20 +801,19 @@ def _build_code_prefix_and_segments(
         p_code = normalize_doc_code(project_code) or f"IMA{now_cn.strftime('%Y')}01"
         sub_code = (
             custom_type_clean
-            or code_map.get(eff_cat or "正式发布图纸_PDF")
-            or next(iter(code_map.values()), "PDF")
+            or _derive_category_code(eff_cat or "正式发布图纸_PDF", code_map, "PDF")
         )
         segs.append({"key": "project", "label": "项目编号", "value": p_code, "editable": True})
         segs.append({"key": "sub", "label": "编码类型(分区码)", "value": sub_code, "editable": True})
     elif root_zone == "LIB_研发标准件与通用库":
-        l_code = custom_type_clean or code_map.get(eff_cat) or next(iter(code_map.values()), "TPL")
+        l_code = custom_type_clean or _derive_category_code(eff_cat, code_map, "TPL")
         segs.append({"key": "cat", "label": "编码类型(库分类码)", "value": l_code, "editable": True})
     elif root_zone == "SUB_摩世勒独立区":
         d_code = custom_type_clean or _dept_to_short_code(dept_name or "外贸部", code_map)
         segs.append({"key": "dept", "label": "编码类型(部门码)", "value": d_code, "editable": True})
     else:
         a_key = (ai_category or eff_cat or "脱敏标书与方案").strip()
-        a_code = custom_type_clean or code_map.get(a_key) or next(iter(code_map.values()), "BID")
+        a_code = custom_type_clean or _derive_category_code(a_key, code_map, "BID")
         segs.append({"key": "cat", "label": "编码类型(语料码)", "value": a_code, "editable": True})
 
     if include_year:
@@ -2809,18 +3000,25 @@ async def get_dms_overview(
             list(AI_CATEGORIES),
         ),
     ]
-    zones_catalog = [
-        {
-            "key": zkey,
-            "label": zlabel,
-            "description": zdesc,
-            "nas_root": _zone_root_path(zkey),
-            "synology_open_url": build_synology_web_url(nas_path=_zone_root_path(zkey), is_dir=True),
-            "doc_count": zone_counts.get(zkey, 0),
-            "categories": zcats,
-        }
-        for zkey, zlabel, zdesc, zcats in zone_meta_defs
-    ]
+    zones_catalog: list[dict[str, Any]] = []
+    for zkey, zlabel, zdesc, zcats in zone_meta_defs:
+        # SWR 缓存策略：先用缓存秒返，缓存过期时后台异步拉取群晖最新二级目录补增
+        swr_cats = (
+            await get_zone_categories_swr(zkey, refresh=False, base_defaults=zcats)
+        )["categories"]
+        zones_catalog.append(
+            {
+                "key": zkey,
+                "label": zlabel,
+                "description": zdesc,
+                "nas_root": _zone_root_path(zkey),
+                "synology_open_url": build_synology_web_url(
+                    nas_path=_zone_root_path(zkey), is_dir=True
+                ),
+                "doc_count": zone_counts.get(zkey, 0),
+                "categories": swr_cats,
+            }
+        )
 
     return {
         "active_documents": int(doc_stats["active_docs"] or 0),
