@@ -1,6 +1,6 @@
 # 数据库表结构变更台账（SCHEMA_CHANGELOG）
 
-> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-31 00:38 UTC）。
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-31 03:26 UTC）。
 > 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
 
 ## 版本演进总览
@@ -28,6 +28,7 @@
 | 19 | `b2c3d4e5f6a8` | `a1b2c3d4e5f7` | Phase 2.1: NAS-native zero-traffic transfer, formal-to-home draft checkouts, and to_ai workflow | `dms_draft_checkouts` | +`dms_change_requests.source_nas_path`, +`dms_change_requests.checkout_id`, +`dms_change_requests.ai_category` |
 | 20 | `c3d4e5f6a7b9` | `b2c3d4e5f6a8` | DMS doc_code on change requests for explicit coding, auto-generation, and non-destructive recode copy. | - | +`dms_change_requests.doc_code` |
 | 21 | `d4e5f6a7b8c0` | `c3d4e5f6a7b9` | DMS governance settings, delegation log, withdrawn status, and RBAC dms_controller/dms_manager support. | `dms_governance_settings` | +`dms_change_requests.delegation_log` |
+| 22 | `e5f6a7b8c9d1` | `d4e5f6a7b8c0` | DMS project document completeness rules table with Ironman initial defaults. | `dms_project_completeness_rules` | - |
 
 ## 发版前 DDL 干跑预览命令（不修改数据库）
 

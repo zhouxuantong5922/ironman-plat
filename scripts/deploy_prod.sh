@@ -18,6 +18,7 @@
 #   PULL_IMAGES=1      从镜像仓库拉取（而非离线 tar.gz 导入）
 # ==============================================================================
 set -euo pipefail
+trap 'rc=$?; echo "ERROR: deploy_prod.sh 在第 ${LINENO} 行异常退出 (exit=${rc})" >&2; exit "${rc}"' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="${DEPLOY_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
@@ -63,7 +64,12 @@ fi
 
 read_env_value() {
     local key="$1"
-    grep -E "^[[:space:]]*${key}=" "${ENV_FILE}" | tail -n 1 | cut -d '=' -f 2- \
+    local line
+    line="$(grep -E "^[[:space:]]*${key}=" "${ENV_FILE}" 2>/dev/null | tail -n 1 || true)"
+    if [ -z "${line}" ]; then
+        return 0
+    fi
+    printf '%s\n' "${line}" | cut -d '=' -f 2- \
         | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
 }
 
@@ -78,6 +84,15 @@ set_env_image_tag() {
 
 load_images_if_needed() {
     local tag="$1"
+    local registry
+    registry="$(read_env_value "IMAGE_REGISTRY")"
+    registry="${registry:-ironman}"
+    if [ "${FORCE_RELOAD_IMAGES:-0}" != "1" ] \
+        && run_docker image inspect "${registry}/ironman-api:${tag}" >/dev/null 2>&1 \
+        && run_docker image inspect "${registry}/ironman-web:${tag}" >/dev/null 2>&1; then
+        echo "==> 本机已加载目标镜像 ${tag}，跳过重复导入离线包（如需强制重导可加 FORCE_RELOAD_IMAGES=1）"
+        return 0
+    fi
     local tar_file="${DEPLOY_DIR}/dist-images/ironman-images-${tag}.tar.gz"
     local sha_file="${tar_file}.sha256"
     if [ -f "${tar_file}" ]; then
@@ -101,20 +116,39 @@ backup_db_schema() {
         echo "==> 已按 SKIP_DB_BACKUP=1 跳过迁移前 schema 备份"
         return 0
     fi
-    local db_url_raw
+    if ! command -v pg_dump >/dev/null 2>&1; then
+        echo "==> 宿主机未安装 pg_dump，跳过自动 schema 备份（建议定期在 PG 主机留存备份）"
+        return 0
+    fi
+    local db_url_raw db_host db_port db_name db_user db_pass
     db_url_raw="$(read_env_value "DATABASE_URL")"
-    local db_url_pg="${db_url_raw/postgresql+asyncpg:\/\//postgresql://}"
-    if command -v pg_dump >/dev/null 2>&1 && [ -n "${db_url_pg}" ]; then
-        local bk_file="${BACKUP_DIR}/pre-release-${tag}-$(date +%Y%m%d_%H%M%S).sql.gz"
+    local bk_file="${BACKUP_DIR}/pre-release-${tag}-$(date +%Y%m%d_%H%M%S).sql.gz"
+    if [ -n "${db_url_raw}" ]; then
+        local db_url_pg="${db_url_raw/postgresql+asyncpg:\/\//postgresql://}"
         echo "==> 迁移前自动备份表结构 -> $(basename "${bk_file}")"
         if pg_dump --schema-only "${db_url_pg}" | gzip -c > "${bk_file}"; then
             ls -lh "${bk_file}"
         else
-            echo "WARN: pg_dump 备份失败，请确认数据库连通性（如需跳过可加 SKIP_DB_BACKUP=1）" >&2
+            echo "WARN: pg_dump 备份失败，将继续执行迁移（如需跳过可加 SKIP_DB_BACKUP=1）" >&2
+            rm -f "${bk_file}"
+        fi
+        return 0
+    fi
+    db_host="$(read_env_value "DB_HOST")"
+    db_port="$(read_env_value "DB_PORT")"
+    db_name="$(read_env_value "DB_DATABASE")"
+    db_user="$(read_env_value "DB_USERNAME")"
+    db_pass="$(read_env_value "DB_PASSWORD")"
+    if [ -n "${db_host}" ] && [ -n "${db_name}" ] && [ -n "${db_user}" ]; then
+        echo "==> 迁移前自动备份表结构 (${db_user}@${db_host}:${db_port:-5432}/${db_name}) -> $(basename "${bk_file}")"
+        if PGPASSWORD="${db_pass}" pg_dump --schema-only -h "${db_host}" -p "${db_port:-5432}" -U "${db_user}" -d "${db_name}" | gzip -c > "${bk_file}"; then
+            ls -lh "${bk_file}"
+        else
+            echo "WARN: pg_dump 备份失败，将继续执行迁移（如需跳过可加 SKIP_DB_BACKUP=1）" >&2
             rm -f "${bk_file}"
         fi
     else
-        echo "==> 宿主机未安装 pg_dump，跳过自动 schema 备份（建议定期在 PG 主机留存备份）"
+        echo "==> 未检测到完整 pg_dump 连接信息，跳过自动 schema 备份"
     fi
 }
 
