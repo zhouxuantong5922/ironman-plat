@@ -23,6 +23,9 @@ from app.schemas.dms import (
     DmsCompletenessRulesUpdateRequest,
     DmsCreateCodedCopyRequest,
     DmsCreateCodedCopyResponse,
+    DmsDirectoryApprovalRouteItem,
+    DmsDirectoryApprovalRoutesResponse,
+    DmsDirectoryApprovalRoutesUpdateRequest,
     DmsDocumentDetailResponse,
     DmsDocumentItem,
     DmsDocumentListResponse,
@@ -36,6 +39,7 @@ from app.schemas.dms import (
     DmsGovernanceSettingsItem,
     DmsGovernanceSettingsUpdateRequest,
     DmsHomeBrowseResponse,
+    DmsOverdueScanResponse,
     DmsOverviewResponse,
     DmsPdfRenderTriggerResponse,
     DmsProjectCompletenessCheckItem,
@@ -44,6 +48,7 @@ from app.schemas.dms import (
     DmsProjectSummaryItem,
     DmsReassignRequest,
     DmsRecodeCopyRequest,
+    DmsRemindRequestResponse,
     DmsRoleMemberItem,
     DmsRoleMembersResponse,
     DmsRoleMembersUpdateRequest,
@@ -182,7 +187,7 @@ async def test_dms_dingtalk_notify_endpoint(
     from app.integrations.dingtalk_rate_limiter import dingtalk_rate_limiter
     from app.services.dingtalk_notify_service import send_dingtalk_work_card
 
-    if not dms_service._is_platform_admin(user):
+    if not dms_service.is_platform_admin(user):
         raise HTTPException(
             status_code=403,
             detail="仅平台管理员可触发钉钉工作通知连通性测试",
@@ -292,6 +297,45 @@ async def reset_coding_rules_endpoint(
         client_ip=_client_ip(request),
     )
     return [DmsCodingRuleItem(**r) for r in rules]
+
+
+@router.get(
+    "/governance/directory-routes",
+    response_model=DmsDirectoryApprovalRoutesResponse,
+    summary="获取 NAS 目录与部门主管/文控专员审核路由配置列表",
+)
+async def list_directory_routes_endpoint(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsDirectoryApprovalRoutesResponse:
+    items = await dms_service.list_directory_approval_routes(db)
+    return DmsDirectoryApprovalRoutesResponse(
+        items=[DmsDirectoryApprovalRouteItem(**it) for it in items],
+        total=len(items),
+    )
+
+
+@router.put(
+    "/governance/directory-routes",
+    response_model=DmsDirectoryApprovalRoutesResponse,
+    summary="保存 NAS 目录与部门主管/文控专员直接审核关系配置（仅管理员）",
+)
+async def update_directory_routes_endpoint(
+    payload: DmsDirectoryApprovalRoutesUpdateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsDirectoryApprovalRoutesResponse:
+    items = await dms_service.update_directory_approval_routes(
+        db,
+        items=[it.model_dump() for it in payload.items],
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsDirectoryApprovalRoutesResponse(
+        items=[DmsDirectoryApprovalRouteItem(**it) for it in items],
+        total=len(items),
+    )
 
 
 @router.post(
@@ -867,6 +911,49 @@ async def withdraw_dms_request_endpoint(
         document_id=res["document_id"],
         message=res["message"],
     )
+
+
+@router.post(
+    "/requests/{req_id}/remind",
+    response_model=DmsRemindRequestResponse,
+    summary="发起人或管理员手动一键催办当前待审人（发送钉钉个人工作通知卡片）",
+)
+async def remind_dms_request_endpoint(
+    req_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsRemindRequestResponse:
+    res = await dms_service.remind_pending_request(
+        db,
+        req_id=req_id,
+        actor=user,
+        base_url=_request_base_url(request),
+        client_ip=_client_ip(request),
+    )
+    return DmsRemindRequestResponse(**res)
+
+
+@router.post(
+    "/governance/run-overdue-reminders",
+    response_model=DmsOverdueScanResponse,
+    summary="管理员立即触发一次 24 小时超时未审自动催办扫描（仅管理员）",
+)
+async def run_overdue_reminders_endpoint(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsOverdueScanResponse:
+    if not dms_service.is_platform_admin(user):
+        raise HTTPException(
+            status_code=403,
+            detail="仅平台管理员 / 数字化部可手动触发超时催办扫描",
+        )
+    res = await dms_service.run_overdue_approval_reminders(
+        db,
+        base_url=_request_base_url(request),
+    )
+    return DmsOverdueScanResponse(**res)
 
 
 @router.post(

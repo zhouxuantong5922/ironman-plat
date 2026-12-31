@@ -27,6 +27,10 @@ from app.routers import (
     roadmap,
     sync,
 )
+from app.services.dms_service import (
+    start_dms_overdue_reminder_scheduler,
+    stop_dms_overdue_reminder_scheduler,
+)
 from app.services.engineering_service import seed_engineering_defaults
 from app.sync.dingtalk_sync import (
     start_dingtalk_sync_scheduler,
@@ -58,10 +62,12 @@ async def lifespan(_app: FastAPI):
         logger.warning("API 启动初始化工程技术域默认配置跳过（可能尚未执行迁移）", exc_info=True)
     scheduler_handle = start_scheduler()
     dt_sync_task = start_dingtalk_sync_scheduler()
+    dms_reminder_task = start_dms_overdue_reminder_scheduler()
     try:
         yield
     finally:
         await graceful_shutdown_sync_tasks(wait_seconds=6.0)
+        await stop_dms_overdue_reminder_scheduler(dms_reminder_task)
         await stop_dingtalk_sync_scheduler(dt_sync_task)
         await stop_scheduler(scheduler_handle)
         await main_engine.dispose()

@@ -49,6 +49,8 @@ import {
   fetchDmsRequests,
   managerDecideDmsRequestApi,
   reassignDmsRequestApi,
+  remindDmsRequestApi,
+  runDmsOverdueRemindersApi,
   withdrawDmsRequestApi,
 } from "../../api/dms";
 import { useAuth } from "../../contexts/AuthContext";
@@ -159,7 +161,7 @@ export default function DmsWorkspacePage() {
   // 向导、抽屉与治理设置状态
   const [governanceOpen, setGovernanceOpen] = useState(false);
   const [governanceTab, setGovernanceTab] = useState<
-    "roles" | "switches" | "completeness" | "coding"
+    "roles" | "switches" | "dir_routes" | "completeness" | "coding"
   >("roles");
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardAction, setWizardAction] = useState<DmsActionType>("publish");
@@ -458,6 +460,44 @@ export default function DmsWorkspacePage() {
       });
     } finally {
       setBusyReqId(null);
+    }
+  };
+
+  const handleRemindRequest = async (req: DmsChangeRequestItem) => {
+    setBusyReqId(req.id);
+    setBanner(null);
+    try {
+      const res = await remindDmsRequestApi(req.id);
+      setBanner({ tone: "success", text: res.message });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "发送催办通知失败",
+      });
+    } finally {
+      setBusyReqId(null);
+    }
+  };
+
+  const [scanningOverdue, setScanningOverdue] = useState(false);
+  const handleRunOverdueScan = async () => {
+    setScanningOverdue(true);
+    setBanner(null);
+    try {
+      const res = await runDmsOverdueRemindersApi();
+      setBanner({
+        tone: "success",
+        text: `24h 超时未审扫描完成：共检查待审 ${res.scanned_pending} 条，超时 ${res.overdue_found} 条，本次已再次推送钉钉通知 ${res.reminded_count} 条（近 24h 已催跳过 ${res.skipped_recent} 条）。`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "触发超时催办扫描失败",
+      });
+    } finally {
+      setScanningOverdue(false);
     }
   };
 
@@ -1890,13 +1930,34 @@ export default function DmsWorkspacePage() {
                       请点击下方对应行右侧橙色 <strong>「去审核」</strong> 按钮，打开审批面板勾选核验并点击「通过」或「退回」。
                     </span>
                   ) : ov?.is_dms_admin ? (
-                    <span>
-                      <strong>
-                        当前有 {(ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0)} 条待审工单（指派给其他主管/文控，未直接转给您）：
-                      </strong>
-                      按「权责到人」原则仅被指派人可直接审核；管理员如需代审，请直接点击行右侧琥珀色{" "}
-                      <strong>「转委派 / 代审」</strong> 按钮留痕接手后即可审核通过。
-                    </span>
+                    <div className="space-y-0.5">
+                      <div>
+                        <strong>
+                          当前有 {(ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0)} 条待审工单（指派给其他主管/文控，未直接转给您）：
+                        </strong>
+                        系统每 <strong>{ov?.overdue_reminder_hours ?? 24} 小时</strong>自动再次推送钉钉催办；管理员可点右侧 <strong>「催办」</strong> 或 <strong>「转委派 / 代审」</strong>。
+                      </div>
+                      {(ov?.pending_summary ?? []).length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="font-semibold text-foreground">当前卡在谁手里：</span>
+                          {(ov?.pending_summary ?? []).map((ps) => (
+                            <span
+                              key={ps.id}
+                              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 ${
+                                ps.is_overdue_24h
+                                  ? "border-rose-300 bg-rose-50 font-semibold text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
+                                  : "bg-background text-foreground"
+                              }`}
+                            >
+                              <span>{ps.assignee_name}</span>
+                              <span className="text-muted-foreground">
+                                ({ps.status === "pending_manager" ? "待主管" : "待文控"} · 已等 {ps.waiting_hours.toFixed(1)}h)
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <span>
                       <strong>
@@ -1906,18 +1967,32 @@ export default function DmsWorkspacePage() {
                     </span>
                   )}
                 </div>
-                {myPendingTotal > 0 && reqFilter !== "assigned_to_me" && (
-                  <Button
-                    size="xs"
-                    className="bg-amber-600 text-white hover:bg-amber-700"
-                    onClick={() => {
-                      setReqFilter("assigned_to_me");
-                      setReqPage(1);
-                    }}
-                  >
-                    只看转给我的待办 ({myPendingTotal})
-                  </Button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {ov?.is_dms_admin && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={scanningOverdue}
+                      onClick={() => void handleRunOverdueScan()}
+                      title="立即检查所有超过 24 小时未审核的工单并再次推送钉钉通知"
+                    >
+                      <BellRing className="size-3 text-amber-600" />
+                      {scanningOverdue ? "扫描中..." : "立即催办 24h 超时单"}
+                    </Button>
+                  )}
+                  {myPendingTotal > 0 && reqFilter !== "assigned_to_me" && (
+                    <Button
+                      size="xs"
+                      className="bg-amber-600 text-white hover:bg-amber-700"
+                      onClick={() => {
+                        setReqFilter("assigned_to_me");
+                        setReqPage(1);
+                      }}
+                    >
+                      只看转给我的待办 ({myPendingTotal})
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1980,10 +2055,56 @@ export default function DmsWorkspacePage() {
             </div>
           </div>
 
-          {requests.length === 0 ? (
+          {requestsQuery.isError ? (
+            <Alert variant="destructive">
+              <AlertTriangle className="size-4" />
+              <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
+                <span>审批工单列表加载失败</span>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void requestsQuery.refetch()}
+                >
+                  重新加载
+                </Button>
+              </AlertTitle>
+              <AlertDescription className="text-xs">
+                {requestsQuery.error instanceof Error
+                  ? requestsQuery.error.message
+                  : "请求 /api/dms/requests 异常，请检查后端服务状态或点击重新加载。"}
+              </AlertDescription>
+            </Alert>
+          ) : requestsQuery.isLoading ? (
             <Card>
               <CardContent className="py-10 text-center text-xs text-muted-foreground">
-                当前状态下暂无文控移交审核单。
+                正在加载审批工单列表...
+              </CardContent>
+            </Card>
+          ) : requests.length === 0 ? (
+            <Card>
+              <CardContent className="space-y-2.5 py-8 text-center text-xs text-muted-foreground">
+                <div>当前筛选条件（{reqFilter}）下暂无文控移交审核单。</div>
+                {((ov?.pending_manager_count ?? 0) + (ov?.pending_controller_count ?? 0) > 0) && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <Button
+                      size="xs"
+                      onClick={() => {
+                        setReqFilter("all");
+                        setReqSearch("");
+                        setReqPage(1);
+                      }}
+                    >
+                      切换查看「全部工单」
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void refreshAll()}
+                    >
+                      刷新最新数据
+                    </Button>
+                  </div>
+                )}
               </CardContent>
             </Card>
           ) : (
@@ -2077,7 +2198,7 @@ export default function DmsWorkspacePage() {
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5">
-                          <div className="flex items-center gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
                             <Badge
                               variant={
                                 req.status === "executed"
@@ -2093,6 +2214,29 @@ export default function DmsWorkspacePage() {
                             {isMyTurn && (
                               <Badge className="bg-amber-600 px-1.5 py-0 text-[9px] text-white">
                                 待我处理
+                              </Badge>
+                            )}
+                            {isPending && typeof req.waiting_hours === "number" && (
+                              <Badge
+                                variant={req.is_overdue_24h ? "destructive" : "outline"}
+                                className="px-1.5 py-0 font-mono text-[9px]"
+                                title={
+                                  req.is_overdue_24h
+                                    ? "已超过 24 小时未审核，系统每 24h 自动再次推送钉钉提醒"
+                                    : "当前待审环节已等待时长"
+                                }
+                              >
+                                {req.is_overdue_24h
+                                  ? `超时 ${req.waiting_hours.toFixed(1)}h`
+                                  : `已等 ${req.waiting_hours.toFixed(1)}h`}
+                              </Badge>
+                            )}
+                            {(req.reminder_count ?? 0) > 0 && (
+                              <Badge
+                                variant="secondary"
+                                className="px-1 py-0 text-[9px]"
+                              >
+                                已催 {req.reminder_count} 次
                               </Badge>
                             )}
                           </div>
@@ -2162,6 +2306,19 @@ export default function DmsWorkspacePage() {
                                 onClick={() => setDetailReqId(req.id)}
                               >
                                 {isPending ? "查看审批" : "查看详情"}
+                              </Button>
+                            )}
+                            {isPending && (isAdmin || isApplicant) && (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                className="border-sky-300 text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300"
+                                disabled={busyReqId === req.id}
+                                onClick={() => void handleRemindRequest(req)}
+                                title="立即向当前待审人发送一条钉钉个人工作通知催办卡片"
+                              >
+                                <BellRing className="size-3" />
+                                催办
                               </Button>
                             )}
                             {openUrl && (
@@ -2863,6 +3020,7 @@ export default function DmsWorkspacePage() {
         controllers={ov?.controllers ?? []}
         managers={ov?.managers ?? []}
         governance={ov?.governance}
+        directoryRoutes={ov?.directory_routes ?? []}
         isAdmin={Boolean(ov?.is_dms_admin)}
         onOpenGovernance={() => {
           setWizardOpen(false);

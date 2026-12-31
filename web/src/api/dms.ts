@@ -190,6 +190,31 @@ export interface DmsDelegationEntry {
   readonly reason: string;
 }
 
+export interface DmsDirectoryApprovalRouteItem {
+  readonly id?: string | null;
+  readonly nas_path_prefix: string;
+  readonly label: string;
+  readonly manager_id?: string | null;
+  readonly manager_name?: string | null;
+  readonly controller_id?: string | null;
+  readonly controller_name?: string | null;
+  readonly require_manager: boolean;
+  readonly lock_approvers: boolean;
+  readonly is_active: boolean;
+  readonly remark?: string | null;
+}
+
+export interface DmsPendingSummaryItem {
+  readonly id: string;
+  readonly req_no: string;
+  readonly title: string;
+  readonly status: string;
+  readonly assignee_name: string;
+  readonly applicant_name: string;
+  readonly waiting_hours: number;
+  readonly is_overdue_24h: boolean;
+}
+
 export interface DmsOverviewResponse {
   readonly active_documents: number;
   readonly obsolete_documents: number;
@@ -198,6 +223,8 @@ export interface DmsOverviewResponse {
   readonly pending_controller_count: number;
   readonly my_pending_manager_count: number;
   readonly my_pending_controller_count: number;
+  readonly pending_summary?: readonly DmsPendingSummaryItem[];
+  readonly overdue_reminder_hours?: number;
   readonly is_dms_controller: boolean;
   readonly is_dms_manager: boolean;
   readonly is_dms_admin: boolean;
@@ -215,6 +242,7 @@ export interface DmsOverviewResponse {
   readonly coding_rules: readonly DmsCodingRuleItem[];
   readonly departments: readonly string[];
   readonly governance: DmsGovernanceSettingsItem;
+  readonly directory_routes?: readonly DmsDirectoryApprovalRouteItem[];
   readonly controllers: readonly DmsReviewerOption[];
   readonly managers: readonly DmsReviewerOption[];
   readonly reviewers: readonly DmsReviewerOption[];
@@ -436,6 +464,10 @@ export interface DmsChangeRequestItem {
     | "withdrawn"
     | string;
   readonly execution_summary: string | null;
+  readonly waiting_hours?: number;
+  readonly is_overdue_24h?: boolean;
+  readonly reminder_count?: number;
+  readonly last_reminded_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -640,6 +672,23 @@ export const fetchDmsZoneFolders = (rootZone: DmsRootZone, subpath?: string) => 
 
 export const fetchDmsCodingRules = () =>
   dmsFetchJson<readonly DmsCodingRuleItem[]>("/api/dms/coding-rules");
+
+export const fetchDmsDirectoryRoutes = () =>
+  dmsFetchJson<{
+    readonly items: readonly DmsDirectoryApprovalRouteItem[];
+    readonly total: number;
+  }>("/api/dms/governance/directory-routes");
+
+export const updateDmsDirectoryRoutesApi = (
+  items: readonly DmsDirectoryApprovalRouteItem[],
+) =>
+  dmsFetchJson<{
+    readonly items: readonly DmsDirectoryApprovalRouteItem[];
+    readonly total: number;
+  }>("/api/dms/governance/directory-routes", {
+    method: "PUT",
+    body: JSON.stringify({ items }),
+  });
 
 export const updateDmsCodingRulesApi = (
   rules: readonly DmsCodingRuleUpdateItem[],
@@ -921,6 +970,31 @@ export const withdrawDmsRequestApi = (reqId: string) =>
     readonly document_id: string | null;
     readonly message: string;
   }>(`/api/dms/requests/${encodeURIComponent(reqId)}/withdraw`, {
+    method: "POST",
+  });
+
+export const remindDmsRequestApi = (reqId: string) =>
+  dmsFetchJson<{
+    readonly req_id: string;
+    readonly req_no: string;
+    readonly recipient_name: string;
+    readonly waiting_hours: number;
+    readonly reminder_count: number;
+    readonly receipt: Readonly<Record<string, unknown>>;
+    readonly message: string;
+  }>(`/api/dms/requests/${encodeURIComponent(reqId)}/remind`, {
+    method: "POST",
+  });
+
+export const runDmsOverdueRemindersApi = () =>
+  dmsFetchJson<{
+    readonly threshold_hours: number;
+    readonly scanned_pending: number;
+    readonly overdue_found: number;
+    readonly reminded_count: number;
+    readonly skipped_recent: number;
+    readonly details: readonly Readonly<Record<string, unknown>>[];
+  }>("/api/dms/governance/run-overdue-reminders", {
     method: "POST",
   });
 

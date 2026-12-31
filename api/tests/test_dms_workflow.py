@@ -1371,3 +1371,228 @@ async def test_dms_request_list_visibility_scope_isolation() -> None:
             user_ids=[u["id"] for u in users.values()],
         )
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dms_directory_approval_routes_matching_and_locking() -> None:
+    """集成测试：NAS 目录与部门主管/文控直接审核关系配置、最长前缀匹配、强制主管审覆盖与锁定审批人。"""
+    old_syno_mode = settings.SYNOLOGY_MODE
+    old_dt_mode = settings.DINGTALK_SYNC_MODE
+    settings.SYNOLOGY_MODE = "mock"
+    settings.DINGTALK_SYNC_MODE = "mock"
+
+    users = await _seed_test_users()
+    active_actor: dict[str, object] = dict(users["emp"])
+    created_req_ids: list[str] = []
+
+    def _override_user() -> dict[str, object]:
+        return dict(active_actor)
+
+    app.dependency_overrides[get_current_user] = _override_user
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # 1. 非管理员不可配置目录审核关系（403）
+            forb = await ac.put(
+                "/api/dms/governance/directory-routes",
+                json={
+                    "items": [
+                        {
+                            "nas_path_prefix": "/DEPT_部门受控区/工程技术中心",
+                            "label": "工程技术中心",
+                            "manager_id": users["mgr_a"]["id"],
+                            "controller_id": users["ctrl_a"]["id"],
+                            "require_manager": True,
+                            "lock_approvers": True,
+                            "is_active": True,
+                        }
+                    ]
+                },
+            )
+            assert forb.status_code == 403
+
+            # 2. 管理员配置 NAS 目录审核关系（并确认全局发布免主管审仍为 False）
+            active_actor.clear()
+            active_actor.update(users["admin"])
+            upd = await ac.put(
+                "/api/dms/governance/directory-routes",
+                json={
+                    "items": [
+                        {
+                            "nas_path_prefix": "/DEPT_部门受控区/工程技术中心",
+                            "label": "工程技术中心目录",
+                            "manager_id": users["mgr_a"]["id"],
+                            "controller_id": users["ctrl_a"]["id"],
+                            "require_manager": True,
+                            "lock_approvers": True,
+                            "is_active": True,
+                        }
+                    ]
+                },
+            )
+            assert upd.status_code == 200
+            assert upd.json()["total"] == 1
+            assert upd.json()["items"][0]["manager_name"] == users["mgr_a"]["name"]
+
+            # 3. 员工向命中该 NAS 目录的路径提交发布（故意不传 manager_id，且传入另一个文控 ctrl_b）
+            #    系统必须强制命中目录规则：进入 pending_manager + 绑定 mgr_a + 锁定文控为 ctrl_a！
+            active_actor.clear()
+            active_actor.update(users["emp"])
+            home_root = (await ac.get("/api/dms/home-files")).json()["home_root"]
+            hit_resp = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "工程目录路由命中测试",
+                    "root_zone": "DEPT_部门受控区",
+                    "dept_name": "工程技术中心",
+                    "version_bump": "initial",
+                    "change_reason": "测试 NAS 目录与主管直接审核关系",
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                    "controller_id": users["ctrl_b"]["id"],
+                },
+            )
+            assert hit_resp.status_code == 200
+            hit_req = hit_resp.json()
+            created_req_ids.append(hit_req["id"])
+            assert hit_req["status"] == "pending_manager"
+            assert hit_req["manager_id"] == users["mgr_a"]["id"]
+            assert hit_req["controller_id"] == users["ctrl_a"]["id"]
+
+            # 4. 员工向未配置目录规则的公共区提交发布 -> 仍按全局策略走文控直审（pending_controller）
+            miss_resp = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "公共目录未命中路由测试",
+                    "root_zone": "PUB_公司制度与公共区",
+                    "category": "公司制度",
+                    "version_bump": "initial",
+                    "change_reason": "测试未命中目录路由沿用全局开关",
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                    "controller_id": users["ctrl_b"]["id"],
+                },
+            )
+            assert miss_resp.status_code == 200
+            miss_req = miss_resp.json()
+            created_req_ids.append(miss_req["id"])
+            assert miss_req["status"] == "pending_controller"
+            assert miss_req["controller_id"] == users["ctrl_b"]["id"]
+    finally:
+        # 清理目录审核路由配置，避免影响其它测试
+        active_actor.clear()
+        active_actor.update(users["admin"])
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac_cleanup:
+            await ac_cleanup.put("/api/dms/governance/directory-routes", json={"items": []})
+        app.dependency_overrides.pop(get_current_user, None)
+        settings.SYNOLOGY_MODE = old_syno_mode
+        settings.DINGTALK_SYNC_MODE = old_dt_mode
+        await _cleanup_test_data(
+            doc_ids=[],
+            req_ids=created_req_ids,
+            checkout_ids=[],
+            user_ids=[u["id"] for u in users.values()],
+        )
+        await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dms_admin_visibility_and_24h_overdue_reminders() -> None:
+    """集成测试：管理员始终可见他人待审工单 + pending_summary 展示待审人 + 手动催办 + 24h 超时自动再次通知防重复刷屏。"""
+    old_syno_mode = settings.SYNOLOGY_MODE
+    old_dt_mode = settings.DINGTALK_SYNC_MODE
+    settings.SYNOLOGY_MODE = "mock"
+    settings.DINGTALK_SYNC_MODE = "mock"
+
+    users = await _seed_test_users()
+    active_actor: dict[str, object] = dict(users["emp"])
+    created_req_ids: list[str] = []
+
+    def _override_user() -> dict[str, object]:
+        return dict(active_actor)
+
+    app.dependency_overrides[get_current_user] = _override_user
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # 1. 普通员工 emp 提交给 ctrl_a（与 admin 无关）
+            home_root = (await ac.get("/api/dms/home-files")).json()["home_root"]
+            sub_resp = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "24小时超时催办测试文件",
+                    "root_zone": "PUB_公司制度与公共区",
+                    "category": "公司制度",
+                    "version_bump": "initial",
+                    "change_reason": "验证管理员可见性及 24h 超时催办",
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                    "controller_id": users["ctrl_a"]["id"],
+                },
+            )
+            assert sub_resp.status_code == 200
+            req = sub_resp.json()
+            created_req_ids.append(req["id"])
+
+            # 2. 模拟该待审单已等待 26 小时（超过 24h 阈值，与服务端 utc_now_naive 口径一致）
+            from datetime import timedelta
+
+            from app.core.security import utc_now_naive
+
+            async with MainSessionLocal() as db:
+                await db.execute(
+                    text("UPDATE dms_change_requests SET created_at = :ts WHERE id = :id"),
+                    {"id": req["id"], "ts": utc_now_naive() - timedelta(hours=26)},
+                )
+                await db.commit()
+
+            # 3. 管理员查看 overview（含 pending_summary 直接点名待审人）与 requests 列表均能看到该单
+            active_actor.clear()
+            active_actor.update(users["admin"])
+            ov = (await ac.get("/api/dms/overview")).json()
+            assert ov["is_dms_admin"] is True
+            assert ov["pending_controller_count"] >= 1
+            hit_summary = [s for s in ov["pending_summary"] if s["id"] == req["id"]]
+            assert len(hit_summary) == 1
+            assert hit_summary[0]["assignee_name"] == users["ctrl_a"]["name"]
+            assert hit_summary[0]["is_overdue_24h"] is True
+
+            rq = (
+                await ac.get(
+                    "/api/dms/requests",
+                    params={"status": "pending_controller", "page": 1, "page_size": 20},
+                )
+            ).json()
+            hit_rows = [i for i in rq["items"] if i["id"] == req["id"]]
+            assert len(hit_rows) == 1
+            assert hit_rows[0]["is_overdue_24h"] is True
+            assert hit_rows[0]["waiting_hours"] >= 25.0
+
+            # 4. 首次触发 24h 超时自动催办 -> 命中并发送 1 次再次通知
+            scan1 = await ac.post("/api/dms/governance/run-overdue-reminders")
+            assert scan1.status_code == 200
+            assert scan1.json()["reminded_count"] >= 1
+
+            # 5. 紧接着再次触发 24h 超时扫描 -> 距上次催办不足 24h，必须跳过不重复刷屏
+            scan2 = await ac.post("/api/dms/governance/run-overdue-reminders")
+            assert scan2.status_code == 200
+            assert scan2.json()["reminded_count"] == 0
+            assert scan2.json()["skipped_recent"] >= 1
+
+            # 6. 管理员点击单条手动「催办」按钮 -> 立即发出并记录 reminder_count 递增
+            rem = await ac.post(f"/api/dms/requests/{req['id']}/remind")
+            assert rem.status_code == 200
+            assert rem.json()["recipient_name"] == users["ctrl_a"]["name"]
+            assert rem.json()["reminder_count"] >= 2
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        settings.SYNOLOGY_MODE = old_syno_mode
+        settings.DINGTALK_SYNC_MODE = old_dt_mode
+        await _cleanup_test_data(
+            doc_ids=[],
+            req_ids=created_req_ids,
+            checkout_ids=[],
+            user_ids=[u["id"] for u in users.values()],
+        )
+        await main_engine.dispose()

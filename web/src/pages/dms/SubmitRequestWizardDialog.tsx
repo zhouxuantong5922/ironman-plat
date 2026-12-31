@@ -39,6 +39,7 @@ import {
   type DmsActionType,
   type DmsCodeSegment,
   type DmsCodingRuleItem,
+  type DmsDirectoryApprovalRouteItem,
   type DmsDocumentItem,
   type DmsDraftCheckoutItem,
   type DmsEncryptionInspectItem,
@@ -79,6 +80,7 @@ interface SubmitRequestWizardDialogProps {
   readonly controllers: readonly DmsReviewerOption[];
   readonly managers: readonly DmsReviewerOption[];
   readonly governance?: DmsGovernanceSettingsItem;
+  readonly directoryRoutes?: readonly DmsDirectoryApprovalRouteItem[];
   readonly isAdmin?: boolean;
   readonly onOpenGovernance?: () => void;
   readonly onOpenCodingSettings?: () => void;
@@ -358,6 +360,7 @@ export function SubmitRequestWizardDialog({
   controllers,
   managers,
   governance,
+  directoryRoutes = [],
   isAdmin = false,
   onOpenGovernance,
   onOpenCodingSettings,
@@ -802,6 +805,73 @@ export function SubmitRequestWizardDialog({
       .filter((it): it is DmsEncryptionInspectItem => Boolean(it?.encrypted));
   }, [isHomePickerMode, encryptionBlockOnDetect, selectedFiles, encryptionMap]);
 
+  const routeMatchPath = useMemo(() => {
+    if (actionType === "obsolete" && selectedDoc?.nas_path) {
+      return selectedDoc.nas_path;
+    }
+    if (validation?.target_nas_path) {
+      return validation.target_nas_path;
+    }
+    const parts: string[] = [effZone];
+    if (effZone === "PROJ_项目交付主库") {
+      if (businessLine) parts.push(businessLine);
+      if (projectCode) parts.push(projectCode);
+      if (projectSubdir) parts.push(projectSubdir);
+    } else if (effZone === "AI_知识语料库") {
+      if (aiCategory) parts.push(aiCategory);
+    } else if (zoneBrowseSubpath) {
+      parts.push(zoneBrowseSubpath);
+    }
+    return "/" + parts.map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/");
+  }, [
+    actionType,
+    selectedDoc?.nas_path,
+    validation?.target_nas_path,
+    effZone,
+    businessLine,
+    projectCode,
+    projectSubdir,
+    aiCategory,
+    zoneBrowseSubpath,
+  ]);
+
+  const matchedDirectoryRoute = useMemo(() => {
+    const normTarget = "/" + routeMatchPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (normTarget === "/") return null;
+    let best: DmsDirectoryApprovalRouteItem | null = null;
+    let bestLen = -1;
+    for (const r of directoryRoutes) {
+      if (!r.is_active) continue;
+      const prefix =
+        "/" + (r.nas_path_prefix || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (prefix === "/") continue;
+      if (
+        (normTarget === prefix || normTarget.startsWith(prefix + "/")) &&
+        prefix.length > bestLen
+      ) {
+        best = r;
+        bestLen = prefix.length;
+      }
+    }
+    return best;
+  }, [directoryRoutes, routeMatchPath]);
+
+  // 命中「NAS 目录审核关系」时，自动带出该目录绑定的部门主管与归口文控（严格置于早退 return null 之前）
+  useEffect(() => {
+    if (!open || !matchedDirectoryRoute) return;
+    if (matchedDirectoryRoute.manager_id) {
+      setManagerId(matchedDirectoryRoute.manager_id);
+    }
+    if (matchedDirectoryRoute.controller_id) {
+      setControllerId(matchedDirectoryRoute.controller_id);
+    }
+  }, [
+    open,
+    matchedDirectoryRoute?.id,
+    matchedDirectoryRoute?.manager_id,
+    matchedDirectoryRoute?.controller_id,
+  ]);
+
   if (!open) return null;
 
   const filteredActiveDocs = activeDocuments.filter((d) => {
@@ -1111,9 +1181,17 @@ export function SubmitRequestWizardDialog({
 
   const needsManager =
     actionType === "obsolete" ||
+    Boolean(matchedDirectoryRoute?.require_manager) ||
     (actionType === "publish" && Boolean(governance?.require_manager_for_publish)) ||
     (actionType === "upgrade" && Boolean(governance?.require_manager_for_upgrade)) ||
     (actionType === "to_ai" && Boolean(governance?.require_manager_for_to_ai));
+
+  const controllerLockedByRoute = Boolean(
+    matchedDirectoryRoute?.lock_approvers && matchedDirectoryRoute?.controller_id,
+  );
+  const managerLockedByRoute = Boolean(
+    matchedDirectoryRoute?.lock_approvers && matchedDirectoryRoute?.manager_id,
+  );
 
   const canSubmitStep3 =
     canGoStep3 &&
@@ -2618,7 +2696,13 @@ export function SubmitRequestWizardDialog({
                   {needsManager ? (
                     <>
                       <Badge className="bg-amber-600 text-white">
-                        ② 部门主管审批（{actionType === "obsolete" ? "废弃必审" : "已开启"}）
+                        ② 部门主管审批（
+                        {actionType === "obsolete"
+                          ? "废弃必审"
+                          : matchedDirectoryRoute?.require_manager
+                            ? "命中目录审核规则"
+                            : "已开启"}
+                        ）
                       </Badge>
                       <ArrowRight className="size-3.5 text-muted-foreground" />
                     </>
@@ -2653,11 +2737,45 @@ export function SubmitRequestWizardDialog({
                 )}
               </div>
 
+              {matchedDirectoryRoute && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-950 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200">
+                  <div className="space-y-0.5">
+                    <div className="font-semibold">
+                      已自动命中 NAS 目录审核关系：
+                      <code className="ml-1 rounded bg-background px-1.5 py-0.5 font-mono text-[11px] text-primary">
+                        {matchedDirectoryRoute.nas_path_prefix}
+                      </code>
+                    </div>
+                    <div className="text-[11px] opacity-90">
+                      {matchedDirectoryRoute.manager_name
+                        ? `绑定部门主管：${matchedDirectoryRoute.manager_name}`
+                        : "未绑定固定主管"}
+                      {" · "}
+                      {matchedDirectoryRoute.controller_name
+                        ? `绑定归口文控：${matchedDirectoryRoute.controller_name}`
+                        : "未绑定固定文控"}
+                      {matchedDirectoryRoute.require_manager
+                        ? " · 本目录强制须经部门主管审批"
+                        : ""}
+                      {matchedDirectoryRoute.lock_approvers
+                        ? " · 已锁定审批人防选错"
+                        : " · 已自动预选（可按需微调）"}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="grid gap-3 sm:grid-cols-2">
                 <SearchableReviewerPicker
                   label="归口文控专员（三项核验执行）"
                   emptyRoleHint="系统尚未指定「文控专员 (dms_controller)」人员，请联系管理员先授权。"
-                  badgeText="仅文控角色可选 · 必选"
+                  badgeText={
+                    controllerLockedByRoute
+                      ? "目录规则已锁定 · 必选"
+                      : "仅文控角色可选 · 必选"
+                  }
+                  disabled={controllerLockedByRoute}
+                  disabledHint={`已由 NAS 目录审核规则（${matchedDirectoryRoute?.nas_path_prefix}）锁定为「${matchedDirectoryRoute?.controller_name || "归口文控"}」，提交后如遇特殊情况可通过「明确转委派」改派。`}
                   value={controllerId}
                   reviewers={controllers}
                   preferredDept={
@@ -2671,16 +2789,26 @@ export function SubmitRequestWizardDialog({
                   label={
                     actionType === "obsolete"
                       ? "审核部门主管（废弃强制必审）"
-                      : "审核部门主管（推钉钉待办）"
+                      : matchedDirectoryRoute?.require_manager
+                        ? "审核部门主管（目录规则强制必审）"
+                        : "审核部门主管（推钉钉待办）"
                   }
                   emptyRoleHint="系统尚未指定「部门主管 (dms_manager)」人员，请联系管理员先授权。"
                   badgeText={
                     actionType === "obsolete"
                       ? "废弃高风险 · 强制主管必审"
-                      : "已开启主管审批 · 必选"
+                      : managerLockedByRoute
+                        ? "目录规则已锁定 · 必选"
+                        : matchedDirectoryRoute?.require_manager
+                          ? "目录规则必审 · 必选"
+                          : "已开启主管审批 · 必选"
                   }
-                  disabled={!needsManager}
-                  disabledHint="当前发布 / 修订升版 / 转 AI 默认由归口文控直审（灰色免选），减少小企业审批链路；文件作废则强制亮起必须经部门主管审批。"
+                  disabled={!needsManager || managerLockedByRoute}
+                  disabledHint={
+                    managerLockedByRoute
+                      ? `已由 NAS 目录审核规则（${matchedDirectoryRoute?.nas_path_prefix}）锁定为部门主管「${matchedDirectoryRoute?.manager_name || "指定主管"}」，提交后如有特殊情况可走「明确转委派」。`
+                      : "当前发布 / 修订升版 / 转 AI 默认由归口文控直审（灰色免选），减少小企业审批链路；文件作废或命中「NAS 目录审核关系」时将自动亮起并强制部门主管审批。"
+                  }
                   value={managerId}
                   reviewers={managers}
                   preferredDept={

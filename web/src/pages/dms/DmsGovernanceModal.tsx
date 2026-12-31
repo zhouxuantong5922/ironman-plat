@@ -3,6 +3,7 @@ import {
   BellRing,
   CheckCircle2,
   ClipboardList,
+  FolderOpen,
   Hash,
   Loader2,
   Lock,
@@ -17,20 +18,28 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
+  DMS_AI_CATEGORIES,
   DMS_BUSINESS_LINES,
+  DMS_LIB_CATEGORIES,
   DMS_PROJECT_SUBDIRS,
+  DMS_PUB_CATEGORIES,
+  DMS_SUB_DEPTS,
   type DmsCodingRuleItem,
   type DmsCompletenessRuleItem,
+  type DmsDirectoryApprovalRouteItem,
   type DmsRootZone,
   fetchDmsCodingRules,
   fetchDmsCompletenessRules,
+  fetchDmsDirectoryRoutes,
   fetchDmsGovernanceSettings,
   fetchDmsRoleMembers,
+  fetchDmsZoneFolders,
   resetDmsCodingRulesApi,
   resetDmsCompletenessRulesApi,
   testDmsDingtalkNotifyApi,
   updateDmsCodingRulesApi,
   updateDmsCompletenessRulesApi,
+  updateDmsDirectoryRoutesApi,
   updateDmsGovernanceSettingsApi,
   updateDmsRoleMembersApi,
 } from "../../api/dms";
@@ -101,9 +110,45 @@ function previewCodingRule(draft: CodingRuleDraft): { formula: string; example: 
   return { formula: fParts.join("-"), example: eParts.join("-") };
 }
 
+const PRESET_NAS_DIRECTORY_SUGGESTIONS: readonly string[] = [
+  "/PUB_公司制度与公共区",
+  ...DMS_PUB_CATEGORIES.map((c) => `/PUB_公司制度与公共区/${c}`),
+  "/DEPT_部门受控区",
+  "/DEPT_部门受控区/工程技术中心",
+  "/DEPT_部门受控区/研发中心",
+  "/DEPT_部门受控区/采购部",
+  "/DEPT_部门受控区/质量管理部",
+  "/DEPT_部门受控区/生产车间",
+  "/DEPT_部门受控区/营销部",
+  "/DEPT_部门受控区/外贸部",
+  "/DEPT_部门受控区/客服部",
+  "/DEPT_部门受控区/项目部",
+  "/DEPT_部门受控区/财务部",
+  "/DEPT_部门受控区/行政人事部",
+  "/DEPT_部门受控区/数字化部",
+  "/DEPT_部门受控区/总经办",
+  "/PROJ_项目交付主库",
+  ...DMS_BUSINESS_LINES.map((b) => `/PROJ_项目交付主库/${b}`),
+  "/LIB_研发标准件与通用库",
+  ...DMS_LIB_CATEGORIES.map((c) => `/LIB_研发标准件与通用库/${c}`),
+  "/SUB_摩世勒独立区",
+  ...DMS_SUB_DEPTS.map((d) => `/SUB_摩世勒独立区/${d}`),
+  "/AI_知识语料库",
+  ...DMS_AI_CATEGORIES.map((c) => `/AI_知识语料库/${c}`),
+];
+
+const BROWSE_ZONE_OPTIONS: readonly { readonly value: DmsRootZone; readonly label: string }[] = [
+  { value: "DEPT_部门受控区", label: "部门受控区" },
+  { value: "PUB_公司制度与公共区", label: "公司制度与公共区" },
+  { value: "PROJ_项目交付主库", label: "项目交付主库" },
+  { value: "LIB_研发标准件与通用库", label: "研发标准件与通用库" },
+  { value: "SUB_摩世勒独立区", label: "摩世勒独立区" },
+  { value: "AI_知识语料库", label: "AI 知识语料库" },
+];
+
 interface DmsGovernanceModalProps {
   readonly open: boolean;
-  readonly initialTab?: "roles" | "switches" | "completeness" | "coding";
+  readonly initialTab?: "roles" | "switches" | "dir_routes" | "completeness" | "coding";
   readonly onClose: () => void;
   readonly onSaved: (message: string) => void;
 }
@@ -115,7 +160,9 @@ export function DmsGovernanceModal({
   onSaved,
 }: DmsGovernanceModalProps) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"roles" | "switches" | "completeness" | "coding">(initialTab);
+  const [tab, setTab] = useState<
+    "roles" | "switches" | "dir_routes" | "completeness" | "coding"
+  >(initialTab);
   const [kw, setKw] = useState("");
   const [roleFilter, setRoleFilter] = useState<"all" | "controllers" | "managers">("all");
   const [controllerIds, setControllerIds] = useState<readonly string[]>([]);
@@ -130,6 +177,13 @@ export function DmsGovernanceModal({
   const [codingDrafts, setCodingDrafts] = useState<readonly CodingRuleDraft[]>([]);
   const [activeCodingZone, setActiveCodingZone] = useState<DmsRootZone>("PROJ_项目交付主库");
   const [resettingCoding, setResettingCoding] = useState(false);
+  const [dirRoutesDraft, setDirRoutesDraft] = useState<
+    readonly DmsDirectoryApprovalRouteItem[]
+  >([]);
+  const [dirRoutesLoaded, setDirRoutesLoaded] = useState(false);
+  const [showNasPicker, setShowNasPicker] = useState(false);
+  const [pickerZone, setPickerZone] = useState<DmsRootZone>("DEPT_部门受控区");
+  const [pickerSubpath, setPickerSubpath] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -163,6 +217,18 @@ export function DmsGovernanceModal({
     enabled: open,
   });
 
+  const directoryRoutesQuery = useQuery({
+    queryKey: ["dms", "directory-routes"],
+    queryFn: fetchDmsDirectoryRoutes,
+    enabled: open,
+  });
+
+  const nasPickerQuery = useQuery({
+    queryKey: ["dms", "governance-nas-picker", pickerZone, pickerSubpath],
+    queryFn: () => fetchDmsZoneFolders(pickerZone, pickerSubpath || undefined),
+    enabled: open && tab === "dir_routes" && showNasPicker,
+  });
+
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
@@ -176,6 +242,12 @@ export function DmsGovernanceModal({
     if (!codingRulesQuery.data) return;
     setCodingDrafts(toCodingDrafts(codingRulesQuery.data));
   }, [codingRulesQuery.data]);
+
+  useEffect(() => {
+    if (!directoryRoutesQuery.data) return;
+    setDirRoutesDraft(directoryRoutesQuery.data.items);
+    setDirRoutesLoaded(true);
+  }, [directoryRoutesQuery.data]);
 
   useEffect(() => {
     if (!settingsQuery.data) return;
@@ -240,6 +312,9 @@ export function DmsGovernanceModal({
         require_manager_for_to_ai: aiMgr,
         allow_self_approve: allowSelf,
       });
+      if (dirRoutesLoaded) {
+        await updateDmsDirectoryRoutesApi(dirRoutesDraft);
+      }
       if (rulesDraft.length > 0) {
         await updateDmsCompletenessRulesApi(rulesDraft);
       }
@@ -267,7 +342,7 @@ export function DmsGovernanceModal({
       }
       await queryClient.invalidateQueries({ queryKey: ["dms"] });
       onSaved(
-        `已保存文控治理配置：文控专员 ${controllerIds.length} 人、部门主管 ${managerIds.length} 人、项目完备性 ${rulesDraft.length} 项、6 大区编码规则已生效。`,
+        `已保存文控治理配置：文控 ${controllerIds.length} 人、主管 ${managerIds.length} 人、NAS 目录审核路由 ${dirRoutesDraft.length} 条、项目完备性 ${rulesDraft.length} 项与编码规则均已生效。`,
       );
       onClose();
     } catch (err) {
@@ -310,6 +385,14 @@ export function DmsGovernanceModal({
           >
             <ShieldCheck className="size-3.5" />
             审批流程开关 & 钉钉测试
+          </Button>
+          <Button
+            size="xs"
+            variant={tab === "dir_routes" ? "default" : "outline"}
+            onClick={() => setTab("dir_routes")}
+          >
+            <FolderOpen className="size-3.5" />
+            NAS 目录审核关系 ({dirRoutesDraft.filter((r) => r.is_active).length})
           </Button>
           <Button
             size="xs"
@@ -832,6 +915,339 @@ export function DmsGovernanceModal({
               </div>
             </div>
           )}
+
+          {tab === "dir_routes" && (() => {
+            const mgrCandidates = members.filter((m) => managerIds.includes(m.id));
+            const ctrlCandidates = members.filter((m) => controllerIds.includes(m.id));
+            const appendRoute = (prefillPath = "") => {
+              const cleanPath = prefillPath.trim();
+              const defaultLabel = cleanPath
+                ? cleanPath.replace(/^\/+|\/+$/g, "").split("/").slice(-1)[0] || ""
+                : "";
+              setDirRoutesDraft((prev) => [
+                ...prev,
+                {
+                  id: `dirroute-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  nas_path_prefix: cleanPath || "/DEPT_部门受控区/",
+                  label: defaultLabel,
+                  manager_id: mgrCandidates[0]?.id || null,
+                  manager_name: mgrCandidates[0]?.name || null,
+                  controller_id: ctrlCandidates[0]?.id || null,
+                  controller_name: ctrlCandidates[0]?.name || null,
+                  require_manager: true,
+                  lock_approvers: false,
+                  is_active: true,
+                  remark: null,
+                },
+              ]);
+            };
+            return (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/50 p-3 text-[11px] text-slate-700 dark:border-sky-900 dark:bg-sky-950/20 dark:text-slate-300">
+                  <div className="leading-relaxed">
+                    <strong>NAS 目录 ↔ 部门主管 / 文控直接审核关系：</strong>
+                    按 NAS 目录前缀<strong>最长匹配</strong>自动命中。员工向对应目录移交、升版、改码或作废时，自动带出此处绑定的部门主管与归口文控；开启「强制主管审」后即使全局日常免主管审，该目录仍强制须经绑定主管审核把关。
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={showNasPicker ? "secondary" : "outline"}
+                      onClick={() => setShowNasPicker((v) => !v)}
+                    >
+                      <FolderOpen className="size-3 text-sky-600" />
+                      {showNasPicker ? "收起群晖目录浏览器" : "从群晖真实目录选取"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => appendRoute()}
+                    >
+                      <Plus className="size-3" />
+                      新增目录审核规则
+                    </Button>
+                  </div>
+                </div>
+
+                {mgrCandidates.length === 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                    <span>
+                      提示：尚未在「文控专员 &amp; 部门主管」页签授权任何「部门主管 (dms_manager)」，请先勾选部门主管后再绑定目录。
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setTab("roles")}
+                    >
+                      去授权部门主管 →
+                    </Button>
+                  </div>
+                )}
+
+                {/* 可选：直接浏览群晖真实受控区子目录并一键添加规则 */}
+                {showNasPicker && (
+                  <div className="space-y-2 rounded-xl border border-sky-200 bg-muted/15 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {BROWSE_ZONE_OPTIONS.map((z) => (
+                          <Button
+                            key={z.value}
+                            type="button"
+                            size="xs"
+                            variant={pickerZone === z.value ? "default" : "outline"}
+                            onClick={() => {
+                              setPickerZone(z.value);
+                              setPickerSubpath("");
+                            }}
+                          >
+                            {z.label}
+                          </Button>
+                        ))}
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        className="bg-emerald-600 text-white hover:bg-emerald-700"
+                        onClick={() => {
+                          const cur = nasPickerQuery.data?.current_path || `/${pickerZone}`;
+                          appendRoute(cur);
+                        }}
+                      >
+                        <Plus className="size-3" />
+                        绑定当前目录：{nasPickerQuery.data?.current_path || `/${pickerZone}`}
+                      </Button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                      <span>当前位置：</span>
+                      <code className="rounded bg-background px-1.5 py-0.5 font-mono text-foreground">
+                        {nasPickerQuery.data?.current_path || `/${pickerZone}`}
+                      </code>
+                      {pickerSubpath && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => {
+                            const parts = pickerSubpath.split("/").filter(Boolean);
+                            parts.pop();
+                            setPickerSubpath(parts.join("/"));
+                          }}
+                        >
+                          ↑ 返回上一级
+                        </Button>
+                      )}
+                    </div>
+
+                    {nasPickerQuery.isLoading ? (
+                      <div className="flex items-center gap-1.5 py-3 text-[11px] text-muted-foreground">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        正在读取群晖目录...
+                      </div>
+                    ) : (nasPickerQuery.data?.folders ?? []).length === 0 ? (
+                      <div className="py-2 text-[11px] text-muted-foreground">
+                        当前目录下无更深层子目录，可直接点击右上角「绑定当前目录」。
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {(nasPickerQuery.data?.folders ?? []).map((f) => (
+                          <div
+                            key={f.path}
+                            className="inline-flex items-center gap-1 rounded-lg border bg-background px-2 py-1 text-[11px]"
+                          >
+                            <button
+                              type="button"
+                              className="inline-flex items-center gap-1 font-medium hover:text-primary"
+                              onClick={() =>
+                                setPickerSubpath(
+                                  pickerSubpath ? `${pickerSubpath}/${f.name}` : f.name,
+                                )
+                              }
+                              title="进入此子目录"
+                            >
+                              <FolderOpen className="size-3 text-amber-600" />
+                              {f.name}
+                            </button>
+                            <button
+                              type="button"
+                              className="ml-1 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary/20"
+                              onClick={() => appendRoute(f.path)}
+                              title={`为 ${f.path} 新增一条审核关系规则`}
+                            >
+                              +绑定
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <datalist id="dms-nas-dir-presets">
+                  {PRESET_NAS_DIRECTORY_SUGGESTIONS.map((p) => (
+                    <option key={p} value={p} />
+                  ))}
+                </datalist>
+
+                {directoryRoutesQuery.isLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    加载目录审核关系...
+                  </div>
+                ) : dirRoutesDraft.length === 0 ? (
+                  <div className="space-y-2 rounded-xl border border-dashed py-8 text-center text-muted-foreground">
+                    <div>暂未配置「NAS 目录 ↔ 部门主管」审核绑定规则（当前走全局审批开关与手工选人）。</div>
+                    <Button type="button" size="xs" onClick={() => appendRoute("/DEPT_部门受控区/工程技术中心")}>
+                      <Plus className="size-3" />
+                      添加第一条目录审核规则
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {dirRoutesDraft.map((route, idx) => {
+                      const updateRoute = (patch: Partial<DmsDirectoryApprovalRouteItem>) => {
+                        setDirRoutesDraft((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+                        );
+                      };
+                      return (
+                        <div
+                          key={route.id || `dr-${idx}`}
+                          className={`space-y-2 rounded-xl border p-3 ${
+                            route.is_active ? "bg-background" : "bg-muted/20 opacity-70"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                              <Badge variant="secondary" className="font-mono text-[10px]">
+                                #{idx + 1}
+                              </Badge>
+                              <Input
+                                list="dms-nas-dir-presets"
+                                className="h-7 min-w-[260px] flex-1 font-mono text-xs font-semibold"
+                                placeholder="如：/DEPT_部门受控区/工程技术中心"
+                                value={route.nas_path_prefix}
+                                onChange={(e) =>
+                                  updateRoute({ nas_path_prefix: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-7 w-40 text-xs"
+                                placeholder="规则简称（选填）"
+                                value={route.label}
+                                onChange={(e) => updateRoute({ label: e.target.value })}
+                              />
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <label className="flex items-center gap-1 text-[11px]">
+                                <Switch
+                                  checked={route.is_active}
+                                  onCheckedChange={(v) => updateRoute({ is_active: v })}
+                                />
+                                启用
+                              </label>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground hover:text-rose-600"
+                                onClick={() =>
+                                  setDirRoutesDraft((prev) =>
+                                    prev.filter((_, i) => i !== idx),
+                                  )
+                                }
+                                title="删除此目录审核规则"
+                              >
+                                <Trash2 className="size-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <label className="space-y-0.5">
+                              <span className="block text-[10px] font-medium text-muted-foreground">
+                                绑定审核部门主管（dms_manager）
+                              </span>
+                              <select
+                                className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs"
+                                value={route.manager_id || ""}
+                                onChange={(e) => {
+                                  const picked = mgrCandidates.find((m) => m.id === e.target.value);
+                                  updateRoute({
+                                    manager_id: e.target.value || null,
+                                    manager_name: picked?.name || null,
+                                  });
+                                }}
+                              >
+                                <option value="">不绑定主管（按提交人手选）</option>
+                                {mgrCandidates.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.name}
+                                    {m.dept_name ? ` · ${m.dept_name}` : ""}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="space-y-0.5">
+                              <span className="block text-[10px] font-medium text-muted-foreground">
+                                绑定默认归口文控（dms_controller，选填）
+                              </span>
+                              <select
+                                className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs"
+                                value={route.controller_id || ""}
+                                onChange={(e) => {
+                                  const picked = ctrlCandidates.find((c) => c.id === e.target.value);
+                                  updateRoute({
+                                    controller_id: e.target.value || null,
+                                    controller_name: picked?.name || null,
+                                  });
+                                }}
+                              >
+                                <option value="">不绑定文控（按提交人手选）</option>
+                                {ctrlCandidates.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name}
+                                    {c.dept_name ? ` · ${c.dept_name}` : ""}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 pt-0.5 text-[11px]">
+                            <label className="flex items-center gap-1.5">
+                              <Switch
+                                checked={route.require_manager}
+                                onCheckedChange={(v) =>
+                                  updateRoute({ require_manager: v })
+                                }
+                              />
+                              <span className="font-medium text-foreground">
+                                本目录强制须经部门主管审核
+                              </span>
+                              <span className="text-[10px] text-muted-foreground">
+                                （覆盖全局免主管审开关）
+                              </span>
+                            </label>
+                            <label className="flex items-center gap-1.5">
+                              <Switch
+                                checked={route.lock_approvers}
+                                onCheckedChange={(v) =>
+                                  updateRoute({ lock_approvers: v })
+                                }
+                              />
+                              <span>锁定审批人防选错</span>
+                            </label>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {tab === "coding" && (() => {
             const activeDraft =

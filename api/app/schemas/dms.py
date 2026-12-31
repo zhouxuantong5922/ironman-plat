@@ -494,8 +494,42 @@ class DmsChangeRequestItem(BaseModel):
     delegation_log: list[dict[str, Any]] = Field(default_factory=list)
     status: str
     execution_summary: str | None = None
+    waiting_hours: float = 0.0
+    is_overdue_24h: bool = False
+    reminder_count: int = 0
+    last_reminded_at: str | None = None
     created_at: str
     updated_at: str
+
+
+class DmsPendingSummaryItem(BaseModel):
+    id: str
+    req_no: str
+    title: str
+    status: str
+    assignee_name: str
+    applicant_name: str
+    waiting_hours: float = 0.0
+    is_overdue_24h: bool = False
+
+
+class DmsRemindRequestResponse(BaseModel):
+    req_id: str
+    req_no: str
+    recipient_name: str
+    waiting_hours: float
+    reminder_count: int
+    receipt: dict[str, Any] = Field(default_factory=dict)
+    message: str
+
+
+class DmsOverdueScanResponse(BaseModel):
+    threshold_hours: int
+    scanned_pending: int
+    overdue_found: int
+    reminded_count: int
+    skipped_recent: int
+    details: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DmsChangeRequestListResponse(BaseModel):
@@ -620,6 +654,29 @@ class DmsReviewerOption(BaseModel):
     roles: list[str] = Field(default_factory=list)
 
 
+class DmsDirectoryApprovalRouteItem(BaseModel):
+    id: str | None = None
+    nas_path_prefix: str = Field(..., min_length=1, max_length=255)
+    label: str = Field(default="", max_length=128)
+    manager_id: str | None = None
+    manager_name: str | None = None
+    controller_id: str | None = None
+    controller_name: str | None = None
+    require_manager: bool = True
+    lock_approvers: bool = False
+    is_active: bool = True
+    remark: str | None = Field(default=None, max_length=300)
+
+
+class DmsDirectoryApprovalRoutesResponse(BaseModel):
+    items: list[DmsDirectoryApprovalRouteItem]
+    total: int
+
+
+class DmsDirectoryApprovalRoutesUpdateRequest(BaseModel):
+    items: list[DmsDirectoryApprovalRouteItem] = Field(default_factory=list, max_length=200)
+
+
 class DmsOverviewResponse(BaseModel):
     active_documents: int
     obsolete_documents: int
@@ -628,6 +685,8 @@ class DmsOverviewResponse(BaseModel):
     pending_controller_count: int
     my_pending_manager_count: int = 0
     my_pending_controller_count: int = 0
+    pending_summary: list[DmsPendingSummaryItem] = Field(default_factory=list)
+    overdue_reminder_hours: int = 24
     is_dms_controller: bool = False
     is_dms_manager: bool = False
     is_dms_admin: bool = False
@@ -645,6 +704,7 @@ class DmsOverviewResponse(BaseModel):
     coding_rules: list[DmsCodingRuleItem] = Field(default_factory=list)
     departments: list[str] = Field(default_factory=list)
     governance: DmsGovernanceSettingsItem = Field(default_factory=DmsGovernanceSettingsItem)
+    directory_routes: list[DmsDirectoryApprovalRouteItem] = Field(default_factory=list)
     controllers: list[DmsReviewerOption] = Field(default_factory=list)
     managers: list[DmsReviewerOption] = Field(default_factory=list)
     reviewers: list[DmsReviewerOption]

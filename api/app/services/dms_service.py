@@ -11,13 +11,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import mimetypes
 import re
 import secrets
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1068,57 +1069,133 @@ def _serialize_doc(r: Any, *, version_count: int = 1) -> dict[str, Any]:
     }
 
 
+def _parse_iso_naive(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=None)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+        return dt.replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _compute_pending_timing(
+    r: Any,
+    notify_log: list[dict[str, Any]],
+    delegation_log: list[dict[str, Any]],
+) -> tuple[float, bool, int, str | None, datetime | None]:
+    """计算当前待审环节已等待小时数、是否超时、催办次数与最近催办时间（无需新增数据库列）。"""
+    cur_status = str(r.get("status") or "")
+    reminder_entries = [
+        e
+        for e in notify_log
+        if isinstance(e, dict)
+        and str(e.get("event_type") or "") in ("overdue_reminder", "manual_reminder")
+    ]
+    reminder_count = len(reminder_entries)
+    last_reminded_dt: datetime | None = None
+    last_reminded_str: str | None = None
+    for entry in reminder_entries:
+        dt = _parse_iso_naive(entry.get("sent_at"))
+        if dt and (last_reminded_dt is None or dt > last_reminded_dt):
+            last_reminded_dt = dt
+            last_reminded_str = dt.isoformat()
+
+    if cur_status not in ("pending_manager", "pending_controller"):
+        return 0.0, False, reminder_count, last_reminded_str, last_reminded_dt
+
+    stage_start = _parse_iso_naive(r.get("created_at"))
+    if cur_status == "pending_controller":
+        mgr_at = _parse_iso_naive(r.get("manager_decided_at"))
+        if mgr_at and (stage_start is None or mgr_at > stage_start):
+            stage_start = mgr_at
+
+    # 若发生过当前环节的转委派，以最后一次转委派时间作为新审批人的起算时间
+    target_role = "manager" if cur_status == "pending_manager" else "controller"
+    for dlg in delegation_log:
+        if isinstance(dlg, dict) and str(dlg.get("role") or "") == target_role:
+            dlg_dt = _parse_iso_naive(dlg.get("at"))
+            if dlg_dt and (stage_start is None or dlg_dt > stage_start):
+                stage_start = dlg_dt
+
+    if stage_start is None:
+        return 0.0, False, reminder_count, last_reminded_str, last_reminded_dt
+
+    now = utc_now_naive()
+    wait_hours = max(0.0, round((now - stage_start).total_seconds() / 3600.0, 1))
+    threshold = max(1, int(settings.DMS_OVERDUE_REMINDER_HOURS or 24))
+    is_overdue = wait_hours >= float(threshold)
+    return wait_hours, is_overdue, reminder_count, last_reminded_str, last_reminded_dt
+
+
 def _serialize_request(r: Any) -> dict[str, Any]:
-    inbox_path = r["inbox_nas_path"]
-    target_path = r["target_nas_path"]
+    inbox_path = r.get("inbox_nas_path")
+    target_path = r.get("target_nas_path")
+    raw_notify = _parse_json_obj(r.get("dingtalk_notify_log"), [])
+    notify_log = [x for x in raw_notify if isinstance(x, dict)] if isinstance(raw_notify, list) else []
+    raw_deleg = _parse_json_obj(r.get("delegation_log"), [])
+    deleg_log = [x for x in raw_deleg if isinstance(x, dict)] if isinstance(raw_deleg, list) else []
+    raw_chk = _parse_json_obj(r.get("checklist_json"), {})
+    chk_dict = raw_chk if isinstance(raw_chk, dict) else {}
+    wait_hours, is_overdue, rem_cnt, last_rem_str, _ = _compute_pending_timing(
+        r, notify_log, deleg_log
+    )
     return {
         "id": str(r["id"]),
         "req_no": str(r["req_no"]),
-        "doc_code": r.get("doc_code"),
+        "doc_code": str(r["doc_code"]) if r.get("doc_code") else None,
         "action_type": str(r["action_type"]),
-        "document_id": r["document_id"],
-        "checkout_id": r.get("checkout_id"),
-        "title": str(r["title"]),
-        "root_zone": str(r["root_zone"]),
-        "dept_name": r["dept_name"],
-        "business_line": r["business_line"],
-        "project_code": r["project_code"],
-        "project_name": r["project_name"],
-        "project_subdir": r["project_subdir"],
-        "ai_category": r.get("ai_category"),
-        "security_level": str(r["security_level"]),
-        "current_version": r["current_version"],
-        "proposed_version": str(r["proposed_version"]),
-        "version_bump": str(r["version_bump"]),
-        "change_reason": str(r["change_reason"]),
-        "source_nas_path": r.get("source_nas_path"),
-        "original_file_name": r["original_file_name"],
-        "standardized_file_name": r["standardized_file_name"],
-        "file_size": int(r["file_size"] or 0),
-        "mime_type": r["mime_type"],
-        "inbox_nas_path": inbox_path,
-        "target_nas_path": target_path,
+        "document_id": str(r["document_id"]) if r.get("document_id") else None,
+        "checkout_id": str(r["checkout_id"]) if r.get("checkout_id") else None,
+        "title": str(r.get("title") or ""),
+        "root_zone": str(r.get("root_zone") or ""),
+        "dept_name": str(r["dept_name"]) if r.get("dept_name") else None,
+        "business_line": str(r["business_line"]) if r.get("business_line") else None,
+        "project_code": str(r["project_code"]) if r.get("project_code") else None,
+        "project_name": str(r["project_name"]) if r.get("project_name") else None,
+        "project_subdir": str(r["project_subdir"]) if r.get("project_subdir") else None,
+        "ai_category": str(r["ai_category"]) if r.get("ai_category") else None,
+        "security_level": str(r.get("security_level") or "internal"),
+        "current_version": str(r["current_version"]) if r.get("current_version") else None,
+        "proposed_version": str(r.get("proposed_version") or "V1.0"),
+        "version_bump": str(r.get("version_bump") or "initial"),
+        "change_reason": str(r.get("change_reason") or ""),
+        "source_nas_path": str(r["source_nas_path"]) if r.get("source_nas_path") else None,
+        "original_file_name": str(r["original_file_name"]) if r.get("original_file_name") else None,
+        "standardized_file_name": (
+            str(r["standardized_file_name"]) if r.get("standardized_file_name") else None
+        ),
+        "file_size": int(r.get("file_size") or 0),
+        "mime_type": str(r["mime_type"]) if r.get("mime_type") else None,
+        "inbox_nas_path": str(inbox_path) if inbox_path else None,
+        "target_nas_path": str(target_path) if target_path else None,
         "synology_inbox_url": build_synology_web_url(nas_path=str(inbox_path)) if inbox_path else None,
         "synology_target_url": build_synology_web_url(nas_path=str(target_path)) if target_path else None,
-        "applicant_id": str(r["applicant_id"]),
-        "applicant_name": str(r["applicant_name"]),
-        "manager_id": r["manager_id"],
-        "manager_name": r["manager_name"],
-        "manager_status": str(r["manager_status"]),
-        "manager_comment": r["manager_comment"],
-        "manager_decided_at": _iso(r["manager_decided_at"]),
-        "controller_id": r["controller_id"],
-        "controller_name": r["controller_name"],
-        "controller_status": str(r["controller_status"]),
-        "controller_comment": r["controller_comment"],
-        "checklist_json": _parse_json_obj(r["checklist_json"], {}),
-        "controller_decided_at": _iso(r["controller_decided_at"]),
-        "dingtalk_notify_log": _parse_json_obj(r["dingtalk_notify_log"], []),
-        "delegation_log": _parse_json_obj(r.get("delegation_log"), []),
-        "status": str(r["status"]),
-        "execution_summary": r["execution_summary"],
-        "created_at": _iso(r["created_at"]) or "",
-        "updated_at": _iso(r["updated_at"]) or "",
+        "applicant_id": str(r.get("applicant_id") or ""),
+        "applicant_name": str(r.get("applicant_name") or ""),
+        "manager_id": str(r["manager_id"]) if r.get("manager_id") else None,
+        "manager_name": str(r["manager_name"]) if r.get("manager_name") else None,
+        "manager_status": str(r.get("manager_status") or "pending"),
+        "manager_comment": str(r["manager_comment"]) if r.get("manager_comment") else None,
+        "manager_decided_at": _iso(r.get("manager_decided_at")),
+        "controller_id": str(r["controller_id"]) if r.get("controller_id") else None,
+        "controller_name": str(r["controller_name"]) if r.get("controller_name") else None,
+        "controller_status": str(r.get("controller_status") or "pending"),
+        "controller_comment": str(r["controller_comment"]) if r.get("controller_comment") else None,
+        "checklist_json": chk_dict,
+        "controller_decided_at": _iso(r.get("controller_decided_at")),
+        "dingtalk_notify_log": notify_log,
+        "delegation_log": deleg_log,
+        "status": str(r.get("status") or ""),
+        "execution_summary": str(r["execution_summary"]) if r.get("execution_summary") else None,
+        "waiting_hours": wait_hours,
+        "is_overdue_24h": is_overdue,
+        "reminder_count": rem_cnt,
+        "last_reminded_at": last_rem_str,
+        "created_at": _iso(r.get("created_at")) or "",
+        "updated_at": _iso(r.get("updated_at")) or "",
     }
 
 
@@ -1208,12 +1285,17 @@ def _platform_action_url(base_url: str, req_no: str) -> str:
     return f"{root}/assets/nas?tab=approvals&req={req_no}"
 
 
-def _is_platform_admin(user: dict[str, Any]) -> bool:
+def is_platform_admin(user: dict[str, Any]) -> bool:
     eff_roles = {
         str(r).lower()
-        for r in (user.get("effective_role_codes") or user.get("roles") or [])
+        for r in [*(user.get("effective_role_codes") or []), *(user.get("roles") or [])]
+        if r
     }
     return bool(user.get("is_admin")) or "admin" in eff_roles or "it_admin" in eff_roles
+
+
+def _is_platform_admin(user: dict[str, Any]) -> bool:
+    return is_platform_admin(user)
 
 
 async def get_governance_settings(db: AsyncSession) -> dict[str, Any]:
@@ -1434,6 +1516,181 @@ async def _user_has_role(db: AsyncSession, user_id: str, role_code: str) -> bool
     return hit is not None
 
 
+def _normalize_nas_prefix(raw: str | None) -> str:
+    cleaned = "/" + (raw or "").strip().replace("\\", "/").strip("/")
+    return "" if cleaned == "/" else cleaned
+
+
+async def list_directory_approval_routes(db: AsyncSession) -> list[dict[str, Any]]:
+    """读取已配置的「NAS 目录 ↔ 部门主管 / 归口文控」审核关系列表（旧库未迁移时优雅降级返回空列表）。"""
+    raw_items: list[Any] = []
+    try:
+        async with db.begin_nested():
+            row = (
+                await db.execute(
+                    text(
+                        "SELECT directory_approval_routes FROM dms_governance_settings WHERE id = 'default' LIMIT 1"
+                    )
+                )
+            ).mappings().first()
+            if row and row.get("directory_approval_routes"):
+                val = row["directory_approval_routes"]
+                if isinstance(val, str):
+                    val = json.loads(val)
+                if isinstance(val, list):
+                    raw_items = val
+    except (SQLAlchemyError, ValueError, TypeError) as exc:
+        logger.warning("读取 dms_governance_settings.directory_approval_routes 失败，降级返回空列表: %s", exc)
+        return []
+
+    out: list[dict[str, Any]] = []
+    for idx, it in enumerate(raw_items):
+        if not isinstance(it, dict):
+            continue
+        prefix = _normalize_nas_prefix(str(it.get("nas_path_prefix") or ""))
+        if not prefix:
+            continue
+        out.append(
+            {
+                "id": str(it.get("id") or f"dirroute-{idx + 1}"),
+                "nas_path_prefix": prefix,
+                "label": str(it.get("label") or "").strip(),
+                "manager_id": str(it.get("manager_id") or "").strip() or None,
+                "manager_name": str(it.get("manager_name") or "").strip() or None,
+                "controller_id": str(it.get("controller_id") or "").strip() or None,
+                "controller_name": str(it.get("controller_name") or "").strip() or None,
+                "require_manager": bool(it.get("require_manager", True)),
+                "lock_approvers": bool(it.get("lock_approvers", False)),
+                "is_active": bool(it.get("is_active", True)),
+                "remark": str(it.get("remark") or "").strip() or None,
+            }
+        )
+    return out
+
+
+def match_directory_approval_route(
+    routes: list[dict[str, Any]],
+    nas_path: str | None,
+) -> dict[str, Any] | None:
+    """按 NAS 目录前缀最长匹配（Longest Prefix Match）找到命中的目录审核路由。"""
+    norm_target = _normalize_nas_prefix(nas_path)
+    if not norm_target:
+        return None
+    best: dict[str, Any] | None = None
+    best_len = -1
+    for r in routes:
+        if not r.get("is_active", True):
+            continue
+        prefix = _normalize_nas_prefix(str(r.get("nas_path_prefix") or ""))
+        if not prefix:
+            continue
+        if (norm_target == prefix or norm_target.startswith(prefix + "/")) and len(prefix) > best_len:
+            best = r
+            best_len = len(prefix)
+    return best
+
+
+async def update_directory_approval_routes(
+    db: AsyncSession,
+    *,
+    items: list[dict[str, Any]],
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可配置 NAS 目录与部门主管审核关系",
+        )
+    normalized: list[dict[str, Any]] = []
+    seen_prefixes: set[str] = set()
+    for idx, it in enumerate(items):
+        prefix = _normalize_nas_prefix(str(it.get("nas_path_prefix") or ""))
+        if not prefix:
+            raise HTTPException(status_code=400, detail=f"第 {idx + 1} 条规则缺少有效的 NAS 目录路径")
+        if ".." in prefix:
+            raise HTTPException(status_code=400, detail=f"目录路径不合法：{prefix}")
+        key_lower = prefix.lower()
+        if key_lower in seen_prefixes:
+            raise HTTPException(status_code=400, detail=f"存在重复的 NAS 目录路径规则：{prefix}")
+        seen_prefixes.add(key_lower)
+
+        mgr_id = str(it.get("manager_id") or "").strip() or None
+        ctrl_id = str(it.get("controller_id") or "").strip() or None
+        mgr_name: str | None = None
+        ctrl_name: str | None = None
+        if mgr_id:
+            if not await _user_has_role(db, mgr_id, "dms_manager"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"目录 {prefix} 所绑定的部门主管不具备「部门主管 (dms_manager)」角色，请先在「文控专员 & 部门主管」页签授权",
+                )
+            mgr_name = (await _lookup_user_info(db, mgr_id))["name"]
+        if ctrl_id:
+            if not await _user_has_role(db, ctrl_id, "dms_controller"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"目录 {prefix} 所绑定的文控专员不具备「文控专员 (dms_controller)」角色，请先在「文控专员 & 部门主管」页签授权",
+                )
+            ctrl_name = (await _lookup_user_info(db, ctrl_id))["name"]
+
+        req_mgr = bool(it.get("require_manager", True))
+        if not mgr_id and not ctrl_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"目录 {prefix} 至少需要绑定一位「部门主管」或「归口文控专员」",
+            )
+        normalized.append(
+            {
+                "id": str(it.get("id") or f"dirroute-{uuid.uuid4().hex[:10]}"),
+                "nas_path_prefix": prefix,
+                "label": str(it.get("label") or "").strip() or prefix.strip("/").split("/")[-1],
+                "manager_id": mgr_id,
+                "manager_name": mgr_name,
+                "controller_id": ctrl_id,
+                "controller_name": ctrl_name,
+                "require_manager": req_mgr,
+                "lock_approvers": bool(it.get("lock_approvers", False)),
+                "is_active": bool(it.get("is_active", True)),
+                "remark": str(it.get("remark") or "").strip() or None,
+            }
+        )
+
+    now = utc_now_naive()
+    actor_name = str(actor.get("name") or actor.get("username") or "管理员")
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_governance_settings (
+                id, require_manager_for_publish, require_manager_for_upgrade,
+                require_manager_for_to_ai, require_manager_for_obsolete,
+                allow_self_approve, directory_approval_routes, updated_by, updated_at
+            ) VALUES (
+                'default', false, false, false, true, true, CAST(:routes AS jsonb), :uby, :now
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                directory_approval_routes = EXCLUDED.directory_approval_routes,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at
+            """
+        ),
+        {
+            "routes": json.dumps(normalized, ensure_ascii=False),
+            "uby": actor_name,
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="update_directory_routes",
+        summary=f"更新 NAS 目录与部门主管审核关系配置（共 {len(normalized)} 条目录规则）",
+        actor=actor,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return await list_directory_approval_routes(db)
+
+
 async def _validate_assignees_for_submit(
     db: AsyncSession,
     *,
@@ -1441,11 +1698,32 @@ async def _validate_assignees_for_submit(
     action_type: str,
     manager_id: str | None,
     controller_id: str | None,
+    target_nas_path: str | None = None,
 ) -> tuple[bool, dict[str, str | None], dict[str, str | None]]:
-    """提交前强校验归口文控（必选且须有 dms_controller 角色）与部门主管（按策略/作废必选且须有 dms_manager 角色）。"""
+    """提交前强校验归口文控（必选且须有 dms_controller 角色）与部门主管（按全局策略/作废红线/NAS目录审核路由）。"""
+    routes = await list_directory_approval_routes(db)
+    matched_route = match_directory_approval_route(routes, target_nas_path)
+
     req_manager = _needs_manager_approval(gov, action_type)
+    if matched_route and matched_route.get("require_manager"):
+        req_manager = True
+
     clean_ctrl = (controller_id or "").strip() or None
     clean_mgr = (manager_id or "").strip() or None
+
+    if matched_route:
+        route_mgr = str(matched_route.get("manager_id") or "").strip() or None
+        route_ctrl = str(matched_route.get("controller_id") or "").strip() or None
+        if matched_route.get("lock_approvers"):
+            if route_mgr:
+                clean_mgr = route_mgr
+            if route_ctrl:
+                clean_ctrl = route_ctrl
+        else:
+            if not clean_mgr and route_mgr:
+                clean_mgr = route_mgr
+            if not clean_ctrl and route_ctrl:
+                clean_ctrl = route_ctrl
 
     if not clean_ctrl:
         raise HTTPException(
@@ -1466,7 +1744,11 @@ async def _validate_assignees_for_submit(
                 detail=(
                     "历史作废属于高风险操作，必须指定「部门主管」先行审批"
                     if action_type == "obsolete"
-                    else "当前流程已开启部门主管审批，必须指定审核部门主管"
+                    else (
+                        f"目标 NAS 目录已命中审核规则（{matched_route['nas_path_prefix']}），必须指定审核部门主管"
+                        if matched_route and matched_route.get("require_manager")
+                        else "当前流程已开启部门主管审批，必须指定审核部门主管"
+                    )
                 ),
             )
         if not await _user_has_role(db, clean_mgr, "dms_manager"):
@@ -1990,6 +2272,7 @@ async def recode_document_as_new_copy(
         action_type="publish",
         manager_id=manager_id,
         controller_id=controller_id,
+        target_nas_path=check["target_nas_path"],
     )
     init_status = "pending_manager" if req_manager else "pending_controller"
     init_mgr_status = "pending" if req_manager else "skipped"
@@ -2299,6 +2582,54 @@ async def get_dms_overview(
         )
     ).mappings().one()
 
+    pending_summary_where = (
+        "status IN ('pending_manager', 'pending_controller')"
+        if viewer_is_admin
+        else "status IN ('pending_manager', 'pending_controller') "
+        "AND (applicant_id = :uid OR manager_id = :uid OR controller_id = :uid)"
+    )
+    pending_rows = (
+        await db.execute(
+            text(
+                f"""
+                SELECT id, req_no, title, status, applicant_name, manager_name, controller_name,
+                       created_at, manager_decided_at, dingtalk_notify_log, delegation_log
+                FROM dms_change_requests
+                WHERE {pending_summary_where}
+                ORDER BY created_at ASC
+                LIMIT 10
+                """
+            ),
+            {"uid": uid_str},
+        )
+    ).mappings().all()
+    pending_summary: list[dict[str, Any]] = []
+    for pr in pending_rows:
+        p_nlog = _parse_json_obj(pr.get("dingtalk_notify_log"), [])
+        p_dlog = _parse_json_obj(pr.get("delegation_log"), [])
+        wh, ov24, _, _, _ = _compute_pending_timing(
+            pr,
+            [x for x in p_nlog if isinstance(x, dict)] if isinstance(p_nlog, list) else [],
+            [x for x in p_dlog if isinstance(x, dict)] if isinstance(p_dlog, list) else [],
+        )
+        assignee = (
+            str(pr["manager_name"] or "未指定主管")
+            if str(pr["status"]) == "pending_manager"
+            else str(pr["controller_name"] or "未指定文控")
+        )
+        pending_summary.append(
+            {
+                "id": str(pr["id"]),
+                "req_no": str(pr["req_no"]),
+                "title": str(pr.get("title") or ""),
+                "status": str(pr["status"]),
+                "assignee_name": assignee,
+                "applicant_name": str(pr.get("applicant_name") or ""),
+                "waiting_hours": wh,
+                "is_overdue_24h": ov24,
+            }
+        )
+
     now = utc_now_naive()
     active_shares = int(
         (
@@ -2493,6 +2824,8 @@ async def get_dms_overview(
         "pending_controller_count": int(req_stats["pc"] or 0),
         "my_pending_manager_count": int(req_stats["my_pm"] or 0),
         "my_pending_controller_count": int(req_stats["my_pc"] or 0),
+        "pending_summary": pending_summary,
+        "overdue_reminder_hours": max(1, int(settings.DMS_OVERDUE_REMINDER_HOURS or 24)),
         "is_dms_controller": is_dms_controller,
         "is_dms_manager": is_dms_manager,
         "is_dms_admin": is_admin,
@@ -2510,6 +2843,7 @@ async def get_dms_overview(
         "coding_rules": await get_effective_coding_rules_catalog(db),
         "departments": departments,
         "governance": gov_settings,
+        "directory_routes": await list_directory_approval_routes(db),
         "controllers": controllers,
         "managers": managers,
         "reviewers": reviewers,
@@ -3529,12 +3863,18 @@ async def submit_transfer_request(
         mime_type = existing_doc["mime_type"] or mime_type
 
     gov = await get_governance_settings(db)
+    route_match_path = (
+        str(existing_doc["nas_path"])
+        if action_type == "obsolete" and existing_doc is not None
+        else check["target_nas_path"]
+    )
     req_manager, mgr_info, ctrl_info = await _validate_assignees_for_submit(
         db,
         gov=gov,
         action_type=action_type,
         manager_id=manager_id,
         controller_id=controller_id,
+        target_nas_path=route_match_path,
     )
     init_status = "pending_manager" if req_manager else "pending_controller"
     init_mgr_status = "pending" if req_manager else "skipped"
@@ -5037,3 +5377,293 @@ async def list_recent_audits(db: AsyncSession, *, limit: int = 50) -> list[dict[
         }
         for r in rows
     ]
+
+
+
+async def remind_pending_request(
+    db: AsyncSession,
+    *,
+    req_id: str,
+    actor: dict[str, Any],
+    base_url: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """发起人或管理员手动一键催办当前待审人（推送钉钉个人工作通知卡片并写入通知记录）。"""
+    row = (
+        await db.execute(text("SELECT * FROM dms_change_requests WHERE id = :id"), {"id": req_id})
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文控审批单不存在")
+
+    cur_status = str(row["status"])
+    if cur_status not in ("pending_manager", "pending_controller"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该工单已不在待审状态，无需催办",
+        )
+
+    actor_id = str(actor.get("id") or "")
+    actor_name = str(actor.get("name") or actor.get("username") or "管理员")
+    is_admin = _is_platform_admin(actor)
+    if not (is_admin or actor_id == str(row["applicant_id"])):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅发起人本人或平台管理员可发送催办通知",
+        )
+
+    if cur_status == "pending_manager":
+        target_uid = str(row["manager_id"] or "")
+        stage_label = "部门主管审批"
+    else:
+        target_uid = str(row["controller_id"] or "")
+        stage_label = "归口文控核验"
+
+    if not target_uid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"该工单尚未指定{stage_label}人，请先执行「明确转委派」指定处理人",
+        )
+
+    target_info = await _lookup_user_info(db, target_uid)
+    raw_notify = _parse_json_obj(row.get("dingtalk_notify_log"), [])
+    notify_log = [x for x in raw_notify if isinstance(x, dict)] if isinstance(raw_notify, list) else []
+    raw_deleg = _parse_json_obj(row.get("delegation_log"), [])
+    deleg_log = [x for x in raw_deleg if isinstance(x, dict)] if isinstance(raw_deleg, list) else []
+    wait_hours, _, rem_cnt, _, _ = _compute_pending_timing(row, notify_log, deleg_log)
+
+    now = utc_now_naive()
+    req_no = str(row["req_no"])
+    title = str(row["title"])
+    receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[target_info["dingtalk_userid"]] if target_info["dingtalk_userid"] else [],
+        title=f"[文控催办] 请尽快处理（已等待 {wait_hours:.1f} 小时）：{title}",
+        markdown_body=(
+            f"### 文控待审催办提醒（{stage_label}）\n"
+            f"- **单号**：{req_no}\n"
+            f"- **文档**：{title}\n"
+            f"- **发起人**：{row['applicant_name']}\n"
+            f"- **当前待审人**：{target_info['name']}\n"
+            f"- **已等待时长**：**{wait_hours:.1f} 小时**\n"
+            f"- **催办发起**：{actor_name}\n"
+        ),
+        action_title="立即前往平台审核",
+        action_url=_platform_action_url(base_url, req_no),
+    )
+    receipt_entry = {
+        **receipt,
+        "event_type": "manual_reminder",
+        "stage": stage_label,
+        "recipient_id": target_uid,
+        "recipient_name": target_info["name"],
+        "waiting_hours": wait_hours,
+        "triggered_by": actor_name,
+        "sent_at": now.isoformat(),
+    }
+    notify_log.append(receipt_entry)
+    await db.execute(
+        text(
+            """
+            UPDATE dms_change_requests
+            SET dingtalk_notify_log = CAST(:nlog AS jsonb),
+                updated_at = :now
+            WHERE id = :id
+            """
+        ),
+        {"id": req_id, "nlog": json.dumps(notify_log, ensure_ascii=False), "now": now},
+    )
+    await _write_audit(
+        db,
+        action="remind_approval",
+        summary=(
+            f"{actor_name} 催办工单 {req_no} 的{stage_label}人 {target_info['name']}"
+            f"（已等待 {wait_hours:.1f} 小时，钉钉状态={receipt.get('status')}）"
+        ),
+        actor=actor,
+        request_id=req_id,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return {
+        "req_id": req_id,
+        "req_no": req_no,
+        "recipient_name": target_info["name"] or target_uid,
+        "waiting_hours": wait_hours,
+        "reminder_count": rem_cnt + 1,
+        "receipt": receipt_entry,
+        "message": (
+            f"已向 {target_info['name']} 发送钉钉催办卡片（当前已等待 {wait_hours:.1f} 小时）"
+            if receipt.get("status") in ("sent", "mock_logged")
+            else f"已记录催办（{target_info['name']}），但钉钉未实际推送：{receipt.get('error') or receipt.get('status')}"
+        ),
+    }
+
+
+async def run_overdue_approval_reminders(
+    db: AsyncSession,
+    *,
+    hours_threshold: int | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """扫描所有超时未审工单（默认 >= 24 小时且距上次催办 >= 24 小时），自动再次推送钉钉个人工作通知卡片。"""
+    threshold = max(1, int(hours_threshold if hours_threshold is not None else settings.DMS_OVERDUE_REMINDER_HOURS))
+    max_reminders = max(1, int(settings.DMS_OVERDUE_MAX_REMINDERS or 7))
+    eff_base = (base_url or settings.PLATFORM_PUBLIC_URL or "http://127.0.0.1:18080").strip()
+    now = utc_now_naive()
+
+    rows = (
+        await db.execute(
+            text(
+                """
+                SELECT * FROM dms_change_requests
+                WHERE status IN ('pending_manager', 'pending_controller')
+                ORDER BY created_at ASC
+                LIMIT 200
+                """
+            )
+        )
+    ).mappings().all()
+
+    overdue_found = 0
+    reminded_count = 0
+    skipped_recent = 0
+    details: list[dict[str, Any]] = []
+
+    for row in rows:
+        raw_notify = _parse_json_obj(row.get("dingtalk_notify_log"), [])
+        notify_log = [x for x in raw_notify if isinstance(x, dict)] if isinstance(raw_notify, list) else []
+        raw_deleg = _parse_json_obj(row.get("delegation_log"), [])
+        deleg_log = [x for x in raw_deleg if isinstance(x, dict)] if isinstance(raw_deleg, list) else []
+        wait_hours, _, rem_cnt, _, last_rem_dt = _compute_pending_timing(row, notify_log, deleg_log)
+        if wait_hours < float(threshold):
+            continue
+
+        overdue_found += 1
+        if rem_cnt >= max_reminders:
+            skipped_recent += 1
+            continue
+        if last_rem_dt is not None:
+            since_last_hours = (now - last_rem_dt).total_seconds() / 3600.0
+            if since_last_hours < float(threshold):
+                skipped_recent += 1
+                continue
+
+        cur_status = str(row["status"])
+        if cur_status == "pending_manager":
+            target_uid = str(row.get("manager_id") or "")
+            stage_label = "部门主管审批"
+        else:
+            target_uid = str(row.get("controller_id") or "")
+            stage_label = "归口文控核验"
+
+        if not target_uid:
+            continue
+
+        target_info = await _lookup_user_info(db, target_uid)
+        req_id = str(row["id"])
+        req_no = str(row["req_no"])
+        title = str(row["title"])
+        receipt = await send_dingtalk_work_card(
+            dingtalk_userids=[target_info["dingtalk_userid"]] if target_info["dingtalk_userid"] else [],
+            title=f"[文控超时 {int(wait_hours)}h 再次提醒] 请审核：{title}",
+            markdown_body=(
+                f"### 文控审批超时自动提醒（已超 {threshold} 小时未处理）\n"
+                f"- **单号**：{req_no}\n"
+                f"- **文档**：{title}\n"
+                f"- **发起人**：{row['applicant_name']}\n"
+                f"- **当前待审环节**：{stage_label}（{target_info['name']}）\n"
+                f"- **已等待时长**：**{wait_hours:.1f} 小时**（第 {rem_cnt + 1} 次催办）\n"
+                f"- 请及时登录平台完成核验通过、退回或转委派。\n"
+            ),
+            action_title="立即前往平台审核",
+            action_url=_platform_action_url(eff_base, req_no),
+        )
+        receipt_entry = {
+            **receipt,
+            "event_type": "overdue_reminder",
+            "stage": stage_label,
+            "recipient_id": target_uid,
+            "recipient_name": target_info["name"],
+            "waiting_hours": wait_hours,
+            "reminder_seq": rem_cnt + 1,
+            "sent_at": now.isoformat(),
+        }
+        notify_log.append(receipt_entry)
+        await db.execute(
+            text(
+                """
+                UPDATE dms_change_requests
+                SET dingtalk_notify_log = CAST(:nlog AS jsonb),
+                    updated_at = :now
+                WHERE id = :id
+                """
+            ),
+            {"id": req_id, "nlog": json.dumps(notify_log, ensure_ascii=False), "now": now},
+        )
+        reminded_count += 1
+        details.append(
+            {
+                "req_no": req_no,
+                "title": title,
+                "recipient_name": target_info["name"],
+                "waiting_hours": wait_hours,
+                "notify_status": receipt.get("status"),
+            }
+        )
+
+    if reminded_count > 0:
+        await db.commit()
+    return {
+        "threshold_hours": threshold,
+        "scanned_pending": len(rows),
+        "overdue_found": overdue_found,
+        "reminded_count": reminded_count,
+        "skipped_recent": skipped_recent,
+        "details": details,
+    }
+
+
+async def _dms_overdue_reminder_loop() -> None:
+    """后台定时巡检循环：每 30 分钟检查一次超 24 小时未审核工单并自动再次推送钉钉通知。"""
+    from app.db.database import MainSessionLocal
+
+    interval_sec = max(60, int(settings.DMS_OVERDUE_SCAN_INTERVAL_MINUTES or 30) * 60)
+    # 启动后稍等 45 秒待数据库和连接池就绪再做首次巡检
+    await asyncio.sleep(45)
+    while True:
+        try:
+            async with MainSessionLocal() as db:
+                res = await run_overdue_approval_reminders(db)
+                if res["reminded_count"] > 0:
+                    logger.info(
+                        "文控超时 24h 自动催办完成：扫描待审 %s 条，超时 %s 条，本次发出提醒 %s 条",
+                        res["scanned_pending"],
+                        res["overdue_found"],
+                        res["reminded_count"],
+                    )
+        except asyncio.CancelledError:
+            raise
+        except (SQLAlchemyError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("文控超时 24h 自动催办巡检异常（将在下个周期重试）: %s", exc)
+        await asyncio.sleep(interval_sec)
+
+
+def start_dms_overdue_reminder_scheduler() -> asyncio.Task[None] | None:
+    if not settings.DMS_OVERDUE_REMINDER_ENABLED:
+        logger.info("文控 24h 超时自动催办调度已关闭（DMS_OVERDUE_REMINDER_ENABLED=false）")
+        return None
+    logger.info(
+        "启动文控超时自动催办调度：阈值=%sh，巡检间隔=%s分钟",
+        settings.DMS_OVERDUE_REMINDER_HOURS,
+        settings.DMS_OVERDUE_SCAN_INTERVAL_MINUTES,
+    )
+    return asyncio.create_task(_dms_overdue_reminder_loop(), name="dms-overdue-reminder")
+
+
+async def stop_dms_overdue_reminder_scheduler(task: asyncio.Task[None] | None) -> None:
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass

@@ -162,6 +162,11 @@ class Settings(BaseSettings):
     # 可选：工程原图（DWG/SLDDRW）自动转 PDF 发布版的内网渲染服务挂钩（留空则走手动移交 PDF 兜底）
     DMS_CAD_TO_PDF_HOOK_URL: str = ""
     DMS_CAD_TO_PDF_HOOK_TOKEN: str = ""
+    # 文控审批超时自动再次通知（默认 24 小时未审再次推送钉钉个人工作通知卡片）
+    DMS_OVERDUE_REMINDER_ENABLED: bool = True
+    DMS_OVERDUE_REMINDER_HOURS: int = 24
+    DMS_OVERDUE_SCAN_INTERVAL_MINUTES: int = 30
+    DMS_OVERDUE_MAX_REMINDERS: int = 7
     PLATFORM_PUBLIC_URL: str = ""  # 钉钉审批工作通知卡片跳转链接前缀（留空时自动取请求域名）
 
     @property
