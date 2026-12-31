@@ -77,12 +77,14 @@ export interface DmsZoneCategoriesResponse {
   readonly synced_at: string | null;
 }
 
+export type DmsYearFormat = "YYYYMM" | "YYMM" | "YYYY" | "YY";
+
 export interface DmsCodingRuleItem {
   readonly root_zone: DmsRootZone;
   readonly label: string;
   readonly prefix: string;
   readonly include_year: boolean;
-  readonly year_format: "YYYY" | "YY";
+  readonly year_format: DmsYearFormat;
   readonly seq_digits: number;
   readonly formula: string;
   readonly example: string;
@@ -94,7 +96,7 @@ export interface DmsCodingRuleUpdateItem {
   readonly root_zone: DmsRootZone;
   readonly prefix: string;
   readonly include_year: boolean;
-  readonly year_format: "YYYY" | "YY";
+  readonly year_format: DmsYearFormat;
   readonly seq_digits: number;
   readonly description?: string;
   readonly code_map: Readonly<Record<string, string>>;

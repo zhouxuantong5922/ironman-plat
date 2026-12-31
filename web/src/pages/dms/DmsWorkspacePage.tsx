@@ -3000,6 +3000,7 @@ export default function DmsWorkspacePage() {
       <DmsGovernanceModal
         open={governanceOpen}
         initialTab={governanceTab}
+        zones={ov?.zones ?? []}
         onClose={() => setGovernanceOpen(false)}
         onSaved={(msg) => {
           setBanner({ tone: "success", text: msg });

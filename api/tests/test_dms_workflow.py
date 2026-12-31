@@ -1695,6 +1695,29 @@ async def test_dms_zone_categories_swr_cache_and_newly_added_merge() -> None:
             assert gen.status_code == 200
             doc_code = gen.json()["items"][0]["doc_code"]
             assert "-PXZL-" in doc_code
+
+            # 5. 全生态联动验证：编码规范目录自动包含新目录、移交前目录校验自动放行（不再报目标目录缺失）
+            rules_resp = await ac.get("/api/dms/coding-rules")
+            assert rules_resp.status_code == 200
+            pub_rule = next(r for r in rules_resp.json() if r["root_zone"] == "PUB_公司制度与公共区")
+            assert pub_rule["code_map"].get("培训资料文档与视频") == "PXZL"
+
+            val_resp = await ac.post(
+                "/api/dms/validate-transfer",
+                json={
+                    "action_type": "publish",
+                    "title": "群晖NAS受控文控中心_实操培训视频",
+                    "doc_code": doc_code,
+                    "root_zone": "PUB_公司制度与公共区",
+                    "category": "培训资料文档与视频",
+                    "original_file_name": "群晖NAS受控文控中心_实操培训视频.mp4",
+                },
+            )
+            assert val_resp.status_code == 200
+            val_data = val_resp.json()
+            assert val_data["folder_valid"] is True
+            assert val_data["folder_issues"] == []
+            assert "/PUB_公司制度与公共区/培训资料文档与视频/" in val_data["target_nas_path"]
     finally:
         dms_service._ZONE_CATEGORIES_CACHE.clear()
         app.dependency_overrides.pop(get_current_user, None)

@@ -28,6 +28,8 @@ import {
   type DmsCompletenessRuleItem,
   type DmsDirectoryApprovalRouteItem,
   type DmsRootZone,
+  type DmsYearFormat,
+  type DmsZoneCatalogItem,
   fetchDmsCodingRules,
   fetchDmsCompletenessRules,
   fetchDmsDirectoryRoutes,
@@ -53,10 +55,17 @@ interface CodingRuleDraft {
   readonly label: string;
   readonly prefix: string;
   readonly include_year: boolean;
-  readonly year_format: "YYYY" | "YY";
+  readonly year_format: DmsYearFormat;
   readonly seq_digits: number;
   readonly description: string;
   readonly entries: readonly { readonly id: string; readonly name: string; readonly code: string }[];
+}
+
+function normalizeYearFormat(raw: string | undefined): DmsYearFormat {
+  if (raw === "YYYYMM" || raw === "YYMM" || raw === "YYYY" || raw === "YY") {
+    return raw;
+  }
+  return "YYYYMM";
 }
 
 function toCodingDrafts(items: readonly DmsCodingRuleItem[]): readonly CodingRuleDraft[] {
@@ -65,7 +74,7 @@ function toCodingDrafts(items: readonly DmsCodingRuleItem[]): readonly CodingRul
     label: r.label,
     prefix: r.prefix ?? "",
     include_year: Boolean(r.include_year),
-    year_format: r.year_format === "YY" ? "YY" : "YYYY",
+    year_format: normalizeYearFormat(r.year_format),
     seq_digits: r.seq_digits || 3,
     description: r.description || "",
     entries: Object.entries(r.code_map || {}).map(([name, code], idx) => ({
@@ -77,8 +86,17 @@ function toCodingDrafts(items: readonly DmsCodingRuleItem[]): readonly CodingRul
 }
 
 function previewCodingRule(draft: CodingRuleDraft): { formula: string; example: string } {
-  const nowYear = String(new Date().getFullYear());
-  const yVal = draft.year_format === "YY" ? nowYear.slice(-2) : nowYear;
+  const now = new Date();
+  const nowYear = String(now.getFullYear());
+  const nowMonth = String(now.getMonth() + 1).padStart(2, "0");
+  const yVal =
+    draft.year_format === "YYYYMM"
+      ? `${nowYear}${nowMonth}`
+      : draft.year_format === "YYMM"
+        ? `${nowYear.slice(-2)}${nowMonth}`
+        : draft.year_format === "YY"
+          ? nowYear.slice(-2)
+          : nowYear;
   const seqMask = "N".repeat(Math.max(2, Math.min(5, draft.seq_digits || 3)));
   const seqSample = "1".padStart(Math.max(2, Math.min(5, draft.seq_digits || 3)), "0");
   const typePlaceholder =
@@ -149,6 +167,7 @@ const BROWSE_ZONE_OPTIONS: readonly { readonly value: DmsRootZone; readonly labe
 interface DmsGovernanceModalProps {
   readonly open: boolean;
   readonly initialTab?: "roles" | "switches" | "dir_routes" | "completeness" | "coding";
+  readonly zones?: readonly DmsZoneCatalogItem[];
   readonly onClose: () => void;
   readonly onSaved: (message: string) => void;
 }
@@ -156,6 +175,7 @@ interface DmsGovernanceModalProps {
 export function DmsGovernanceModal({
   open,
   initialTab = "roles",
+  zones = [],
   onClose,
   onSaved,
 }: DmsGovernanceModalProps) {
@@ -266,6 +286,45 @@ export function DmsGovernanceModal({
       membersQuery.data.items.filter((i) => i.is_manager).map((i) => i.id),
     );
   }, [membersQuery.data]);
+
+  const dynamicNasDirSuggestions = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (p: string) => {
+      const clean = p.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    for (const z of zones) {
+      const root = "/" + (z.nas_root || z.key).replace(/^\/+|\/+$/g, "");
+      pushUnique(root);
+      for (const c of z.categories || []) {
+        const cn = String(c || "").trim();
+        if (cn) pushUnique(`${root}/${cn}`);
+      }
+    }
+    for (const p of PRESET_NAS_DIRECTORY_SUGGESTIONS) {
+      pushUnique(p);
+    }
+    return out;
+  }, [zones]);
+
+  const dynamicBusinessLines = useMemo(() => {
+    const projCats =
+      zones.find((z) => z.key === "PROJ_项目交付主库")?.categories ?? [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const b of [...projCats, ...DMS_BUSINESS_LINES]) {
+      const s = String(b || "").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    }
+    return out;
+  }, [zones]);
 
   const members = membersQuery.data?.items ?? [];
   const filteredMembers = useMemo(() => {
@@ -865,7 +924,7 @@ export function DmsGovernanceModal({
                             }
                           >
                             <option value="ALL">全部业务线通用</option>
-                            {DMS_BUSINESS_LINES.map((b) => (
+                            {dynamicBusinessLines.map((b) => (
                               <option key={b} value={b}>
                                 {b}
                               </option>
@@ -1085,7 +1144,7 @@ export function DmsGovernanceModal({
                 )}
 
                 <datalist id="dms-nas-dir-presets">
-                  {PRESET_NAS_DIRECTORY_SUGGESTIONS.map((p) => (
+                  {dynamicNasDirSuggestions.map((p) => (
                     <option key={p} value={p} />
                   ))}
                 </datalist>
@@ -1379,7 +1438,7 @@ export function DmsGovernanceModal({
 
                       <div className="space-y-1">
                         <span className="block text-[11px] font-semibold">
-                          第 3 级 · 年份段开关与格式
+                          第 3 级 · 年月 / 年份段开关与格式
                         </span>
                         <div className="flex items-center gap-2 pt-0.5">
                           <Switch
@@ -1394,17 +1453,18 @@ export function DmsGovernanceModal({
                             value={activeDraft.year_format}
                             onChange={(e) =>
                               updateActiveDraft({
-                                year_format:
-                                  e.target.value === "YY" ? "YY" : "YYYY",
+                                year_format: normalizeYearFormat(e.target.value),
                               })
                             }
                           >
-                            <option value="YYYY">4 位年份（如 2026）</option>
-                            <option value="YY">2 位短年（如 26，更精简）</option>
+                            <option value="YYYYMM">年月 YYYYMM（如 202612，推荐）</option>
+                            <option value="YYMM">短年月 YYMM（如 2612，精简）</option>
+                            <option value="YYYY">仅 4 位年份 YYYY（如 2026）</option>
+                            <option value="YY">仅 2 位短年 YY（如 26）</option>
                           </select>
                         </div>
                         <span className="block text-[10px] text-muted-foreground">
-                          关闭年份可进一步缩短编码总长度
+                          默认按「年份+月份+流水号」递增，也可按需切换或关闭
                         </span>
                       </div>
 

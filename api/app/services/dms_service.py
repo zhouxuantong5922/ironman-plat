@@ -176,6 +176,25 @@ def _sanitize_code_token(raw: str | None, *, fallback: str = "", max_len: int = 
     return cleaned[:max_len].strip("-") or fallback
 
 
+_VALID_YEAR_FORMATS = ("YYYYMM", "YYMM", "YYYY", "YY")
+
+
+def _normalize_year_format(raw: Any, fallback: str = "YYYYMM") -> str:
+    val = str(raw or "").strip().upper()
+    return val if val in _VALID_YEAR_FORMATS else fallback
+
+
+def _format_date_token(dt_cn: datetime, year_format: str) -> str:
+    yf = _normalize_year_format(year_format, "YYYYMM")
+    if yf == "YYYYMM":
+        return dt_cn.strftime("%Y%m")
+    if yf == "YYMM":
+        return dt_cn.strftime("%y%m")
+    if yf == "YY":
+        return dt_cn.strftime("%y")
+    return dt_cn.strftime("%Y")
+
+
 def _default_coding_rule_specs() -> list[dict[str, Any]]:
     return [
         {
@@ -183,11 +202,11 @@ def _default_coding_rule_specs() -> list[dict[str, Any]]:
             "label": "公司制度与公共区",
             "prefix": "TR-PUB",
             "include_year": True,
-            "year_format": "YYYY",
+            "year_format": "YYYYMM",
             "seq_digits": 3,
             "type_placeholder": "{分类码}",
             "sample_type": "ZD",
-            "description": "企业/区前缀 - 分类码 - 年份(可选) - 顺序号；支持管理员自定义修改编码类型与逐级结构",
+            "description": "企业/区前缀 - 分类码 - 年月(YYYYMM，可调) - 顺序号；支持管理员自定义修改编码类型与逐级结构",
             "code_map": dict(PUB_CATEGORY_CODES),
         },
         {
@@ -195,11 +214,11 @@ def _default_coding_rule_specs() -> list[dict[str, Any]]:
             "label": "部门受控区",
             "prefix": "TR-DEPT",
             "include_year": True,
-            "year_format": "YYYY",
+            "year_format": "YYYYMM",
             "seq_digits": 3,
             "type_placeholder": "{部门码}",
             "sample_type": "FIN",
-            "description": "企业/区前缀 - 部门码 - 年份(可选) - 顺序号；支持管理员自定义修改部门编码类型与逐级结构",
+            "description": "企业/区前缀 - 部门码 - 年月(YYYYMM，可调) - 顺序号；支持管理员自定义修改部门编码类型与逐级结构",
             "code_map": dict(DEPT_SHORT_CODES),
         },
         {
@@ -207,11 +226,11 @@ def _default_coding_rule_specs() -> list[dict[str, Any]]:
             "label": "项目交付主库",
             "prefix": "",
             "include_year": False,
-            "year_format": "YYYY",
+            "year_format": "YYYYMM",
             "seq_digits": 3,
             "type_placeholder": "{子目录码}",
             "sample_type": "PDF",
-            "description": "ERP项目编号 - 分区类型码(PDF发布图/CAD工程原图/BOM清单/CON商务/QA质检) - 顺序号；支持自定义类型码与可选年份",
+            "description": "ERP项目编号 - 分区类型码(PDF发布图/CAD工程原图/BOM清单/CON商务/QA质检) - 顺序号；支持自定义类型码与可选年月段",
             "code_map": dict(PROJ_SUBDIR_CODES),
         },
         {
@@ -219,11 +238,11 @@ def _default_coding_rule_specs() -> list[dict[str, Any]]:
             "label": "研发标准件与通用库",
             "prefix": "TR-LIB",
             "include_year": False,
-            "year_format": "YYYY",
+            "year_format": "YYYYMM",
             "seq_digits": 3,
             "type_placeholder": "{分类码}",
             "sample_type": "TPL",
-            "description": "企业/区前缀 - 库分类码(TBX/STD/TPL等) - 顺序号；支持自定义分类编码类型",
+            "description": "企业/区前缀 - 库分类码(TBX/STD/TPL等) - 顺序号；支持自定义分类编码类型与可选年月段",
             "code_map": dict(LIB_CATEGORY_CODES),
         },
         {
@@ -231,11 +250,11 @@ def _default_coding_rule_specs() -> list[dict[str, Any]]:
             "label": "摩世勒独立区",
             "prefix": "MSL",
             "include_year": True,
-            "year_format": "YYYY",
+            "year_format": "YYYYMM",
             "seq_digits": 3,
             "type_placeholder": "{部门码}",
             "sample_type": "EXP",
-            "description": "子公司前缀 - 部门码 - 年份(可选) - 顺序号；支持自定义子公司前缀与部门编码",
+            "description": "子公司前缀 - 部门码 - 年月(YYYYMM，可调) - 顺序号；支持自定义子公司前缀与部门编码",
             "code_map": {k: DEPT_SHORT_CODES[k] for k in SUB_DEPTS if k in DEPT_SHORT_CODES},
         },
         {
@@ -243,11 +262,11 @@ def _default_coding_rule_specs() -> list[dict[str, Any]]:
             "label": "AI 知识语料库",
             "prefix": "TR-AI",
             "include_year": True,
-            "year_format": "YYYY",
+            "year_format": "YYYYMM",
             "seq_digits": 3,
             "type_placeholder": "{分类码}",
             "sample_type": "BID",
-            "description": "企业/区前缀 - AI语料分类码(STD/BID/SOP/FAQ等) - 年份(可选) - 顺序号；支持自定义语料分类码",
+            "description": "企业/区前缀 - AI语料分类码(STD/BID/SOP/FAQ等) - 年月(YYYYMM，可调) - 顺序号；支持自定义语料分类码",
             "code_map": dict(AI_CATEGORY_CODES),
         },
     ]
@@ -267,8 +286,7 @@ def _compose_coding_rule_item(
         else spec["prefix"]
     )
     include_year = bool(ov["include_year"]) if "include_year" in ov else bool(spec["include_year"])
-    raw_yf = str(ov.get("year_format") or spec["year_format"]).upper()
-    year_format = "YY" if raw_yf == "YY" else "YYYY"
+    year_format = _normalize_year_format(ov.get("year_format"), spec["year_format"])
     raw_digits = ov.get("seq_digits", spec["seq_digits"])
     try:
         seq_digits = max(2, min(5, int(raw_digits)))
@@ -285,7 +303,7 @@ def _compose_coding_rule_item(
     if not code_map:
         code_map = dict(spec["code_map"])
 
-    year_val = now_cn.strftime("%y" if year_format == "YY" else "%Y")
+    year_val = _format_date_token(now_cn, year_format)
     seq_placeholder = "N" * seq_digits
     seq_sample = "1".zfill(seq_digits)
     sample_type = next(iter(code_map.values()), spec["sample_type"])
@@ -350,7 +368,24 @@ async def get_effective_coding_rules_catalog(db: AsyncSession) -> list[dict[str,
                     overrides = raw
     except (SQLAlchemyError, ValueError, TypeError) as exc:
         logger.warning("读取 dms_governance_settings.coding_rules 失败，降级使用内置编码规范: %s", exc)
-    return get_coding_rules_catalog(overrides)
+    # 自动把 SWR 缓存同步到的群晖新增二级目录合并进编码类型映射表（自动推导拼音码），保证命名规范/治理配置/移交向导全生态同步
+    catalog = get_coding_rules_catalog(overrides)
+    for rule in catalog:
+        rz = rule["root_zone"]
+        if rz == "PROJ_项目交付主库":
+            # 项目主库的编码类型对应项目内 5 大子目录（PDF/CAD/BOM/CON/QA），而非顶层业务线
+            continue
+        cached_entry = _ZONE_CATEGORIES_CACHE.get(rz)
+        if not cached_entry:
+            continue
+        cmap = dict(rule.get("code_map") or {})
+        fallback_tok = next(iter(cmap.values()), "DOC")
+        for folder_name in cached_entry.get("categories") or []:
+            fn = str(folder_name or "").strip()
+            if fn and fn not in cmap:
+                cmap[fn] = _derive_category_code(fn, cmap, fallback_tok)
+        rule["code_map"] = cmap
+    return catalog
 
 
 async def update_coding_rules(
@@ -411,8 +446,7 @@ async def update_coding_rules(
                 status_code=400,
                 detail=f"{rz} 至少需要保留 1 个编码类型映射",
             )
-        raw_yf = str(item.get("year_format") or "YYYY").upper()
-        year_format = "YY" if raw_yf == "YY" else "YYYY"
+        year_format = _normalize_year_format(item.get("year_format"), "YYYYMM")
         seq_digits = max(2, min(5, int(item.get("seq_digits", 3))))
         existing[rz] = {
             "prefix": clean_prefix,
@@ -765,7 +799,8 @@ def _build_code_prefix_and_segments(
     rules_by_zone = {r["root_zone"]: r for r in catalog}
     rule = rules_by_zone.get(root_zone) or rules_by_zone["PUB_公司制度与公共区"]
     code_map: dict[str, str] = rule.get("code_map") or {}
-    year_str = now_cn.strftime("%y" if rule.get("year_format") == "YY" else "%Y")
+    eff_yf = _normalize_year_format(rule.get("year_format"), "YYYYMM")
+    year_str = _format_date_token(now_cn, eff_yf)
     include_year = bool(rule.get("include_year", True))
     zone_prefix = str(rule.get("prefix") or "").strip()
     eff_cat = (category or project_subdir or "").strip()
@@ -817,7 +852,8 @@ def _build_code_prefix_and_segments(
         segs.append({"key": "cat", "label": "编码类型(语料码)", "value": a_code, "editable": True})
 
     if include_year:
-        segs.append({"key": "year", "label": "年份", "value": year_str, "editable": True})
+        date_label = "年月" if eff_yf in ("YYYYMM", "YYMM") else "年份"
+        segs.append({"key": "year", "label": date_label, "value": year_str, "editable": True})
 
     prefix = "-".join(s["value"] for s in segs if s.get("value"))
     return prefix, segs, rule
@@ -1022,30 +1058,26 @@ def validate_transfer_and_build_paths(
 
     if action_type == "to_ai":
         root_zone = "AI_知识语料库"
-        if not ai_category or ai_category not in AI_CATEGORIES:
-            folder_issues.append(f"请明确选择 AI 知识语料库目标分类（{' / '.join(AI_CATEGORIES)}）")
+        if not (ai_category and ai_category.strip()) or ".." in ai_category or "/" in ai_category or "\\" in ai_category:
+            folder_issues.append("请明确选择合法的 AI 知识语料库目标分类目录")
     elif root_zone == "PROJ_项目交付主库":
         if not (project_code and project_code.strip()):
             folder_issues.append("目标为「项目交付主库」时必须明确项目编号（如 IMA202601）")
         if not (project_subdir and project_subdir in STANDARD_PROJECT_SUBDIRS):
             folder_issues.append("请明确选择项目下 5 大标准子目录之一")
     elif root_zone == "PUB_公司制度与公共区":
-        if not eff_cat or eff_cat not in PUB_CATEGORIES:
-            folder_issues.append(
-                f"目标为「公司制度与公共区」时必须明确二级标准分类（{' / '.join(PUB_CATEGORIES)}）"
-            )
+        if not eff_cat or ".." in eff_cat or "/" in eff_cat or "\\" in eff_cat:
+            folder_issues.append("目标为「公司制度与公共区」时必须明确合法的二级分类目录")
     elif root_zone == "DEPT_部门受控区":
-        if not (dept_name and dept_name.strip()):
-            folder_issues.append("目标为「部门受控区」时必须明确归口部门文件夹（铁人 12 个一级部门）")
+        if not (dept_name and dept_name.strip()) or ".." in dept_name or "/" in dept_name or "\\" in dept_name:
+            folder_issues.append("目标为「部门受控区」时必须明确合法的归口部门文件夹")
     elif root_zone == "LIB_研发标准件与通用库":
-        if not eff_cat or eff_cat not in LIB_CATEGORIES:
-            folder_issues.append(
-                f"目标为「研发标准件与通用库」时必须明确标准分类（{' / '.join(LIB_CATEGORIES)}）"
-            )
-    elif root_zone == "SUB_摩世勒独立区" and not (dept_name and dept_name.strip() in SUB_DEPTS):
-        folder_issues.append(
-            f"目标为「摩世勒独立区」时必须明确子公司归口部门（{' / '.join(SUB_DEPTS)}）"
-        )
+        if not eff_cat or ".." in eff_cat or "/" in eff_cat or "\\" in eff_cat:
+            folder_issues.append("目标为「研发标准件与通用库」时必须明确合法的二级分类目录")
+    elif root_zone == "SUB_摩世勒独立区" and (
+        not (dept_name and dept_name.strip()) or ".." in dept_name or "/" in dept_name or "\\" in dept_name
+    ):
+        folder_issues.append("目标为「摩世勒独立区」时必须明确合法的子公司归口部门目录")
 
     # 源图防误放校验：工程原图（.DWG/.DXF/.SLDPRT/.SLDASM/.SLDDRW）允许经评审移交至「工程源图_CAD与SW」或标准件库，
     # 但严禁错放入「正式发布图纸_PDF」、公司公共区或 AI 语料库

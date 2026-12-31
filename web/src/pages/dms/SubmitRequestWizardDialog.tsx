@@ -2426,7 +2426,7 @@ export function SubmitRequestWizardDialog({
                       </div>
                       <Input
                         className="h-8 font-mono text-xs font-semibold"
-                        placeholder="如：TR-AI-BID-2026-001"
+                        placeholder="如：TR-AI-BID-202612-001"
                         value={singleDocCode}
                         onChange={(e) => setSingleDocCode(e.target.value.toUpperCase())}
                       />
@@ -2706,7 +2706,7 @@ export function SubmitRequestWizardDialog({
                             </span>
                             <Input
                               className="h-8 font-mono text-xs font-semibold"
-                              placeholder="如：TR-PUB-ZD-2026-001"
+                              placeholder="如：TR-PUB-ZD-202612-001"
                               value={row.docCode}
                               onChange={(e) =>
                                 updateRowField(idx, {

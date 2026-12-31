@@ -77,7 +77,7 @@ class DmsCodingRuleItem(BaseModel):
     label: str
     prefix: str = ""
     include_year: bool = True
-    year_format: Literal["YYYY", "YY"] = "YYYY"
+    year_format: Literal["YYYYMM", "YYMM", "YYYY", "YY"] = "YYYYMM"
     seq_digits: int = Field(default=3, ge=2, le=5)
     formula: str
     example: str
@@ -89,7 +89,7 @@ class DmsCodingRuleUpdateItem(BaseModel):
     root_zone: DmsRootZone
     prefix: str = Field(default="", max_length=24)
     include_year: bool = True
-    year_format: Literal["YYYY", "YY"] = "YYYY"
+    year_format: Literal["YYYYMM", "YYMM", "YYYY", "YY"] = "YYYYMM"
     seq_digits: int = Field(default=3, ge=2, le=5)
     description: str | None = Field(default=None, max_length=400)
     code_map: dict[str, str] = Field(default_factory=dict)
