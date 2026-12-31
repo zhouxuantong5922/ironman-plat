@@ -592,7 +592,6 @@ export default function DmsWorkspacePage() {
               setSelectedCategory("");
               setSearchText("");
               setDocPage(1);
-              setShowGuide(false);
               setSearchParams({}, { replace: true });
               scrollToWorkspace();
             },
@@ -606,7 +605,6 @@ export default function DmsWorkspacePage() {
             onClick: () => {
               setReqFilter("pending_manager");
               setReqPage(1);
-              setShowGuide(false);
               setSearchParams({ tab: "approvals" }, { replace: true });
               scrollToWorkspace();
             },
@@ -620,7 +618,6 @@ export default function DmsWorkspacePage() {
             onClick: () => {
               setReqFilter("pending_controller");
               setReqPage(1);
-              setShowGuide(false);
               setSearchParams({ tab: "approvals" }, { replace: true });
               scrollToWorkspace();
             },
@@ -632,7 +629,6 @@ export default function DmsWorkspacePage() {
             hint: "看冷库追溯",
             active: currentTab === "archive",
             onClick: () => {
-              setShowGuide(false);
               setSearchParams({ tab: "archive" }, { replace: true });
               scrollToWorkspace();
             },
@@ -763,8 +759,7 @@ export default function DmsWorkspacePage() {
                 setReqPage(1);
               }
             }
-            // 点击流程指引跳转到下方工作台时，自动收起大面积流程图卡片并滚动定位，避免中间菜单过多挡住审核列表
-            setShowGuide(false);
+            // 保持流程图常驻不隐藏（避免用户找不到），通过平滑滚动与高亮外框引导聚焦到目标工作台
             setSearchParams(t === "formal" ? {} : { tab: t }, { replace: true });
             scrollToWorkspace();
           }}
@@ -894,73 +889,88 @@ export default function DmsWorkspacePage() {
           </TabsTrigger>
         </TabsList>
 
-        {/* Tab 1: 找正式文件（全域 6 大受控区导航：公司公共 / 部门受控 / 项目交付 / 标准件库 / 摩世勒 / AI） */}
-        <TabsContent value="formal" className="space-y-3">
-          {/* 6 大受控区全域导航卡片 */}
+        {/* Tab 1: 找正式文件（全域 6 大受控区导航：窄版紧凑框，去群晖链接紧跟在名称右侧） */}
+        <TabsContent value="formal" className="space-y-2">
+          {/* 6 大受控区全域导航窄版卡片 */}
           {(ov?.zones ?? []).length > 0 && (
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
               {(ov?.zones ?? []).map((z) => {
                 const picked = selectedZone === z.key;
+                const togglePickZone = () => {
+                  setSelectedZone(picked ? "" : z.key);
+                  setSelectedCategory("");
+                  setDocPage(1);
+                };
                 return (
                   <div
                     key={z.key}
-                    className={`flex flex-col justify-between gap-2 rounded-xl border p-3 text-xs transition ${
+                    className={`flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
                       picked
-                        ? "border-primary bg-primary/5 shadow-xs"
+                        ? "border-primary bg-primary/5 shadow-2xs"
                         : "bg-background hover:border-primary/40"
                     }`}
                   >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={togglePickZone}
+                          className="truncate text-left font-semibold text-foreground hover:text-primary"
+                          title={`点击筛选「${z.label}」文档`}
+                        >
+                          {z.label}
+                        </button>
+                        <a
+                          href={z.synology_open_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                          title={`直达群晖目录：${z.nas_root}`}
+                        >
+                          <span aria-hidden="true">→</span>
+                          <span>去群晖打开目录</span>
+                        </a>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={togglePickZone}
+                          title={`查看该区 ${z.doc_count} 份正式文档`}
+                        >
+                          <Badge
+                            variant={picked ? "default" : "secondary"}
+                            className="h-5 px-1.5 font-mono text-[10px]"
+                          >
+                            {z.doc_count} 份
+                          </Badge>
+                        </button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="h-5 px-1.5 text-[10px]"
+                          onClick={() =>
+                            openWizard(
+                              z.key === "AI_知识语料库" ? "to_ai" : "publish",
+                              null,
+                              null,
+                              z.key,
+                            )
+                          }
+                          title={`向「${z.label}」发起移交`}
+                        >
+                          <FilePlus2 className="size-2.5" />
+                          移交
+                        </Button>
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedZone(picked ? "" : z.key);
-                        setSelectedCategory("");
-                      }}
-                      className="text-left"
+                      onClick={togglePickZone}
+                      className="truncate text-left text-[10px] text-muted-foreground hover:text-foreground"
+                      title={`${z.description}（${z.nas_root}）`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold">{z.label}</span>
-                        <Badge
-                          variant={picked ? "default" : "secondary"}
-                          className="font-mono text-[10px]"
-                        >
-                          {z.doc_count} 份
-                        </Badge>
-                      </div>
-                      <div className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
-                        {z.description}
-                      </div>
-                      <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
-                        {z.nas_root}
-                      </div>
+                      {z.description} · <span className="font-mono">{z.nas_root}</span>
                     </button>
-                    <div className="flex items-center justify-between gap-1.5 border-t pt-2">
-                      <a
-                        href={z.synology_open_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
-                      >
-                        <ExternalLink className="size-3" />
-                        去群晖打开目录
-                      </a>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="h-6 px-2 text-[11px]"
-                        onClick={() =>
-                          openWizard(
-                            z.key === "AI_知识语料库" ? "to_ai" : "publish",
-                            null,
-                            null,
-                            z.key,
-                          )
-                        }
-                      >
-                        <FilePlus2 className="size-3" />
-                        向此区移交
-                      </Button>
-                    </div>
                   </div>
                 );
               })}
