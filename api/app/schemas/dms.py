@@ -67,10 +67,28 @@ class DmsZoneBrowseResponse(BaseModel):
 class DmsCodingRuleItem(BaseModel):
     root_zone: str
     label: str
+    prefix: str = ""
+    include_year: bool = True
+    year_format: Literal["YYYY", "YY"] = "YYYY"
+    seq_digits: int = Field(default=3, ge=2, le=5)
     formula: str
     example: str
     description: str
     code_map: dict[str, str] = Field(default_factory=dict)
+
+
+class DmsCodingRuleUpdateItem(BaseModel):
+    root_zone: DmsRootZone
+    prefix: str = Field(default="", max_length=24)
+    include_year: bool = True
+    year_format: Literal["YYYY", "YY"] = "YYYY"
+    seq_digits: int = Field(default=3, ge=2, le=5)
+    description: str | None = Field(default=None, max_length=400)
+    code_map: dict[str, str] = Field(default_factory=dict)
+
+
+class DmsCodingRulesUpdateRequest(BaseModel):
+    rules: list[DmsCodingRuleUpdateItem] = Field(..., min_length=1, max_length=12)
 
 
 class DmsCodeSegment(BaseModel):
@@ -87,6 +105,8 @@ class DmsGenerateCodeRequest(BaseModel):
     project_subdir: str | None = None
     category: str | None = None
     ai_category: str | None = None
+    custom_type_code: str | None = Field(default=None, max_length=24)
+    custom_prefix: str | None = Field(default=None, max_length=48)
     count: int = Field(default=1, ge=1, le=50)
     exclude_codes: list[str] = Field(default_factory=list)
 

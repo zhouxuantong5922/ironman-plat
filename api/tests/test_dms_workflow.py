@@ -1151,3 +1151,143 @@ async def test_dms_cad_source_review_pdf_share_guard_and_project_completeness() 
             user_ids=[u["id"] for u in users.values()],
         )
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dms_custom_coding_rules_and_level_adjustments() -> None:
+    """集成测试：自定义编码类型与逐级规则配置、非管理员 403 鉴权、自定义类型码/逐级前缀重算流水号与恢复默认。"""
+    users = await _seed_test_users()
+    active_actor: dict[str, object] = dict(users["emp"])
+
+    def _override_user() -> dict[str, object]:
+        return dict(active_actor)
+
+    app.dependency_overrides[get_current_user] = _override_user
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # 1. 普通员工不可修改全局编码规则（403）
+            forb = await ac.put(
+                "/api/dms/governance/coding-rules",
+                json={
+                    "rules": [
+                        {
+                            "root_zone": "PROJ_项目交付主库",
+                            "prefix": "",
+                            "include_year": False,
+                            "year_format": "YYYY",
+                            "seq_digits": 3,
+                            "code_map": {"正式发布图纸_PDF": "DRAW"},
+                        }
+                    ]
+                },
+            )
+            assert forb.status_code == 403
+
+            # 2. 管理员修改编码类型与逐级结构（修改项目区类型码、关闭公共区年份并设 4 位流水号、新增自定义类型）
+            active_actor.clear()
+            active_actor.update(users["admin"])
+            upd = await ac.put(
+                "/api/dms/governance/coding-rules",
+                json={
+                    "rules": [
+                        {
+                            "root_zone": "PROJ_项目交付主库",
+                            "prefix": "TR",
+                            "include_year": True,
+                            "year_format": "YY",
+                            "seq_digits": 3,
+                            "code_map": {
+                                "正式发布图纸_PDF": "PUBPDF",
+                                "工程源图_CAD与SW": "SRC3D",
+                                "操作规程": "SOP",
+                            },
+                        },
+                        {
+                            "root_zone": "PUB_公司制度与公共区",
+                            "prefix": "IR-PUB",
+                            "include_year": False,
+                            "year_format": "YYYY",
+                            "seq_digits": 4,
+                            "code_map": {
+                                "公司制度": "SYS",
+                                "质量手册": "QM",
+                            },
+                        },
+                    ]
+                },
+            )
+            assert upd.status_code == 200
+            by_zone = {r["root_zone"]: r for r in upd.json()}
+            assert by_zone["PROJ_项目交付主库"]["prefix"] == "TR"
+            assert by_zone["PROJ_项目交付主库"]["year_format"] == "YY"
+            assert by_zone["PROJ_项目交付主库"]["code_map"]["正式发布图纸_PDF"] == "PUBPDF"
+            assert by_zone["PUB_公司制度与公共区"]["include_year"] is False
+            assert by_zone["PUB_公司制度与公共区"]["seq_digits"] == 4
+            assert by_zone["PUB_公司制度与公共区"]["formula"] == "IR-PUB-{分类码}-{NNNN}"
+
+            # 3. 按修改后的规则自动生成编码
+            gen_pub = await ac.post(
+                "/api/dms/generate-doc-code",
+                json={
+                    "root_zone": "PUB_公司制度与公共区",
+                    "category": "质量手册",
+                    "count": 2,
+                },
+            )
+            assert gen_pub.status_code == 200
+            pub_items = gen_pub.json()["items"]
+            assert pub_items[0]["doc_code"] == "IR-PUB-QM-0001"
+            assert pub_items[1]["doc_code"] == "IR-PUB-QM-0002"
+
+            # 4. 员工提交时支持临时覆盖编码类型（custom_type_code）与按逐级前缀重算流水号（custom_prefix）
+            active_actor.clear()
+            active_actor.update(users["emp"])
+            gen_custom_type = await ac.post(
+                "/api/dms/generate-doc-code",
+                json={
+                    "root_zone": "PUB_公司制度与公共区",
+                    "category": "公司制度",
+                    "custom_type_code": "SOP",
+                    "count": 1,
+                },
+            )
+            assert gen_custom_type.status_code == 200
+            assert gen_custom_type.json()["items"][0]["doc_code"] == "IR-PUB-SOP-0001"
+
+            gen_custom_prefix = await ac.post(
+                "/api/dms/generate-doc-code",
+                json={
+                    "root_zone": "PROJ_项目交付主库",
+                    "project_code": "IMA202699",
+                    "custom_prefix": "IMA202699-ELEC-26",
+                    "count": 1,
+                },
+            )
+            assert gen_custom_prefix.status_code == 200
+            assert gen_custom_prefix.json()["items"][0]["doc_code"] == "IMA202699-ELEC-26-001"
+
+            # 5. 管理员一键恢复默认规则
+            active_actor.clear()
+            active_actor.update(users["admin"])
+            rst = await ac.post("/api/dms/governance/coding-rules/reset-defaults")
+            assert rst.status_code == 200
+            rst_by_zone = {r["root_zone"]: r for r in rst.json()}
+            assert rst_by_zone["PROJ_项目交付主库"]["prefix"] == ""
+            assert rst_by_zone["PROJ_项目交付主库"]["code_map"]["正式发布图纸_PDF"] == "PDF"
+            assert rst_by_zone["PUB_公司制度与公共区"]["prefix"] == "TR-PUB"
+            assert rst_by_zone["PUB_公司制度与公共区"]["include_year"] is True
+            assert rst_by_zone["PUB_公司制度与公共区"]["seq_digits"] == 3
+    finally:
+        # 确保无论断言成败都恢复默认编码规则，避免污染其它测试
+        active_actor.clear()
+        active_actor.update(users["admin"])
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac_cleanup:
+            await ac_cleanup.post("/api/dms/governance/coding-rules/reset-defaults")
+        app.dependency_overrides.pop(get_current_user, None)
+        await _cleanup_test_data(
+            doc_ids=[],
+            req_ids=[],
+            checkout_ids=[],
+            user_ids=[u["id"] for u in users.values()],
+        )
+        await main_engine.dispose()

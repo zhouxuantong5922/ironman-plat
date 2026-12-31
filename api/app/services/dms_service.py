@@ -23,6 +23,7 @@ from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -147,68 +148,357 @@ AI_CATEGORY_CODES: dict[str, str] = {
 }
 
 
-def get_coding_rules_catalog() -> list[dict[str, Any]]:
-    """返回全域 6 大受控区的标准文控编码规范（供界面直观指引与自动编排）。"""
-    year = (utc_now_naive() + timedelta(hours=8)).strftime("%Y")
+_CODE_TOKEN_CLEAN_RE = re.compile(r"[^A-Z0-9\-]+")
+
+
+def _sanitize_code_token(raw: str | None, *, fallback: str = "", max_len: int = 24) -> str:
+    if not raw or not raw.strip():
+        return fallback
+    cleaned = re.sub(r"[\s_]+", "-", raw.strip().upper())
+    cleaned = _CODE_TOKEN_CLEAN_RE.sub("", cleaned)
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len].strip("-") or fallback
+
+
+def _default_coding_rule_specs() -> list[dict[str, Any]]:
     return [
         {
             "root_zone": "PUB_公司制度与公共区",
             "label": "公司制度与公共区",
-            "formula": "TR-PUB-{分类码}-{YYYY}-{NNN}",
-            "example": f"TR-PUB-ZD-{year}-001",
-            "description": "企业前缀 TR - 公共区 PUB - 分类码(ZD制度/MB模板/SW软件) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "prefix": "TR-PUB",
+            "include_year": True,
+            "year_format": "YYYY",
+            "seq_digits": 3,
+            "type_placeholder": "{分类码}",
+            "sample_type": "ZD",
+            "description": "企业/区前缀 - 分类码 - 年份(可选) - 顺序号；支持管理员自定义修改编码类型与逐级结构",
             "code_map": dict(PUB_CATEGORY_CODES),
         },
         {
             "root_zone": "DEPT_部门受控区",
             "label": "部门受控区",
-            "formula": "TR-DEPT-{部门码}-{YYYY}-{NNN}",
-            "example": f"TR-DEPT-FIN-{year}-001",
-            "description": "企业前缀 TR - 部门区 DEPT - 部门缩写(ENG/RD/PUR/QA/FIN/HR/IT等) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "prefix": "TR-DEPT",
+            "include_year": True,
+            "year_format": "YYYY",
+            "seq_digits": 3,
+            "type_placeholder": "{部门码}",
+            "sample_type": "FIN",
+            "description": "企业/区前缀 - 部门码 - 年份(可选) - 顺序号；支持管理员自定义修改部门编码类型与逐级结构",
             "code_map": dict(DEPT_SHORT_CODES),
         },
         {
             "root_zone": "PROJ_项目交付主库",
             "label": "项目交付主库",
-            "formula": "{项目号}-{子目录码}-{NNN}",
-            "example": "IMA202601-PDF-001",
-            "description": "ERP项目编号 - 分区码(PDF发布图/CAD工程原图/BOM清单/CON商务/QA质检) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "prefix": "",
+            "include_year": False,
+            "year_format": "YYYY",
+            "seq_digits": 3,
+            "type_placeholder": "{子目录码}",
+            "sample_type": "PDF",
+            "description": "ERP项目编号 - 分区类型码(PDF发布图/CAD工程原图/BOM清单/CON商务/QA质检) - 顺序号；支持自定义类型码与可选年份",
             "code_map": dict(PROJ_SUBDIR_CODES),
         },
         {
             "root_zone": "LIB_研发标准件与通用库",
             "label": "研发标准件与通用库",
-            "formula": "TR-LIB-{分类码}-{NNN}",
-            "example": "TR-LIB-TPL-001",
-            "description": "企业前缀 TR - 标准库 LIB - 分类码(TBX/STD/TPL) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "prefix": "TR-LIB",
+            "include_year": False,
+            "year_format": "YYYY",
+            "seq_digits": 3,
+            "type_placeholder": "{分类码}",
+            "sample_type": "TPL",
+            "description": "企业/区前缀 - 库分类码(TBX/STD/TPL等) - 顺序号；支持自定义分类编码类型",
             "code_map": dict(LIB_CATEGORY_CODES),
         },
         {
             "root_zone": "SUB_摩世勒独立区",
             "label": "摩世勒独立区",
-            "formula": "MSL-{部门码}-{YYYY}-{NNN}",
-            "example": f"MSL-EXP-{year}-001",
-            "description": "子公司前缀 MSL - 子公司部门码(EXP外贸/ENG工程/FIN财务) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "prefix": "MSL",
+            "include_year": True,
+            "year_format": "YYYY",
+            "seq_digits": 3,
+            "type_placeholder": "{部门码}",
+            "sample_type": "EXP",
+            "description": "子公司前缀 - 部门码 - 年份(可选) - 顺序号；支持自定义子公司前缀与部门编码",
             "code_map": {k: DEPT_SHORT_CODES[k] for k in SUB_DEPTS if k in DEPT_SHORT_CODES},
         },
         {
             "root_zone": "AI_知识语料库",
             "label": "AI 知识语料库",
-            "formula": "TR-AI-{分类码}-{YYYY}-{NNN}",
-            "example": f"TR-AI-BID-{year}-001",
-            "description": "企业前缀 TR - AI语料 AI - 分类码(STD国标/BID标书/SOP装配/FAQ问答) - 年份 - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "prefix": "TR-AI",
+            "include_year": True,
+            "year_format": "YYYY",
+            "seq_digits": 3,
+            "type_placeholder": "{分类码}",
+            "sample_type": "BID",
+            "description": "企业/区前缀 - AI语料分类码(STD/BID/SOP/FAQ等) - 年份(可选) - 顺序号；支持自定义语料分类码",
             "code_map": dict(AI_CATEGORY_CODES),
         },
     ]
 
 
-def _dept_to_short_code(dept_name: str | None) -> str:
+def _compose_coding_rule_item(
+    spec: dict[str, Any],
+    override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ov = override if isinstance(override, dict) else {}
+    now_cn = utc_now_naive() + timedelta(hours=8)
+    root_zone = spec["root_zone"]
+
+    prefix = (
+        _sanitize_code_token(str(ov.get("prefix") or ""), fallback="")
+        if "prefix" in ov
+        else spec["prefix"]
+    )
+    include_year = bool(ov["include_year"]) if "include_year" in ov else bool(spec["include_year"])
+    raw_yf = str(ov.get("year_format") or spec["year_format"]).upper()
+    year_format = "YY" if raw_yf == "YY" else "YYYY"
+    raw_digits = ov.get("seq_digits", spec["seq_digits"])
+    try:
+        seq_digits = max(2, min(5, int(raw_digits)))
+    except (TypeError, ValueError):
+        seq_digits = int(spec["seq_digits"])
+
+    code_map: dict[str, str] = {}
+    if isinstance(ov.get("code_map"), dict) and len(ov["code_map"]) > 0:
+        for k, v in ov["code_map"].items():
+            kn = str(k or "").strip()
+            vn = _sanitize_code_token(str(v or ""), fallback="")
+            if kn and vn:
+                code_map[kn] = vn
+    if not code_map:
+        code_map = dict(spec["code_map"])
+
+    year_val = now_cn.strftime("%y" if year_format == "YY" else "%Y")
+    seq_placeholder = "N" * seq_digits
+    seq_sample = "1".zfill(seq_digits)
+    sample_type = next(iter(code_map.values()), spec["sample_type"])
+
+    formula_parts: list[str] = []
+    example_parts: list[str] = []
+    if prefix:
+        formula_parts.append(prefix)
+        example_parts.append(prefix)
+    if root_zone == "PROJ_项目交付主库":
+        formula_parts.append("{项目号}")
+        example_parts.append(f"IMA{now_cn.strftime('%Y')}01")
+    formula_parts.append(spec["type_placeholder"])
+    example_parts.append(sample_type)
+    if include_year:
+        formula_parts.append(f"{{{year_format}}}")
+        example_parts.append(year_val)
+    formula_parts.append(f"{{{seq_placeholder}}}")
+    example_parts.append(seq_sample)
+
+    desc = str(ov.get("description") or "").strip() or spec["description"]
+    return {
+        "root_zone": root_zone,
+        "label": spec["label"],
+        "prefix": prefix,
+        "include_year": include_year,
+        "year_format": year_format,
+        "seq_digits": seq_digits,
+        "formula": "-".join(formula_parts),
+        "example": "-".join(example_parts),
+        "description": desc,
+        "code_map": code_map,
+    }
+
+
+def get_coding_rules_catalog(
+    overrides: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """返回全域 6 大受控区的标准文控编码规范（合并数据库自定义配置与内置默认值）。"""
+    ov_map = overrides if isinstance(overrides, dict) else {}
+    return [
+        _compose_coding_rule_item(spec, ov_map.get(spec["root_zone"]))
+        for spec in _default_coding_rule_specs()
+    ]
+
+
+async def get_effective_coding_rules_catalog(db: AsyncSession) -> list[dict[str, Any]]:
+    """从 dms_governance_settings.coding_rules 读取自定义编码类型与逐级规则，旧库未迁移时优雅降级。"""
+    overrides: dict[str, Any] = {}
+    try:
+        async with db.begin_nested():
+            row = (
+                await db.execute(
+                    text("SELECT coding_rules FROM dms_governance_settings WHERE id = 'default' LIMIT 1")
+                )
+            ).mappings().first()
+            if row and row.get("coding_rules"):
+                raw = row["coding_rules"]
+                if isinstance(raw, str):
+                    overrides = json.loads(raw)
+                elif isinstance(raw, dict):
+                    overrides = raw
+    except (SQLAlchemyError, ValueError, TypeError) as exc:
+        logger.warning("读取 dms_governance_settings.coding_rules 失败，降级使用内置编码规范: %s", exc)
+    return get_coding_rules_catalog(overrides)
+
+
+async def update_coding_rules(
+    db: AsyncSession,
+    *,
+    rules: list[dict[str, Any]],
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可修改全域编码类型与逐级规则",
+        )
+    specs_by_zone = {s["root_zone"]: s for s in _default_coding_rule_specs()}
+    # 先合并已有配置，确保单次只传部分区时不会丢失其它区配置
+    existing: dict[str, Any] = {}
+    try:
+        async with db.begin_nested():
+            row = (
+                await db.execute(
+                    text("SELECT coding_rules FROM dms_governance_settings WHERE id = 'default' LIMIT 1")
+                )
+            ).mappings().first()
+            if row and isinstance(row.get("coding_rules"), dict):
+                existing = dict(row["coding_rules"])
+            elif row and isinstance(row.get("coding_rules"), str):
+                existing = json.loads(row["coding_rules"])
+    except (SQLAlchemyError, ValueError, TypeError):
+        existing = {}
+
+    for item in rules:
+        rz = str(item.get("root_zone") or "")
+        if rz not in specs_by_zone:
+            raise HTTPException(status_code=400, detail=f"未知受控区：{rz}")
+        raw_prefix = str(item.get("prefix") or "").strip()
+        clean_prefix = _sanitize_code_token(raw_prefix, fallback="")
+        if raw_prefix and not clean_prefix:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{rz} 的前缀格式不合法，仅允许大写字母、数字与连字符 -",
+            )
+        raw_map = item.get("code_map") or {}
+        clean_map: dict[str, str] = {}
+        for k, v in raw_map.items():
+            kn = str(k or "").strip()
+            vn = _sanitize_code_token(str(v or ""), fallback="")
+            if not kn:
+                continue
+            if not vn:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{rz} 中类型「{kn}」的编码不合法，请填写大写字母/数字（如 PDF、CAD、ZD）",
+                )
+            clean_map[kn] = vn
+        if not clean_map:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{rz} 至少需要保留 1 个编码类型映射",
+            )
+        raw_yf = str(item.get("year_format") or "YYYY").upper()
+        year_format = "YY" if raw_yf == "YY" else "YYYY"
+        seq_digits = max(2, min(5, int(item.get("seq_digits", 3))))
+        existing[rz] = {
+            "prefix": clean_prefix,
+            "include_year": bool(item.get("include_year", True)),
+            "year_format": year_format,
+            "seq_digits": seq_digits,
+            "description": str(item.get("description") or "").strip() or specs_by_zone[rz]["description"],
+            "code_map": clean_map,
+        }
+
+    now = utc_now_naive()
+    actor_name = str(actor.get("name") or actor.get("username") or "管理员")
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_governance_settings (
+                id, require_manager_for_publish, require_manager_for_upgrade,
+                require_manager_for_to_ai, require_manager_for_obsolete,
+                allow_self_approve, coding_rules, updated_by, updated_at
+            ) VALUES (
+                'default', false, false, false, true, true, CAST(:cr AS jsonb), :uby, :now
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                coding_rules = EXCLUDED.coding_rules,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at
+            """
+        ),
+        {
+            "cr": json.dumps(existing, ensure_ascii=False),
+            "uby": actor_name,
+            "now": now,
+        },
+    )
+    await _write_audit(
+        db,
+        action="update_coding_rules",
+        summary=f"更新文控编码类型与逐级规则（涉及 {len(rules)} 个受控区）",
+        actor=actor,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return await get_effective_coding_rules_catalog(db)
+
+
+async def reset_coding_rules(
+    db: AsyncSession,
+    *,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可恢复默认编码规则",
+        )
+    now = utc_now_naive()
+    actor_name = str(actor.get("name") or actor.get("username") or "管理员")
+    await db.execute(
+        text(
+            """
+            INSERT INTO dms_governance_settings (
+                id, require_manager_for_publish, require_manager_for_upgrade,
+                require_manager_for_to_ai, require_manager_for_obsolete,
+                allow_self_approve, coding_rules, updated_by, updated_at
+            ) VALUES (
+                'default', false, false, false, true, true, '{}'::jsonb, :uby, :now
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                coding_rules = '{}'::jsonb,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at
+            """
+        ),
+        {"uby": actor_name, "now": now},
+    )
+    await _write_audit(
+        db,
+        action="reset_coding_rules",
+        summary="恢复文控 6 大受控区默认编码类型与规则",
+        actor=actor,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return await get_effective_coding_rules_catalog(db)
+
+
+def _dept_to_short_code(
+    dept_name: str | None,
+    code_map: dict[str, str] | None = None,
+) -> str:
     dn = (dept_name or "").strip()
-    if dn in DEPT_SHORT_CODES:
-        return DEPT_SHORT_CODES[dn]
-    for k, v in DEPT_SHORT_CODES.items():
+    active_map = code_map if code_map else DEPT_SHORT_CODES
+    if dn in active_map:
+        return active_map[dn]
+    for k, v in active_map.items():
         if k in dn or dn in k:
             return v
+    if dn in DEPT_SHORT_CODES:
+        return DEPT_SHORT_CODES[dn]
     token = sanitize_account_token(chinese_name_to_pinyin_account(dn, fallback="GEN")).upper()
     return (token[:4] if token else "GEN")
 
@@ -273,55 +563,71 @@ def _build_code_prefix_and_segments(
     project_subdir: str | None,
     category: str | None,
     ai_category: str | None,
+    rules_catalog: list[dict[str, Any]] | None = None,
+    custom_type_code: str | None = None,
+    custom_prefix: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
-    year = (utc_now_naive() + timedelta(hours=8)).strftime("%Y")
-    rules_by_zone = {r["root_zone"]: r for r in get_coding_rules_catalog()}
+    now_cn = utc_now_naive() + timedelta(hours=8)
+    catalog = rules_catalog if rules_catalog is not None else get_coding_rules_catalog()
+    rules_by_zone = {r["root_zone"]: r for r in catalog}
     rule = rules_by_zone.get(root_zone) or rules_by_zone["PUB_公司制度与公共区"]
+    code_map: dict[str, str] = rule.get("code_map") or {}
+    year_str = now_cn.strftime("%y" if rule.get("year_format") == "YY" else "%Y")
+    include_year = bool(rule.get("include_year", True))
+    zone_prefix = str(rule.get("prefix") or "").strip()
     eff_cat = (category or project_subdir or "").strip()
+    custom_type_clean = _sanitize_code_token(custom_type_code, fallback="")
+
+    # 若调用方传入了已逐级修改好的完整前缀（不含流水号），优先按该前缀重算不冲突流水号
+    custom_prefix_clean = _sanitize_code_token(custom_prefix, fallback="", max_len=48)
+    if custom_prefix_clean:
+        parts = [p for p in custom_prefix_clean.split("-") if p]
+        segs = [
+            {
+                "key": f"lvl_{idx + 1}",
+                "label": f"第{idx + 1}级",
+                "value": p,
+                "editable": True,
+            }
+            for idx, p in enumerate(parts)
+        ]
+        return custom_prefix_clean, segs, rule
+
+    segs: list[dict[str, Any]] = []
+    if zone_prefix:
+        prefix_label = "子公司前缀" if root_zone == "SUB_摩世勒独立区" else "企业/区前缀"
+        segs.append({"key": "org_zone", "label": prefix_label, "value": zone_prefix, "editable": True})
 
     if root_zone == "PUB_公司制度与公共区":
-        cat_code = PUB_CATEGORY_CODES.get(eff_cat, "ZD")
-        segs = [
-            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-PUB", "editable": True},
-            {"key": "cat", "label": "分类码", "value": cat_code, "editable": True},
-            {"key": "year", "label": "年份", "value": year, "editable": True},
-        ]
+        cat_code = custom_type_clean or code_map.get(eff_cat) or next(iter(code_map.values()), "ZD")
+        segs.append({"key": "cat", "label": "编码类型(分类码)", "value": cat_code, "editable": True})
     elif root_zone == "DEPT_部门受控区":
-        d_code = _dept_to_short_code(dept_name)
-        segs = [
-            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-DEPT", "editable": True},
-            {"key": "dept", "label": "部门码", "value": d_code, "editable": True},
-            {"key": "year", "label": "年份", "value": year, "editable": True},
-        ]
+        d_code = custom_type_clean or _dept_to_short_code(dept_name, code_map)
+        segs.append({"key": "dept", "label": "编码类型(部门码)", "value": d_code, "editable": True})
     elif root_zone == "PROJ_项目交付主库":
-        p_code = normalize_doc_code(project_code) or f"IMA{year}01"
-        sub_code = PROJ_SUBDIR_CODES.get(eff_cat or "正式发布图纸_PDF", "PDF")
-        segs = [
-            {"key": "project", "label": "项目编号", "value": p_code, "editable": True},
-            {"key": "sub", "label": "分区码", "value": sub_code, "editable": True},
-        ]
+        p_code = normalize_doc_code(project_code) or f"IMA{now_cn.strftime('%Y')}01"
+        sub_code = (
+            custom_type_clean
+            or code_map.get(eff_cat or "正式发布图纸_PDF")
+            or next(iter(code_map.values()), "PDF")
+        )
+        segs.append({"key": "project", "label": "项目编号", "value": p_code, "editable": True})
+        segs.append({"key": "sub", "label": "编码类型(分区码)", "value": sub_code, "editable": True})
     elif root_zone == "LIB_研发标准件与通用库":
-        l_code = LIB_CATEGORY_CODES.get(eff_cat, "TPL")
-        segs = [
-            {"key": "org_zone", "label": "企业/区前缀", "value": "TR-LIB", "editable": True},
-            {"key": "cat", "label": "库分类码", "value": l_code, "editable": True},
-        ]
+        l_code = custom_type_clean or code_map.get(eff_cat) or next(iter(code_map.values()), "TPL")
+        segs.append({"key": "cat", "label": "编码类型(库分类码)", "value": l_code, "editable": True})
     elif root_zone == "SUB_摩世勒独立区":
-        d_code = _dept_to_short_code(dept_name or "外贸部")
-        segs = [
-            {"key": "org_zone", "label": "子公司前缀", "value": "MSL", "editable": True},
-            {"key": "dept", "label": "部门码", "value": d_code, "editable": True},
-            {"key": "year", "label": "年份", "value": year, "editable": True},
-        ]
+        d_code = custom_type_clean or _dept_to_short_code(dept_name or "外贸部", code_map)
+        segs.append({"key": "dept", "label": "编码类型(部门码)", "value": d_code, "editable": True})
     else:
-        a_code = AI_CATEGORY_CODES.get((ai_category or eff_cat or "脱敏标书与方案").strip(), "BID")
-        segs = [
-            {"key": "org_zone", "label": "AI区前缀", "value": "TR-AI", "editable": True},
-            {"key": "cat", "label": "语料分类码", "value": a_code, "editable": True},
-            {"key": "year", "label": "年份", "value": year, "editable": True},
-        ]
+        a_key = (ai_category or eff_cat or "脱敏标书与方案").strip()
+        a_code = custom_type_clean or code_map.get(a_key) or next(iter(code_map.values()), "BID")
+        segs.append({"key": "cat", "label": "编码类型(语料码)", "value": a_code, "editable": True})
 
-    prefix = "-".join(s["value"] for s in segs)
+    if include_year:
+        segs.append({"key": "year", "label": "年份", "value": year_str, "editable": True})
+
+    prefix = "-".join(s["value"] for s in segs if s.get("value"))
     return prefix, segs, rule
 
 
@@ -334,10 +640,13 @@ async def generate_next_doc_codes(
     project_subdir: str | None = None,
     category: str | None = None,
     ai_category: str | None = None,
+    custom_type_code: str | None = None,
+    custom_prefix: str | None = None,
     count: int = 1,
     exclude_codes: list[str] | None = None,
 ) -> dict[str, Any]:
-    """根据全域编码规则自动查询已用最大流水号并分配 N 个不冲突的标准编码（支持单文件与多文件逐一编排）。"""
+    """根据全域可配置编码规则自动查询已用最大流水号并分配 N 个不冲突的标准编码（支持自定义类型与逐级调整）。"""
+    effective_catalog = await get_effective_coding_rules_catalog(db)
     prefix, base_segs, rule = _build_code_prefix_and_segments(
         root_zone=root_zone,
         dept_name=dept_name,
@@ -345,7 +654,11 @@ async def generate_next_doc_codes(
         project_subdir=project_subdir,
         category=category,
         ai_category=ai_category,
+        rules_catalog=effective_catalog,
+        custom_type_code=custom_type_code,
+        custom_prefix=custom_prefix,
     )
+    seq_digits = max(2, min(5, int(rule.get("seq_digits") or 3)))
     like_pat = f"{prefix.upper()}-%"
     used_rows = (
         await db.execute(
@@ -379,7 +692,7 @@ async def generate_next_doc_codes(
     next_seq = max_seq + 1
     safe_count = max(1, min(50, int(count)))
     while len(items) < safe_count:
-        seq_str = f"{next_seq:03d}"
+        seq_str = f"{next_seq:0{seq_digits}d}"
         cand = f"{prefix}-{seq_str}"
         next_seq += 1
         if cand.upper() in used_set:
@@ -2187,7 +2500,7 @@ async def get_dms_overview(
         "can_view_smb_source": can_view_smb,
         "zone_counts": zone_counts,
         "zones": zones_catalog,
-        "coding_rules": get_coding_rules_catalog(),
+        "coding_rules": await get_effective_coding_rules_catalog(db),
         "departments": departments,
         "governance": gov_settings,
         "controllers": controllers,

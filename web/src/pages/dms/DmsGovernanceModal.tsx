@@ -3,6 +3,7 @@ import {
   BellRing,
   CheckCircle2,
   ClipboardList,
+  Hash,
   Loader2,
   Lock,
   Plus,
@@ -18,12 +19,17 @@ import { useEffect, useMemo, useState } from "react";
 import {
   DMS_BUSINESS_LINES,
   DMS_PROJECT_SUBDIRS,
+  type DmsCodingRuleItem,
   type DmsCompletenessRuleItem,
+  type DmsRootZone,
+  fetchDmsCodingRules,
   fetchDmsCompletenessRules,
   fetchDmsGovernanceSettings,
   fetchDmsRoleMembers,
+  resetDmsCodingRulesApi,
   resetDmsCompletenessRulesApi,
   testDmsDingtalkNotifyApi,
+  updateDmsCodingRulesApi,
   updateDmsCompletenessRulesApi,
   updateDmsGovernanceSettingsApi,
   updateDmsRoleMembersApi,
@@ -33,9 +39,71 @@ import { Button } from "#components/ui/button";
 import { Input } from "#components/ui/input";
 import { Switch } from "#components/ui/switch";
 
+interface CodingRuleDraft {
+  readonly root_zone: DmsRootZone;
+  readonly label: string;
+  readonly prefix: string;
+  readonly include_year: boolean;
+  readonly year_format: "YYYY" | "YY";
+  readonly seq_digits: number;
+  readonly description: string;
+  readonly entries: readonly { readonly id: string; readonly name: string; readonly code: string }[];
+}
+
+function toCodingDrafts(items: readonly DmsCodingRuleItem[]): readonly CodingRuleDraft[] {
+  return items.map((r) => ({
+    root_zone: r.root_zone,
+    label: r.label,
+    prefix: r.prefix ?? "",
+    include_year: Boolean(r.include_year),
+    year_format: r.year_format === "YY" ? "YY" : "YYYY",
+    seq_digits: r.seq_digits || 3,
+    description: r.description || "",
+    entries: Object.entries(r.code_map || {}).map(([name, code], idx) => ({
+      id: `${r.root_zone}-${idx}-${name}`,
+      name,
+      code,
+    })),
+  }));
+}
+
+function previewCodingRule(draft: CodingRuleDraft): { formula: string; example: string } {
+  const nowYear = String(new Date().getFullYear());
+  const yVal = draft.year_format === "YY" ? nowYear.slice(-2) : nowYear;
+  const seqMask = "N".repeat(Math.max(2, Math.min(5, draft.seq_digits || 3)));
+  const seqSample = "1".padStart(Math.max(2, Math.min(5, draft.seq_digits || 3)), "0");
+  const typePlaceholder =
+    draft.root_zone === "PROJ_项目交付主库"
+      ? "{分区类型码}"
+      : draft.root_zone === "DEPT_部门受控区" || draft.root_zone === "SUB_摩世勒独立区"
+        ? "{部门类型码}"
+        : "{分类类型码}";
+  const firstCode = draft.entries.find((e) => e.code.trim())?.code.trim().toUpperCase() || "TYPE";
+  const prefix = draft.prefix.trim().toUpperCase();
+  const fParts: string[] = [];
+  const eParts: string[] = [];
+  if (prefix) {
+    fParts.push(prefix);
+    eParts.push(prefix);
+  }
+  if (draft.root_zone === "PROJ_项目交付主库") {
+    fParts.push("{项目号}");
+    eParts.push(`IMA${nowYear}01`);
+  }
+  fParts.push(typePlaceholder);
+  eParts.push(firstCode);
+  if (draft.include_year) {
+    fParts.push(`{${draft.year_format}}`);
+    eParts.push(yVal);
+  }
+  fParts.push(`{${seqMask}}`);
+  eParts.push(seqSample);
+  return { formula: fParts.join("-"), example: eParts.join("-") };
+}
+
 interface DmsGovernanceModalProps {
   readonly open: boolean;
-  readonly initialTab?: "roles" | "switches" | "completeness";
+  readonly initialTab?: "roles" | "switches" | "completeness" | "coding";
   readonly onClose: () => void;
   readonly onSaved: (message: string) => void;
 }
@@ -47,7 +115,7 @@ export function DmsGovernanceModal({
   onSaved,
 }: DmsGovernanceModalProps) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"roles" | "switches" | "completeness">(initialTab);
+  const [tab, setTab] = useState<"roles" | "switches" | "completeness" | "coding">(initialTab);
   const [kw, setKw] = useState("");
   const [roleFilter, setRoleFilter] = useState<"all" | "controllers" | "managers">("all");
   const [controllerIds, setControllerIds] = useState<readonly string[]>([]);
@@ -59,6 +127,9 @@ export function DmsGovernanceModal({
   const [allowSelf, setAllowSelf] = useState(true);
   const [rulesDraft, setRulesDraft] = useState<readonly DmsCompletenessRuleItem[]>([]);
   const [resettingRules, setResettingRules] = useState(false);
+  const [codingDrafts, setCodingDrafts] = useState<readonly CodingRuleDraft[]>([]);
+  const [activeCodingZone, setActiveCodingZone] = useState<DmsRootZone>("PROJ_项目交付主库");
+  const [resettingCoding, setResettingCoding] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -86,6 +157,12 @@ export function DmsGovernanceModal({
     enabled: open,
   });
 
+  const codingRulesQuery = useQuery({
+    queryKey: ["dms", "coding-rules"],
+    queryFn: fetchDmsCodingRules,
+    enabled: open,
+  });
+
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
@@ -94,6 +171,11 @@ export function DmsGovernanceModal({
     if (!completenessRulesQuery.data) return;
     setRulesDraft(completenessRulesQuery.data.items);
   }, [completenessRulesQuery.data]);
+
+  useEffect(() => {
+    if (!codingRulesQuery.data) return;
+    setCodingDrafts(toCodingDrafts(codingRulesQuery.data));
+  }, [codingRulesQuery.data]);
 
   useEffect(() => {
     if (!settingsQuery.data) return;
@@ -161,9 +243,31 @@ export function DmsGovernanceModal({
       if (rulesDraft.length > 0) {
         await updateDmsCompletenessRulesApi(rulesDraft);
       }
+      if (codingDrafts.length > 0) {
+        const codingPayload = codingDrafts.map((d) => {
+          const codeMap: Record<string, string> = {};
+          for (const e of d.entries) {
+            const k = e.name.trim();
+            const v = e.code.trim().toUpperCase();
+            if (k && v) {
+              codeMap[k] = v;
+            }
+          }
+          return {
+            root_zone: d.root_zone,
+            prefix: d.prefix.trim().toUpperCase(),
+            include_year: d.include_year,
+            year_format: d.year_format,
+            seq_digits: d.seq_digits,
+            description: d.description.trim() || undefined,
+            code_map: codeMap,
+          };
+        });
+        await updateDmsCodingRulesApi(codingPayload);
+      }
       await queryClient.invalidateQueries({ queryKey: ["dms"] });
       onSaved(
-        `已保存文控治理配置：文控专员 ${controllerIds.length} 人、部门主管 ${managerIds.length} 人、项目完备性规则 ${rulesDraft.length} 项。`,
+        `已保存文控治理配置：文控专员 ${controllerIds.length} 人、部门主管 ${managerIds.length} 人、项目完备性 ${rulesDraft.length} 项、6 大区编码规则已生效。`,
       );
       onClose();
     } catch (err) {
@@ -190,7 +294,7 @@ export function DmsGovernanceModal({
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-2 border-b bg-muted/20 px-5 py-2 text-xs">
+        <div className="flex flex-wrap gap-2 border-b bg-muted/20 px-5 py-2 text-xs">
           <Button
             size="xs"
             variant={tab === "roles" ? "default" : "outline"}
@@ -206,6 +310,14 @@ export function DmsGovernanceModal({
           >
             <ShieldCheck className="size-3.5" />
             审批流程开关 & 钉钉测试
+          </Button>
+          <Button
+            size="xs"
+            variant={tab === "coding" ? "default" : "outline"}
+            onClick={() => setTab("coding")}
+          >
+            <Hash className="size-3.5" />
+            编码类型与逐级规则
           </Button>
           <Button
             size="xs"
@@ -720,6 +832,304 @@ export function DmsGovernanceModal({
               </div>
             </div>
           )}
+
+          {tab === "coding" && (() => {
+            const activeDraft =
+              codingDrafts.find((d) => d.root_zone === activeCodingZone) ||
+              codingDrafts[0];
+            const updateActiveDraft = (patch: Partial<CodingRuleDraft>) => {
+              if (!activeDraft) return;
+              setCodingDrafts((prev) =>
+                prev.map((item) =>
+                  item.root_zone === activeDraft.root_zone
+                    ? { ...item, ...patch }
+                    : item,
+                ),
+              );
+            };
+            const preview = activeDraft ? previewCodingRule(activeDraft) : null;
+            return (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/50 p-3 text-[11px] text-slate-700 dark:border-sky-900 dark:bg-sky-950/20 dark:text-slate-300">
+                  <div className="leading-relaxed">
+                    <strong>可自定义编码类型 &amp; 逐级规则：</strong>
+                    支持按 6 大受控区分别修改「第 1 级前缀」「第 2 级编码类型映射表（可修改/新增/删除）」「第 3 级年份开关与 2/4 位格式」「第 4 级流水号位数」；保存后全员自动生成编码即时生效。
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={resettingCoding}
+                    onClick={async () => {
+                      setResettingCoding(true);
+                      setErrMsg(null);
+                      try {
+                        const restored = await resetDmsCodingRulesApi();
+                        setCodingDrafts(toCodingDrafts(restored));
+                        await queryClient.invalidateQueries({ queryKey: ["dms"] });
+                      } catch (err) {
+                        setErrMsg(
+                          err instanceof Error ? err.message : "恢复默认编码规则失败",
+                        );
+                      } finally {
+                        setResettingCoding(false);
+                      }
+                    }}
+                  >
+                    {resettingCoding ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="size-3" />
+                    )}
+                    恢复 6 区默认规则
+                  </Button>
+                </div>
+
+                {/* 6 大受控区切换 */}
+                <div className="flex flex-wrap gap-1.5">
+                  {codingDrafts.map((d) => (
+                    <Button
+                      key={d.root_zone}
+                      type="button"
+                      size="xs"
+                      variant={
+                        activeDraft?.root_zone === d.root_zone
+                          ? "default"
+                          : "outline"
+                      }
+                      onClick={() => setActiveCodingZone(d.root_zone)}
+                    >
+                      {d.label}
+                    </Button>
+                  ))}
+                </div>
+
+                {codingRulesQuery.isLoading || !activeDraft ? (
+                  <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    加载编码规则...
+                  </div>
+                ) : (
+                  <div className="space-y-3 rounded-xl border bg-background p-3.5">
+                    {/* 实时预览条 */}
+                    {preview && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/20">
+                        <div className="space-y-0.5">
+                          <div className="text-[11px] font-semibold text-emerald-900 dark:text-emerald-200">
+                            {activeDraft.label} · 当前实时编码公式：
+                            <code className="ml-1 rounded bg-white px-1.5 py-0.5 font-mono text-primary dark:bg-background">
+                              {preview.formula}
+                            </code>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            自动生成示例：
+                            <code className="ml-1 font-mono font-bold text-foreground">
+                              {preview.example}
+                            </code>
+                          </div>
+                        </div>
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          共 {activeDraft.entries.length} 个编码类型
+                        </Badge>
+                      </div>
+                    )}
+
+                    {/* 逐级结构参数：第1级前缀 / 第3级年份 / 第4级流水号 */}
+                    <div className="grid gap-3 rounded-xl border bg-muted/15 p-3 sm:grid-cols-3">
+                      <label className="space-y-1">
+                        <span className="block text-[11px] font-semibold">
+                          第 1 级 · 企业 / 分区前缀
+                        </span>
+                        <Input
+                          className="h-8 font-mono text-xs uppercase"
+                          placeholder={
+                            activeDraft.root_zone === "PROJ_项目交付主库"
+                              ? "留空则直接以项目号打头（可选填如 TR）"
+                              : "如 TR-PUB / TR-DEPT / MSL"
+                          }
+                          value={activeDraft.prefix}
+                          onChange={(e) =>
+                            updateActiveDraft({
+                              prefix: e.target.value.toUpperCase(),
+                            })
+                          }
+                        />
+                        <span className="block text-[10px] text-muted-foreground">
+                          {activeDraft.root_zone === "PROJ_项目交付主库"
+                            ? "项目主库建议留空以精简长度（直接用 ERP 项目号开头）"
+                            : "支持大写字母、数字与连字符 -"}
+                        </span>
+                      </label>
+
+                      <div className="space-y-1">
+                        <span className="block text-[11px] font-semibold">
+                          第 3 级 · 年份段开关与格式
+                        </span>
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <Switch
+                            checked={activeDraft.include_year}
+                            onCheckedChange={(v) =>
+                              updateActiveDraft({ include_year: v })
+                            }
+                          />
+                          <select
+                            className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs disabled:opacity-50"
+                            disabled={!activeDraft.include_year}
+                            value={activeDraft.year_format}
+                            onChange={(e) =>
+                              updateActiveDraft({
+                                year_format:
+                                  e.target.value === "YY" ? "YY" : "YYYY",
+                              })
+                            }
+                          >
+                            <option value="YYYY">4 位年份（如 2026）</option>
+                            <option value="YY">2 位短年（如 26，更精简）</option>
+                          </select>
+                        </div>
+                        <span className="block text-[10px] text-muted-foreground">
+                          关闭年份可进一步缩短编码总长度
+                        </span>
+                      </div>
+
+                      <label className="space-y-1">
+                        <span className="block text-[11px] font-semibold">
+                          第 4 级 · 顺序流水号位数
+                        </span>
+                        <select
+                          className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                          value={activeDraft.seq_digits}
+                          onChange={(e) =>
+                            updateActiveDraft({
+                              seq_digits: Number(e.target.value) || 3,
+                            })
+                          }
+                        >
+                          <option value={2}>2 位流水号（01 ~ 99）</option>
+                          <option value={3}>3 位流水号（001 ~ 999，推荐）</option>
+                          <option value={4}>4 位流水号（0001 ~ 9999）</option>
+                          <option value={5}>5 位流水号（00001 ~ 99999）</option>
+                        </select>
+                        <span className="block text-[10px] text-muted-foreground">
+                          自动顺延并全局查重不冲突
+                        </span>
+                      </label>
+                    </div>
+
+                    {/* 第 2 级：编码类型映射表（增删改） */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-semibold">
+                            第 2 级 · 编码类型映射表（目录 / 分类 / 部门 ↔ 类型编码）
+                          </div>
+                          <p className="text-[10px] text-muted-foreground">
+                            可自由修改右侧大写编码（如 PDF/CAD/ZD/SOP），也可新增自定义编码类型供员工在移交时直接选用。
+                          </p>
+                        </div>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() =>
+                            updateActiveDraft({
+                              entries: [
+                                ...activeDraft.entries,
+                                {
+                                  id: `custom-${Date.now()}`,
+                                  name: "",
+                                  code: "",
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <Plus className="size-3" />
+                          新增编码类型
+                        </Button>
+                      </div>
+
+                      <div className="max-h-56 overflow-y-auto rounded-lg border">
+                        <table className="w-full text-left text-xs">
+                          <thead className="sticky top-0 bg-muted/90 text-[11px] text-muted-foreground">
+                            <tr className="border-b">
+                              <th className="px-2.5 py-1.5">
+                                目录 / 分类 / 类型名称
+                              </th>
+                              <th className="w-40 px-2.5 py-1.5">
+                                编码类型码（大写）
+                              </th>
+                              <th className="w-14 px-2 py-1.5 text-center">操作</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y">
+                            {activeDraft.entries.map((entry, eIdx) => (
+                              <tr key={entry.id}>
+                                <td className="px-2 py-1.5">
+                                  <Input
+                                    className="h-7 text-xs"
+                                    placeholder="如：正式发布图纸_PDF / 操作规程"
+                                    value={entry.name}
+                                    onChange={(e) =>
+                                      updateActiveDraft({
+                                        entries: activeDraft.entries.map((row, i) =>
+                                          i === eIdx
+                                            ? { ...row, name: e.target.value }
+                                            : row,
+                                        ),
+                                      })
+                                    }
+                                  />
+                                </td>
+                                <td className="px-2 py-1.5">
+                                  <Input
+                                    className="h-7 font-mono text-xs font-semibold uppercase"
+                                    placeholder="如 PDF / CAD / SOP"
+                                    value={entry.code}
+                                    onChange={(e) =>
+                                      updateActiveDraft({
+                                        entries: activeDraft.entries.map((row, i) =>
+                                          i === eIdx
+                                            ? {
+                                                ...row,
+                                                code: e.target.value.toUpperCase(),
+                                              }
+                                            : row,
+                                        ),
+                                      })
+                                    }
+                                  />
+                                </td>
+                                <td className="px-2 py-1.5 text-center">
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant="ghost"
+                                    className="text-muted-foreground hover:text-rose-600"
+                                    disabled={activeDraft.entries.length <= 1}
+                                    onClick={() =>
+                                      updateActiveDraft({
+                                        entries: activeDraft.entries.filter(
+                                          (_, i) => i !== eIdx,
+                                        ),
+                                      })
+                                    }
+                                    title="删除该编码类型"
+                                  >
+                                    <Trash2 className="size-3.5" />
+                                  </Button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
         {/* Footer */}

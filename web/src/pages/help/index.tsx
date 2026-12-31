@@ -3,6 +3,7 @@ import {
   BookOpen,
   Bot,
   Database,
+  FolderLock,
   HelpCircle,
   LayoutDashboard,
   MessageSquarePlus,
@@ -11,12 +12,14 @@ import {
   ShoppingCart,
   TrendingUp,
 } from "lucide-react";
-import { useMemo, useState } from "react";
-import { useNavigate } from "react-router";
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
+import { DmsVisualManualSection } from "./DmsVisualManualSection";
 
 interface HelpArticle {
   readonly id: string;
   readonly category:
+    | "dms"
     | "quickstart"
     | "feedback"
     | "purchase"
@@ -36,6 +39,7 @@ interface HelpArticle {
 
 const CATEGORY_TABS = [
   { id: "ALL", label: "全部文档" },
+  { id: "dms", label: "文控与群晖 NAS（图文手册）" },
   { id: "quickstart", label: "快速上手与界面" },
   { id: "feedback", label: "需求与痛点反馈" },
   { id: "purchase", label: "采购 / MRP / BOM" },
@@ -46,6 +50,57 @@ const CATEGORY_TABS = [
 ] as const;
 
 const HELP_ARTICLES: readonly HelpArticle[] = [
+  {
+    id: "guide-dms-overview",
+    category: "dms",
+    categoryLabel: "文控与群晖 NAS",
+    title: "群晖 NAS 受控文控中心：6 大受控区规划与目录联动自动编码",
+    summary:
+      "上传、看图、下载全部直走内网群晖零卡顿；平台负责绿盾加密拦截、自动编码、审批流转与 NAS 内部原子移交上架，覆盖公司制度、部门文档、项目主库、标准件、摩世勒独立区与 AI 语料库。",
+    audience: "全体员工 / 文控 / 主管",
+    steps: [
+      "员工通过 Synology Drive 或浏览器先将明文文件放入自己的 home/Backup/<个人目录>。",
+      "在平台「7. 文控与密级知识域 → 群晖 NAS 受控文控中心」点击任意流程框格启动向导，选定目标受控区及子目录。",
+      "系统按目标文件夹自动联动生成标准编码（例如项目 PDF 图用 {项目号}-PDF-001，CAD 原图用 {项目号}-CAD-001），支持逐份微调且永不覆盖 home 原稿。",
+      "核验通过后由 NAS 内部毫秒级移交上架至正式区，历史旧版与作废文件全部自动转入 ARC_历史归档冷库，绝不物理删除。",
+    ],
+    tips: "点击上方「文控与群晖 NAS（图文手册）」标签页，可查看完整的架构流转图、全部 8 大流程图解与 4 大管理角色权责矩阵。",
+    route: "/assets/nas",
+    routeLabel: "进入群晖 NAS 受控文控中心",
+  },
+  {
+    id: "guide-dms-8-workflows",
+    category: "dms",
+    categoryLabel: "文控与群晖 NAS",
+    title: "文控 8 大核心流程速查（发新 / 升版 / 改码 / 转 AI / 作废 / 审批 / 转委派 / 外发）",
+    summary:
+      "文控页面顶部「操作流程指引」切换不同流程标签后，下方对应的 4 个步骤框格全部统一支持点击直接启动该流程的弹窗或进入对应审批台。",
+    audience: "全体员工 / 文控 / 主管",
+    steps: [
+      "普通员工 5 大流程：① 发新文件（含工程 CAD 原图评审归档与 PDF 发布）；② 修改正式文件（检出草稿到 home → 改完传递送审 → 旧版自动入冷库）；③ 改编码/另存新份（零覆盖）；④ 移交 AI 语料库（脱敏后供 WeKnora 摄取）；⑤ 移动到废弃冷库（主管必审、追加 _已作废_日期 封存）。",
+      "审批与治理 3 大流程：⑥ 主管审批与文控三项核验（默认日常免主管审、归口文控直审）；⑦ 选错转委派、管理员显式代审与发起人撤回；⑧ CAD 原图保护（严禁外发）与 PDF 受控外发链接。",
+      "批量提交多个文件时，系统自动合并为 1 条钉钉个人工作通知卡片直达审批人，退回也会自动钉钉通知发起人。",
+    ],
+    route: "/assets/nas",
+    routeLabel: "去体验流程指引卡片",
+  },
+  {
+    id: "guide-dms-roles-safeguards",
+    category: "dms",
+    categoryLabel: "文控与群晖 NAS",
+    title: "文控 4 大角色分工、绿盾 512B 加密拦截与项目文档 8 项完备性检查",
+    summary:
+      "通过可叠加角色（dms_controller / dms_manager）、512B 加密头自动检测拦截、项目 8 项齐套巡检与钉钉全局限流（并发 5 / QPS 5），保障小企业高效流转又不失合规红线。",
+    audience: "文控专员 / 部门主管 / 管理员",
+    steps: [
+      "权限边界：仅被指派的文控或主管可审批名下工单；管理员不可暗中越权通过，紧急代审必须先走「明确转委派给自己」写入审计留痕。",
+      "绿盾防呆：移交与另存编码前自动读取文件前 512 字节特征头，检出加密密文立即红牌拦截，要求先解密再提交。",
+      "项目完备性：在「按项目找图」查看合同、CAD、PDF、BOM、原理图、FAT、说明书、SAT 8 项齐套度，缺项可点「去补交 →」一键预填向导，管理员可在治理弹窗自定义规则。",
+      "钉钉治理：通讯录默认每月自动同步 1 次（可手动同步）；管理员可在治理弹窗一键发送个人工作通知测试卡片自检连通性。",
+    ],
+    route: "/assets/nas?tab=approvals",
+    routeLabel: "打开审核与文控移交台",
+  },
   {
     id: "guide-layout-nav",
     category: "quickstart",
@@ -180,6 +235,8 @@ const HELP_ARTICLES: readonly HelpArticle[] = [
 
 function getCategoryIcon(cat: HelpArticle["category"]) {
   switch (cat) {
+    case "dms":
+      return FolderLock;
     case "quickstart":
       return LayoutDashboard;
     case "feedback":
@@ -199,8 +256,30 @@ function getCategoryIcon(cat: HelpArticle["category"]) {
 
 export default function HelpDocsPage() {
   const navigate = useNavigate();
-  const [activeCat, setActiveCat] = useState<string>("ALL");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const catParam = searchParams.get("cat");
+  const validCatIds = useMemo(() => new Set<string>(CATEGORY_TABS.map((t) => t.id)), []);
+  const [activeCat, setActiveCat] = useState<string>(() =>
+    catParam && validCatIds.has(catParam) ? catParam : "ALL",
+  );
   const [keyword, setKeyword] = useState("");
+
+  useEffect(() => {
+    if (catParam && validCatIds.has(catParam)) {
+      setActiveCat(catParam);
+    } else if (!catParam) {
+      setActiveCat("ALL");
+    }
+  }, [catParam, validCatIds]);
+
+  const handleSelectCat = (nextCat: string) => {
+    setActiveCat(nextCat);
+    if (nextCat === "ALL") {
+      setSearchParams({}, { replace: true });
+    } else {
+      setSearchParams({ cat: nextCat }, { replace: true });
+    }
+  };
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
@@ -253,7 +332,7 @@ export default function HelpDocsPage() {
             <input
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              placeholder="搜索功能说明，例如：截图、MRP、用友同步、权限、红绿灯、数字员工..."
+              placeholder="搜索功能说明，例如：文控、群晖、绿盾、编码、转委派、完备性、截图、MRP、用友同步..."
               className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs focus:border-blue-500 focus:outline-none dark:border-border dark:bg-background"
             />
           </div>
@@ -262,7 +341,7 @@ export default function HelpDocsPage() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveCat(tab.id)}
+                onClick={() => handleSelectCat(tab.id)}
                 className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                   activeCat === tab.id
                     ? "bg-blue-600 text-white"
@@ -275,6 +354,41 @@ export default function HelpDocsPage() {
           </div>
         </div>
       </div>
+
+      {/* 群晖 NAS 文控中心图文总体使用手册：切到「文控与群晖 NAS」全量展示；在「全部文档」且未输入关键词时提供醒目图文入口卡片 */}
+      {activeCat === "dms" && !keyword.trim() && <DmsVisualManualSection />}
+
+      {activeCat === "ALL" && !keyword.trim() && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50/90 via-white to-sky-50/70 px-5 py-4 shadow-2xs dark:border-emerald-900/50 dark:from-emerald-950/30 dark:via-card dark:to-sky-950/20">
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-xs">
+              <FolderLock className="size-5" />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                  重点推荐 · 图文全景手册
+                </span>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-foreground">
+                  群晖 NAS 受控文控中心：总体规划、8 大流程、4 大角色与 5 大智能防呆图解
+                </h2>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-muted-foreground">
+                包含 6 大受控区编码公式、发新/升版/改码/转AI/作废/审批/转委派/CAD与PDF外发全部 8 大流程图、文控/主管/管理员权责矩阵与绿盾 512B 加密拦截说明。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleSelectCat("dms")}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700"
+          >
+            <BookOpen className="size-3.5" />
+            <span>展开完整图文使用手册</span>
+            <ArrowRight className="size-3.5" />
+          </button>
+        </div>
+      )}
 
       {filtered.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-slate-500 dark:border-border dark:bg-card">

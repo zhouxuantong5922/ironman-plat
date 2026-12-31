@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
+  checkoutDmsDraftApi,
   createDmsCodedCopyApi,
   DMS_AI_CATEGORIES,
   DMS_BUSINESS_LINES,
@@ -80,6 +81,7 @@ interface SubmitRequestWizardDialogProps {
   readonly governance?: DmsGovernanceSettingsItem;
   readonly isAdmin?: boolean;
   readonly onOpenGovernance?: () => void;
+  readonly onOpenCodingSettings?: () => void;
   readonly departments?: readonly string[];
   readonly codingRules?: readonly DmsCodingRuleItem[];
   readonly defaultDeptName?: string | null;
@@ -358,6 +360,7 @@ export function SubmitRequestWizardDialog({
   governance,
   isAdmin = false,
   onOpenGovernance,
+  onOpenCodingSettings,
   departments = [],
   codingRules = [],
   defaultDeptName,
@@ -376,6 +379,8 @@ export function SubmitRequestWizardDialog({
   const [homeSearch, setHomeSearch] = useState("");
   const [selectedFiles, setSelectedFiles] = useState<readonly SelectedHomeFileRow[]>([]);
   const [generatingCodes, setGeneratingCodes] = useState(false);
+  const [customTypeCode, setCustomTypeCode] = useState("");
+  const [recalcRowIdx, setRecalcRowIdx] = useState<number | null>(null);
 
   // 非 home 模式（升版 / 作废 / 正式区转 AI）单文档元数据
   const [title, setTitle] = useState("");
@@ -410,6 +415,8 @@ export function SubmitRequestWizardDialog({
   const [encryptionChecking, setEncryptionChecking] = useState(false);
   const [encryptionRecheckNonce, setEncryptionRecheckNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const [quickCheckoutBusyId, setQuickCheckoutBusyId] = useState<string | null>(null);
+  const [quickCheckouts, setQuickCheckouts] = useState<readonly DmsDraftCheckoutItem[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const isHomePickerMode =
@@ -565,8 +572,15 @@ export function SubmitRequestWizardDialog({
     defaultDeptName,
   ]);
 
+  const mergedCheckouts = useMemo(() => {
+    const map = new Map<string, DmsDraftCheckoutItem>();
+    for (const c of quickCheckouts) map.set(c.id, c);
+    for (const c of myCheckouts) map.set(c.id, c);
+    return Array.from(map.values());
+  }, [myCheckouts, quickCheckouts]);
+
   const selectedCheckout =
-    myCheckouts.find((c) => c.id === selectedCheckoutId) ?? initialCheckout ?? null;
+    mergedCheckouts.find((c) => c.id === selectedCheckoutId) ?? initialCheckout ?? null;
   const selectedDoc =
     activeDocuments.find(
       (d) => d.id === (selectedDocId || selectedCheckout?.document_id || ""),
@@ -674,7 +688,7 @@ export function SubmitRequestWizardDialog({
     return Array.from(dups);
   }, [selectedFiles]);
 
-  // 当「目标受控区 / 目标分类 / 部门 / 项目号」切换时，自动按目标文件夹重算所有未手工改过的编码
+  // 当「目标受控区 / 目标分类 / 部门 / 项目号 / 自定义编码类型」切换时，自动按目标文件夹重算所有未手工改过的编码
   const selectedFileCount = selectedFiles.length;
   useEffect(() => {
     if (!open || !isHomePickerMode || selectedFileCount === 0) return;
@@ -699,6 +713,7 @@ export function SubmitRequestWizardDialog({
               ? libCategory
               : undefined,
         ai_category: effZone === "AI_知识语料库" ? aiCategory : undefined,
+        custom_type_code: customTypeCode.trim() || undefined,
         count: selectedFileCount,
       })
         .then((gen) => {
@@ -736,6 +751,7 @@ export function SubmitRequestWizardDialog({
     projectCode,
     projectSubdir,
     aiCategory,
+    customTypeCode,
   ]);
 
   const selectedPathsKey = useMemo(
@@ -817,9 +833,54 @@ export function SubmitRequestWizardDialog({
           ? libCategory
           : undefined,
     ai_category: effZone === "AI_知识语料库" ? aiCategory : undefined,
+    custom_type_code: customTypeCode.trim() || undefined,
     count,
     exclude_codes: excludeCodes,
   });
+
+  const recalcRowSeqBySegments = async (rowIdx: number) => {
+    const row = selectedFiles[rowIdx];
+    if (!row) return;
+    const prefixParts = row.segments
+      .filter((s) => s.key !== "seq")
+      .map((s) => s.value.trim().toUpperCase())
+      .filter(Boolean);
+    const customPrefix = prefixParts.join("-");
+    if (!customPrefix) return;
+    setRecalcRowIdx(rowIdx);
+    try {
+      const otherCodes = selectedFiles
+        .filter((_, i) => i !== rowIdx)
+        .map((f) => f.docCode)
+        .filter(Boolean);
+      const gen = await generateDmsDocCodesApi({
+        ...buildCodeGenParams(1, otherCodes),
+        custom_prefix: customPrefix,
+      });
+      const item = gen.items[0];
+      if (item) {
+        setSelectedFiles((prev) =>
+          prev.map((r, i) => {
+            if (i !== rowIdx) return r;
+            const seqSeg = item.segments.find((s) => s.key === "seq");
+            const nextSegs = r.segments.map((s) =>
+              s.key === "seq" && seqSeg ? { ...s, value: seqSeg.value } : s,
+            );
+            return {
+              ...r,
+              docCode: item.doc_code,
+              segments: nextSegs,
+              manuallyEdited: true,
+            };
+          }),
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "按逐级前缀重算流水号失败");
+    } finally {
+      setRecalcRowIdx(null);
+    }
+  };
 
   const toggleHomeFile = async (filePath: string, fileName: string) => {
     const exists = selectedFiles.some((f) => f.sourcePath === filePath);
@@ -846,7 +907,7 @@ export function SubmitRequestWizardDialog({
       docCode: autoCode,
       segments: autoSegs,
       manuallyEdited: false,
-      showSegments: false,
+      showSegments: true,
       copyBusy: false,
       copyPath: null,
       copyUrl: null,
@@ -884,7 +945,7 @@ export function SubmitRequestWizardDialog({
       docCode: genItems[idx]?.doc_code || "",
       segments: genItems[idx]?.segments || [],
       manuallyEdited: false,
-      showSegments: false,
+      showSegments: true,
       copyBusy: false,
       copyPath: null,
       copyUrl: null,
@@ -1317,17 +1378,78 @@ export function SubmitRequestWizardDialog({
                   <div className="font-semibold">
                     选择您已从正式区检出并修改完成的草稿（强制使用检出版本，确保正式区不断供）*
                   </div>
-                  {myCheckouts.length === 0 ? (
-                    <Alert>
-                      <AlertTriangle className="size-4 text-amber-600" />
-                      <AlertTitle>您当前暂无检出的修订草稿</AlertTitle>
-                      <AlertDescription className="text-xs">
-                        升版必须先点开目标正式文档 → 点击「检出修订草稿 (升版)」，让 NAS 自动拷贝一份新版草稿到您的 home 修改后再移交。
-                      </AlertDescription>
-                    </Alert>
+                  {mergedCheckouts.length === 0 ? (
+                    <div className="space-y-2.5">
+                      <Alert>
+                        <AlertTriangle className="size-4 text-amber-600" />
+                        <AlertTitle>您当前暂无检出的修订草稿 — 可直接在下方选一份正式文档一键检出</AlertTitle>
+                        <AlertDescription className="text-xs">
+                          点「检出小修订(V+0.1)」或「检出大改版(V+1.0)」后，NAS 会拷贝一份新版本草稿到您的 home/待修订草稿/（正式区原版保留不断供），改完后继续点下一步传递送审。
+                        </AlertDescription>
+                      </Alert>
+                      <Input
+                        className="h-8 text-xs"
+                        placeholder="搜索要修改的正式文档名称 / 编码 / 项目号..."
+                        value={docSearch}
+                        onChange={(e) => setDocSearch(e.target.value)}
+                      />
+                      <div className="max-h-44 divide-y overflow-y-auto rounded-lg border bg-background">
+                        {filteredActiveDocs.slice(0, 15).map((d) => (
+                          <div
+                            key={d.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-medium">
+                                <code className="mr-1.5 text-[11px] text-primary">{d.doc_code}</code>
+                                {d.title}
+                              </div>
+                              <div className="truncate text-[10px] text-muted-foreground">
+                                {d.root_zone} · 当前 {d.current_version}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {(["minor", "major"] as const).map((bump) => (
+                                <Button
+                                  key={bump}
+                                  type="button"
+                                  size="xs"
+                                  variant={bump === "minor" ? "default" : "outline"}
+                                  disabled={quickCheckoutBusyId === d.id}
+                                  onClick={async () => {
+                                    setQuickCheckoutBusyId(d.id);
+                                    setErrorMsg(null);
+                                    try {
+                                      const co = await checkoutDmsDraftApi(d.id, bump);
+                                      setQuickCheckouts((prev) => [co, ...prev]);
+                                      setSelectedCheckoutId(co.id);
+                                      setSelectedDocId(co.document_id);
+                                      setTitle(co.document_title);
+                                      setSingleDocCode(co.doc_code || "");
+                                      setVersionBump(bump);
+                                    } catch (e) {
+                                      setErrorMsg(
+                                        e instanceof Error ? e.message : "检出修订草稿失败",
+                                      );
+                                    } finally {
+                                      setQuickCheckoutBusyId(null);
+                                    }
+                                  }}
+                                >
+                                  {quickCheckoutBusyId === d.id && (
+                                    <Loader2 className="size-3 animate-spin" />
+                                  )}
+                                  {bump === "minor" ? "检出小修订" : "检出大改版"}
+                                </Button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   ) : (
                     <div className="space-y-1.5">
-                      {myCheckouts.map((co) => {
+                      {mergedCheckouts.map((co) => {
                         const picked = selectedCheckoutId === co.id;
                         return (
                           <button
@@ -2027,24 +2149,80 @@ export function SubmitRequestWizardDialog({
                 </div>
               )}
 
-              {/* 目标文件夹对应的编码规则指引卡 */}
+              {/* 目标文件夹对应的编码规则指引卡 + 编码类型快速切换 / 全局编辑入口 */}
               {currentRule && (actionType === "publish" || actionType === "to_ai") && (
-                <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-3 dark:border-sky-900 dark:bg-sky-950/25">
+                <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/60 p-3 dark:border-sky-900 dark:bg-sky-950/25">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
                       <Hash className="size-3.5" />
-                      <span>当前目标区编码规则（切换目标目录自动联动）：</span>
+                      <span>当前目标区编码规则（支持修改编码类型与逐级调整）：</span>
                       <code className="rounded bg-background px-1.5 py-0.5 font-mono text-[11px]">
                         {currentRule.formula}
                       </code>
                     </div>
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      示例：{currentRule.example}
-                    </Badge>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        示例：{currentRule.example}
+                      </Badge>
+                      {isAdmin && onOpenCodingSettings && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={onOpenCodingSettings}
+                        >
+                          <SlidersHorizontal className="size-3 text-primary" />
+                          修改编码类型与规则
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-700 dark:text-slate-300">
+                  <p className="text-[11px] text-slate-700 dark:text-slate-300">
                     {currentRule.description}
                   </p>
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-200/70 bg-background/85 px-2.5 py-1.5 text-[11px]">
+                    <span className="font-medium text-sky-900 dark:text-sky-200">
+                      本次编码类型覆盖（可选）：
+                    </span>
+                    <select
+                      className="h-7 rounded-md border border-input bg-background px-2 font-mono text-[11px]"
+                      value={
+                        Object.values(currentRule.code_map || {}).includes(
+                          customTypeCode.trim().toUpperCase(),
+                        )
+                          ? customTypeCode.trim().toUpperCase()
+                          : ""
+                      }
+                      onChange={(e) => setCustomTypeCode(e.target.value)}
+                    >
+                      <option value="">按目标目录自动匹配（默认）</option>
+                      {Object.entries(currentRule.code_map || {}).map(([name, code]) => (
+                        <option key={`${name}-${code}`} value={code}>
+                          {code}（{name}）
+                        </option>
+                      ))}
+                    </select>
+                    <Input
+                      className="h-7 w-36 font-mono text-[11px] uppercase"
+                      placeholder="或手输类型如 SOP/DWG"
+                      value={customTypeCode}
+                      onChange={(e) =>
+                        setCustomTypeCode(
+                          e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""),
+                        )
+                      }
+                    />
+                    {customTypeCode && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => setCustomTypeCode("")}
+                      >
+                        恢复目录默认
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -2173,7 +2351,7 @@ export function SubmitRequestWizardDialog({
                                 }
                               >
                                 <SlidersHorizontal className="size-3" />
-                                {row.showSegments ? "收起分段" : "分段修改编码"}
+                                {row.showSegments ? "收起逐级调整" : "逐级调整编码"}
                               </Button>
                             )}
                             <Button
@@ -2242,23 +2420,100 @@ export function SubmitRequestWizardDialog({
                           </label>
                         </div>
 
-                        {/* 可展开的逐段编码编辑器 */}
+                        {/* 默认展开的逐级编码编辑器（支持修改编码类型 + 逐级调整每一段 + 按当前前缀自动重算流水号） */}
                         {row.showSegments && row.segments.length > 0 && (
-                          <div className="flex flex-wrap items-end gap-1.5 rounded-lg border bg-muted/20 p-2">
-                            {row.segments.map((seg, sIdx) => (
-                              <label key={seg.key} className="space-y-0.5">
-                                <span className="block text-[10px] text-muted-foreground">
-                                  {seg.label}
-                                </span>
-                                <Input
-                                  className="h-7 w-24 font-mono text-xs"
-                                  value={seg.value}
-                                  onChange={(e) =>
-                                    updateRowSegment(idx, sIdx, e.target.value)
-                                  }
-                                />
-                              </label>
-                            ))}
+                          <div className="space-y-1.5 rounded-lg border border-sky-200/70 bg-muted/20 p-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                              <span className="font-medium text-foreground">
+                                逐级编码调整（修改任意一级自动拼装完整编码，类型段支持下拉切换或自由手输）：
+                              </span>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                disabled={recalcRowIdx === idx}
+                                onClick={() => void recalcRowSeqBySegments(idx)}
+                                title="按你刚刚逐级调整好的前缀，向数据库申请下一个不冲突的顺延流水号"
+                              >
+                                {recalcRowIdx === idx ? (
+                                  <Loader2 className="size-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="size-3 text-primary" />
+                                )}
+                                按此逐级重算流水号
+                              </Button>
+                            </div>
+                            <div className="flex flex-wrap items-end gap-2">
+                              {row.segments.map((seg, sIdx) => {
+                                const isTypeSeg =
+                                  seg.key === "cat" ||
+                                  seg.key === "sub" ||
+                                  seg.key === "dept";
+                                const typeOptions = isTypeSeg
+                                  ? Object.entries(currentRule?.code_map || {})
+                                  : [];
+                                const listId = `dms-type-opts-${idx}-${sIdx}`;
+                                return (
+                                  <div key={`${seg.key}-${sIdx}`} className="space-y-0.5">
+                                    <span className="block text-[10px] text-muted-foreground">
+                                      第{sIdx + 1}级 · {seg.label}
+                                    </span>
+                                    <div className="flex items-center gap-1">
+                                      <Input
+                                        list={isTypeSeg ? listId : undefined}
+                                        className={`h-7 font-mono text-xs uppercase ${
+                                          isTypeSeg
+                                            ? "w-28 border-sky-300 font-semibold"
+                                            : "w-24"
+                                        }`}
+                                        value={seg.value}
+                                        onChange={(e) =>
+                                          updateRowSegment(idx, sIdx, e.target.value)
+                                        }
+                                      />
+                                      {isTypeSeg && typeOptions.length > 0 && (
+                                        <>
+                                          <datalist id={listId}>
+                                            {typeOptions.map(([name, code]) => (
+                                              <option
+                                                key={`${name}-${code}`}
+                                                value={code}
+                                              >
+                                                {name}
+                                              </option>
+                                            ))}
+                                          </datalist>
+                                          <select
+                                            className="h-7 max-w-[110px] rounded-md border border-input bg-background px-1 text-[10px]"
+                                            value={
+                                              typeOptions.some(([, c]) => c === seg.value)
+                                                ? seg.value
+                                                : ""
+                                            }
+                                            onChange={(e) => {
+                                              if (e.target.value) {
+                                                updateRowSegment(idx, sIdx, e.target.value);
+                                              }
+                                            }}
+                                            title="快速切换预设编码类型"
+                                          >
+                                            <option value="">切换类型...</option>
+                                            {typeOptions.map(([name, code]) => (
+                                              <option
+                                                key={`${name}-${code}`}
+                                                value={code}
+                                              >
+                                                {code} · {name}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
                         )}
 

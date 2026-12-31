@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowRightLeft,
   BellRing,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
@@ -29,7 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { useSearchParams } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import {
   cancelDmsCheckoutApi,
   controllerDecideDmsRequestApi,
@@ -92,6 +93,7 @@ const REQ_STATUS_LABELS: Record<string, string> = {
 
 export default function DmsWorkspacePage() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get("tab");
@@ -120,7 +122,7 @@ export default function DmsWorkspacePage() {
   // 向导、抽屉与治理设置状态
   const [governanceOpen, setGovernanceOpen] = useState(false);
   const [governanceTab, setGovernanceTab] = useState<
-    "roles" | "switches" | "completeness"
+    "roles" | "switches" | "completeness" | "coding"
   >("roles");
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardAction, setWizardAction] = useState<DmsActionType>("publish");
@@ -455,6 +457,15 @@ export default function DmsWorkspacePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => navigate("/help?cat=dms")}
+            title="打开文控中心完整图文总体使用手册（含全部 8 大流程、角色权限与安全防呆）"
+          >
+            <BookOpen className="size-3.5 text-emerald-600" />
+            使用手册
+          </Button>
           {ov?.is_dms_admin && (
             <Button
               size="sm"
@@ -545,17 +556,32 @@ export default function DmsWorkspacePage() {
           <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
             <CardTitle className="flex items-center gap-1.5 text-sm text-sky-900 dark:text-sky-200">
               <Hash className="size-4" />
-              全公司受控文档标准编码规范（支持一键自动生成 + 逐一微调 + 另存新份绝不覆盖原文件）
+              全公司受控文档标准编码规范（支持自定义编码类型 + 逐级调整 + 一键自动生成 + 另存新份绝不覆盖原文件）
             </CardTitle>
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => setShowCodingRules(false)}
-              title="收起编码规范"
-            >
-              <X className="size-3.5" />
-              收起
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {ov?.is_dms_admin && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    setGovernanceTab("coding");
+                    setGovernanceOpen(true);
+                  }}
+                >
+                  <Settings2 className="size-3 text-primary" />
+                  修改编码类型与逐级规则
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setShowCodingRules(false)}
+                title="收起编码规范"
+              >
+                <X className="size-3.5" />
+                收起
+              </Button>
+            </div>
           </CardHeader>
           <CardContent className="grid gap-2 text-xs md:grid-cols-2 xl:grid-cols-3">
             {overviewQuery.isLoading ? (
@@ -601,9 +627,15 @@ export default function DmsWorkspacePage() {
           )}
           onStartAction={(act) => openWizard(act)}
           onToggleCodingRules={() => setShowCodingRules((v) => !v)}
-          onJumpTab={(t) => {
-            if (t === "approvals" && myPendingTotal > 0) {
-              setReqFilter("assigned_to_me");
+          onJumpTab={(t, nextReqFilter) => {
+            if (t === "approvals") {
+              if (nextReqFilter) {
+                setReqFilter(nextReqFilter);
+                setReqPage(1);
+              } else if (myPendingTotal > 0) {
+                setReqFilter("assigned_to_me");
+                setReqPage(1);
+              }
             }
             setSearchParams(t === "formal" ? {} : { tab: t }, { replace: true });
           }}
@@ -2346,6 +2378,12 @@ export default function DmsWorkspacePage() {
         isAdmin={Boolean(ov?.is_dms_admin)}
         onOpenGovernance={() => {
           setWizardOpen(false);
+          setGovernanceTab("roles");
+          setGovernanceOpen(true);
+        }}
+        onOpenCodingSettings={() => {
+          setWizardOpen(false);
+          setGovernanceTab("coding");
           setGovernanceOpen(true);
         }}
         departments={ov?.departments ?? []}

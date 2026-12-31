@@ -17,6 +17,7 @@ from app.schemas.dms import (
     DmsChangeRequestListResponse,
     DmsCheckoutDraftRequest,
     DmsCodingRuleItem,
+    DmsCodingRulesUpdateRequest,
     DmsCompletenessRuleItem,
     DmsCompletenessRuleListResponse,
     DmsCompletenessRulesUpdateRequest,
@@ -245,18 +246,58 @@ async def browse_zone_folders_endpoint(
 @router.get(
     "/coding-rules",
     response_model=list[DmsCodingRuleItem],
-    summary="获取全域 6 大受控区标准文档编码规范（规则公式、示例与分类/部门缩写表）",
+    summary="获取全域 6 大受控区标准文档编码规范（规则公式、示例与可自定义分类/部门缩写表）",
 )
 async def list_coding_rules_endpoint(
     _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
 ) -> list[DmsCodingRuleItem]:
-    return [DmsCodingRuleItem(**r) for r in dms_service.get_coding_rules_catalog()]
+    rules = await dms_service.get_effective_coding_rules_catalog(db)
+    return [DmsCodingRuleItem(**r) for r in rules]
+
+
+@router.put(
+    "/governance/coding-rules",
+    response_model=list[DmsCodingRuleItem],
+    summary="保存全域 6 大受控区自定义编码类型与逐级规则（仅管理员）",
+)
+async def update_coding_rules_endpoint(
+    payload: DmsCodingRulesUpdateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> list[DmsCodingRuleItem]:
+    rules = await dms_service.update_coding_rules(
+        db,
+        rules=[item.model_dump() for item in payload.rules],
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return [DmsCodingRuleItem(**r) for r in rules]
+
+
+@router.post(
+    "/governance/coding-rules/reset-defaults",
+    response_model=list[DmsCodingRuleItem],
+    summary="一键恢复全域 6 大受控区默认编码类型与规则（仅管理员）",
+)
+async def reset_coding_rules_endpoint(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> list[DmsCodingRuleItem]:
+    rules = await dms_service.reset_coding_rules(
+        db,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return [DmsCodingRuleItem(**r) for r in rules]
 
 
 @router.post(
     "/generate-doc-code",
     response_model=DmsGenerateCodeResponse,
-    summary="按全域编码规则自动分配 1~50 个不冲突的标准文档编码（含可分段编辑明细）",
+    summary="按全域可配置编码规则自动分配 1~50 个不冲突的标准文档编码（支持自定义类型码与逐级调整）",
 )
 async def generate_doc_code_endpoint(
     payload: DmsGenerateCodeRequest,
@@ -271,6 +312,8 @@ async def generate_doc_code_endpoint(
         project_subdir=payload.project_subdir,
         category=payload.category,
         ai_category=payload.ai_category,
+        custom_type_code=payload.custom_type_code,
+        custom_prefix=payload.custom_prefix,
         count=payload.count,
         exclude_codes=payload.exclude_codes,
     )

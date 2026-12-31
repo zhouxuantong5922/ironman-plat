@@ -72,9 +72,23 @@ export interface DmsZoneBrowseResponse {
 export interface DmsCodingRuleItem {
   readonly root_zone: DmsRootZone;
   readonly label: string;
+  readonly prefix: string;
+  readonly include_year: boolean;
+  readonly year_format: "YYYY" | "YY";
+  readonly seq_digits: number;
   readonly formula: string;
   readonly example: string;
   readonly description: string;
+  readonly code_map: Readonly<Record<string, string>>;
+}
+
+export interface DmsCodingRuleUpdateItem {
+  readonly root_zone: DmsRootZone;
+  readonly prefix: string;
+  readonly include_year: boolean;
+  readonly year_format: "YYYY" | "YY";
+  readonly seq_digits: number;
+  readonly description?: string;
   readonly code_map: Readonly<Record<string, string>>;
 }
 
@@ -624,6 +638,23 @@ export const fetchDmsZoneFolders = (rootZone: DmsRootZone, subpath?: string) => 
   );
 };
 
+export const fetchDmsCodingRules = () =>
+  dmsFetchJson<readonly DmsCodingRuleItem[]>("/api/dms/coding-rules");
+
+export const updateDmsCodingRulesApi = (
+  rules: readonly DmsCodingRuleUpdateItem[],
+) =>
+  dmsFetchJson<readonly DmsCodingRuleItem[]>("/api/dms/governance/coding-rules", {
+    method: "PUT",
+    body: JSON.stringify({ rules }),
+  });
+
+export const resetDmsCodingRulesApi = () =>
+  dmsFetchJson<readonly DmsCodingRuleItem[]>(
+    "/api/dms/governance/coding-rules/reset-defaults",
+    { method: "POST" },
+  );
+
 export const generateDmsDocCodesApi = (payload: {
   readonly root_zone: DmsRootZone;
   readonly dept_name?: string;
@@ -631,6 +662,8 @@ export const generateDmsDocCodesApi = (payload: {
   readonly project_subdir?: string;
   readonly category?: string;
   readonly ai_category?: string;
+  readonly custom_type_code?: string;
+  readonly custom_prefix?: string;
   readonly count?: number;
   readonly exclude_codes?: readonly string[];
 }) =>
