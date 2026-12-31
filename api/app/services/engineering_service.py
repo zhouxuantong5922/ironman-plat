@@ -667,7 +667,15 @@ async def query_ys_material_stock_readonly(
                 text(
                     """
                     SELECT material_code,
-                           COALESCE(SUM(qty), 0) AS total_qty,
+                           COALESCE(SUM(COALESCE(
+                               NULLIF(qty, 0),
+                               CASE WHEN raw_payload IS NOT NULL AND raw_payload ~ '^\\s*\\{' THEN COALESCE(
+                                   NULLIF(raw_payload::jsonb ->> 'currentqty', '')::numeric,
+                                   NULLIF(raw_payload::jsonb ->> 'currentQty', '')::numeric,
+                                   NULLIF(raw_payload::jsonb ->> 'availableqty', '')::numeric
+                               ) END,
+                               0
+                           )), 0) AS total_qty,
                            MAX(synced_at) AS last_synced
                     FROM sync_ys_records
                     WHERE unit_key = 'scm_current_stock'

@@ -49,6 +49,8 @@ _UNIVERSAL_REMOTE_CACHE: dict[str, tuple[float, set[str], set[str]]] = {}
 _REMOTE_KEY_CACHE_TTL_SECONDS = 1800.0
 # 三层分级对账阈值：平日夜间单表活跃行数超过该阈值时，对支持 pubts 的大表启用滑动时间窗对称差集核对（默认 180 天），周六晚执行全历史深扫
 _WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD = 30000
+# 易失性全量快照表（用友侧频繁整体重算/清零，允许平日全量远端差集收口且不受 >50% 切片保护误拦）
+_VOLATILE_SNAPSHOT_UNITS = frozenset({"scm_current_stock", "mfg_plan_order"})
 _WEEKDAY_WINDOW_BUFFER_DAYS = 2
 # 夜间对账单表失败后最大自动重试次数与冷却分钟数
 _NIGHTLY_RETRY_MAX_ATTEMPTS = 3
@@ -456,7 +458,8 @@ async def _fetch_remote_keys_for_anchors(
         separator=meta.business_key_extract.separator if meta.business_key_extract else "|",
         normalize=meta.business_key_extract.normalize if meta.business_key_extract else "trim_upper",
     )
-    qps = max(1, min(2, int(settings.YS_SYNC_QPS_LIMIT or 2) - 1))
+    # 固定 1 req/s（1.1s 间隔 ≈ 54 次/分），严格低于用友单接口 60 次/分免费上限，消除夜间 429 限流
+    qps = 1
     limiter = AsyncQpsLimiter(qps, db_global=True)
     token_manager = YonSuiteTokenManager()
     url = f"{settings.YS_BASE_URL.rstrip('/')}{api_cfg['path']}"
@@ -606,12 +609,13 @@ async def _fetch_remote_keys_universal(
     if cached is not None and (now_mono - cached[0]) < _REMOTE_KEY_CACHE_TTL_SECONDS:
         return done_status, cached[1], cached[2]
 
-    qps = max(1, min(2, int(settings.YS_SYNC_QPS_LIMIT or 2) - 1))
+    # 固定 1 req/s（≈54 次/分 < 用友 60 次/分上限）+ page_size=200（请求量减半），彻底根治 429
+    qps = 1
     runner = YsMirrorSyncRunner(qps_limit=qps)
     remote_uids: set[str] = set()
     remote_biz_keys: set[str] = set()
     page = 1
-    page_size = 100
+    page_size = 200
     completed_cleanly = False
     reported_total: int | None = None
 
@@ -1330,10 +1334,12 @@ async def run_unit_nightly_auto_reconcile(
     applied_window_days: int | None = None
     allow_remote = force_remote or (settings.YS_SYNC_MODE or "mock").lower() == "live"
     is_anchor_batch = meta.anchor_key_extract is not None and bool(meta.upstream_anchor_table)
+    is_volatile_snapshot = unit_key in _VOLATILE_SNAPSHOT_UNITS
     is_weekday_heavy = (
         not force_remote
         and not is_weekly_global
         and not is_anchor_batch
+        and not is_volatile_snapshot
         and active_row_cnt > _WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD
     )
     pubts_fetch_start: str | None = None
@@ -1386,7 +1392,7 @@ async def run_unit_nightly_auto_reconcile(
                     pubts_fetch_start=pubts_fetch_start,
                     pubts_fetch_end_lt=pubts_fetch_end_lt,
                 ),
-                timeout=300.0 if is_weekly_global else 180.0,
+                timeout=300.0 if (is_weekly_global or is_volatile_snapshot) else 180.0,
             )
             if is_anchor_batch and remote_status == "completed":
                 checked_pids = set(remote_product_ids)
@@ -1429,6 +1435,12 @@ async def run_unit_nightly_auto_reconcile(
             cat == "deleted_remote"
             and len(cat_ids) > 1000
             and (len(cat_ids) / del_remote_denom) > 0.50
+            and not (
+                is_volatile_snapshot
+                and remote_status == "completed"
+                and remote_row_uids is not None
+                and len(remote_row_uids) > 0
+            )
         ):
             partial_window_tripped = True
             counts[cat] = 0

@@ -594,8 +594,18 @@ async def snapshot_current_stock_daily(
                 r.material_code,
                 r.material_name,
                 r.project_code,
-                COALESCE(r.qty, 0),
-                COALESCE(NULLIF(r.raw_payload::jsonb ->> 'availableqty', '')::numeric, COALESCE(r.qty, 0)),
+                COALESCE(
+                    NULLIF(r.raw_payload::jsonb ->> 'currentqty', '')::numeric,
+                    NULLIF(r.raw_payload::jsonb ->> 'currentQty', '')::numeric,
+                    COALESCE(r.qty, 0)
+                ),
+                COALESCE(
+                    NULLIF(r.raw_payload::jsonb ->> 'availableqty', '')::numeric,
+                    NULLIF(r.raw_payload::jsonb ->> 'availableQty', '')::numeric,
+                    NULLIF(r.raw_payload::jsonb ->> 'currentqty', '')::numeric,
+                    NULLIF(r.raw_payload::jsonb ->> 'currentQty', '')::numeric,
+                    COALESCE(r.qty, 0)
+                ),
                 COALESCE(r.raw_payload::jsonb, '{}'::jsonb),
                 '/yonbip/scm/stock/QueryCurrentStocksByCondition',
                 (now() AT TIME ZONE 'UTC')

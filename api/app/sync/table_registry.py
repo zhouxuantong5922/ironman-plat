@@ -212,7 +212,7 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
         anchor_filter_enabled=True,
         anchor_key_extract=KeyExtractRule(fields=["productId", "productCode"]),
         business_key_extract=KeyExtractRule(
-            fields=["bomId", "versionCode", "bomComponent_productCode"]
+            fields=["bomId", "versionCode", "bomComponent_productCode", "bomComponentId"]
         ),
         freeze_condition=FreezeCondition(
             type="all_upstream_terminal",
@@ -229,7 +229,12 @@ _OVERRIDES: dict[str, TableSyncMeta] = {
             categories=["orphan", "deleted_remote", "duplicate"],
             orphan_rule="no_active_anchor",
             duplicate_keep="latest_pubts",
-            remote_key_fields=["bomId", "versionCode", "bomComponent_productCode"],
+            remote_key_fields=[
+                "bomId",
+                "versionCode",
+                "bomComponent_productCode",
+                "bomComponentId",
+            ],
             remote_check_batch_size=50,
             remote_check_page_size=500,
             default_action="soft_delete",
@@ -558,19 +563,25 @@ async def ensure_keys_backfilled(db: AsyncSession, unit_key: str) -> int:
     anchor_expr = _key_expr_sql(meta.anchor_key_extract)
     if biz_expr is None and anchor_expr is None:
         return 0
-    missing_clause = " OR ".join(
-        part
-        for part in (
-            "r.biz_key IS NULL" if biz_expr is not None else "",
-            "r.anchor_key IS NULL" if anchor_expr is not None else "",
-        )
-        if part
-    )
+    missing_parts: list[str] = []
     set_parts: list[str] = []
-    if biz_expr is not None:
-        set_parts.append(f"biz_key = COALESCE(r.biz_key, {biz_expr})")
+    if biz_expr is not None and meta.business_key_extract is not None:
+        sep = meta.business_key_extract.separator.replace("'", "''")
+        expected_seps = max(0, len(meta.business_key_extract.fields) - 1)
+        if expected_seps > 0:
+            stale_biz = (
+                f"(r.biz_key IS NULL OR "
+                f"(LENGTH(r.biz_key) - LENGTH(REPLACE(r.biz_key, '{sep}', ''))) < {expected_seps})"
+            )
+            missing_parts.append(stale_biz)
+            set_parts.append(f"biz_key = CASE WHEN {stale_biz} THEN {biz_expr} ELSE r.biz_key END")
+        else:
+            missing_parts.append("r.biz_key IS NULL")
+            set_parts.append(f"biz_key = COALESCE(r.biz_key, {biz_expr})")
     if anchor_expr is not None:
+        missing_parts.append("r.anchor_key IS NULL")
         set_parts.append(f"anchor_key = COALESCE(r.anchor_key, {anchor_expr})")
+    missing_clause = " OR ".join(missing_parts)
     # [YS_SYNC_V126_BATCHED_BACKFILL] 先极速检测是否有待回填行，再按 5000 行分批更新，
     # 避免采购订单等 4 万+ 行大表单条 UPDATE 锁表超时导致前端 Failed to fetch
     plain_missing = missing_clause.replace("r.", "")

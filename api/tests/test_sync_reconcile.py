@@ -35,9 +35,23 @@ def test_registry_bom_metadata_and_keys() -> None:
             "bomId": 2001,
             "versionCode": "1.03",
             "bomComponent_productCode": " c01 ",
+            "bomComponentId": "9001",
         },
     )
-    assert biz == "2001|1.03|C01"
+    assert biz == "2001|1.03|C01|9001"
+    biz_line2, _ = compute_record_keys(
+        "mfg_bom",
+        {
+            "productId": 1001,
+            "productCode": "imx-001",
+            "bomId": 2001,
+            "versionCode": "1.03",
+            "bomComponent_productCode": " c01 ",
+            "bomComponentId": "9002",
+        },
+    )
+    assert biz_line2 == "2001|1.03|C01|9002"
+    assert biz != biz_line2
     assert anchor == "1001|IMX-001"
     so_biz, so_anchor = compute_record_keys(
         "sales_order",
@@ -1001,4 +1015,247 @@ async def test_v170_weekday_180d_window_sentinel_and_closed_loop_units() -> None
         ys_sync.UNIT_API_CONFIG_MAP.pop(u_heavy, None)
         ys_sync.UNIT_INC_CONTRACT_MAP.pop(u_heavy, None)
         table_registry._OVERRIDES.pop(u_heavy, None)
+        await main_engine.dispose()
+
+
+def test_stock_and_plan_order_qty_extraction() -> None:
+    """回归：scm_current_stock 取 currentqty/availableqty，mfg_plan_order 取 suggestPlanQuantity。"""
+    _, _, stock_qty, _ = ys_sync._extract_normalized_fields(
+        "scm_current_stock",
+        "paged",
+        {"currentqty": 125.5, "availableqty": 120.0},
+    )
+    assert stock_qty == 125.5
+
+    _, _, stock_avail, _ = ys_sync._extract_normalized_fields(
+        "scm_current_stock",
+        "paged",
+        {"availableqty": 48},
+    )
+    assert stock_avail == 48.0
+
+    _, _, plan_qty, _ = ys_sync._extract_normalized_fields(
+        "mfg_plan_order",
+        "data_paged",
+        {"suggestPlanQuantity": 320.25, "originQuantity": 300},
+    )
+    assert plan_qty == 320.25
+
+
+@pytest.mark.asyncio
+async def test_bom_multiline_upgrade_and_stock_snapshot_fallback() -> None:
+    """回归：
+    1) mfg_bom 同料多行（不同 bomComponentId）旧 3 段 biz_key 自动升级为 4 段，零误判重复；
+    2) sync_stock_daily_snapshot 在历史 scm_current_stock.qty=0 时正确读取 raw_payload.currentqty；
+    3) 易失快照域（_VOLATILE_SNAPSHOT_UNITS）在远端完整返回时允许 >50% 幽灵行清理。
+    """
+    from datetime import date
+
+    from app.sync.ys_audit_sync import snapshot_current_stock_daily
+
+    test_bom_ids = ["ysr-bom-ml-1", "ysr-bom-ml-2"]
+    test_stock_id = "ysr-stk-fallback-1"
+    test_snap_dt = date(2099, 12, 31)
+    now = utc_now_naive()
+    try:
+        async with MainSessionLocal() as db:
+            await db.execute(
+                text("DELETE FROM sync_ys_records WHERE id IN (:a, :b, :c)"),
+                {"a": test_bom_ids[0], "b": test_bom_ids[1], "c": test_stock_id},
+            )
+            await db.execute(
+                text(
+                    "DELETE FROM ods_ys.inv_current_stock_daily_snapshot "
+                    "WHERE snapshot_date = :dt AND row_uid = :uid"
+                ),
+                {"dt": test_snap_dt, "uid": "wh1::mat-fb-1"},
+            )
+            # 插入 2 条旧 3 段 biz_key 冲突的同料多行 BOM（实际 bomComponentId 不同）
+            for idx, (rid, comp_id) in enumerate(
+                [(test_bom_ids[0], "C-LINE-1"), (test_bom_ids[1], "C-LINE-2")], start=1
+            ):
+                raw = (
+                    f'{{"bomId":"BOM999","versionCode":"1.0","bomComponent_productCode":"MAT-DUP",'
+                    f'"bomComponentId":"{comp_id}","productId":"PID999","productCode":"P-999"}}'
+                )
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sync_ys_records (
+                            id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                            material_code, qty, amount, is_mock, raw_payload, synced_at,
+                            sync_status, is_frozen, biz_key, anchor_key
+                        ) VALUES (
+                            :id, 'mfg', 'mfg_bom', :uid, 'BOM999', :lid, 'P-999',
+                            'MAT-DUP', :qty, 0, false, :raw, :now,
+                            'active', false, 'BOM999|1.0|MAT-DUP', 'PID999|P-999'
+                        )
+                        """
+                    ),
+                    {
+                        "id": rid,
+                        "uid": f"BOM999::{comp_id}",
+                        "lid": comp_id,
+                        "qty": idx * 5,
+                        "raw": raw,
+                        "now": now,
+                    },
+                )
+            # 插入 1 条 qty=0 但 raw_payload.currentqty=88.5 的历史现存量
+            await db.execute(
+                text(
+                    """
+                    INSERT INTO sync_ys_records (
+                        id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                        material_code, qty, amount, is_mock, raw_payload, synced_at,
+                        sync_status, is_frozen
+                    ) VALUES (
+                        :id, 'scm', 'scm_current_stock', 'wh1::mat-fb-1', 'wh1', 'mat-fb-1', 'MAT-FB-1',
+                        'MAT-FB-1', 0, 0, false, :raw, :now,
+                        'active', false
+                    )
+                    """
+                ),
+                {
+                    "id": test_stock_id,
+                    "raw": '{"currentqty":88.5,"availableqty":80.0}',
+                    "now": now,
+                },
+            )
+            await db.commit()
+
+            upgraded = await table_registry.ensure_keys_backfilled(db, "mfg_bom")
+            assert upgraded >= 2
+            keys = set(
+                (
+                    await db.execute(
+                        text("SELECT biz_key FROM sync_ys_records WHERE id IN (:a, :b)"),
+                        {"a": test_bom_ids[0], "b": test_bom_ids[1]},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert keys == {
+                "BOM999|1.0|MAT-DUP|C-LINE-1",
+                "BOM999|1.0|MAT-DUP|C-LINE-2",
+            }
+
+            await snapshot_current_stock_daily(db, snapshot_date=test_snap_dt)
+            snap = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT current_qty, available_qty
+                        FROM ods_ys.inv_current_stock_daily_snapshot
+                        WHERE snapshot_date = :dt AND row_uid = 'wh1::mat-fb-1'
+                        """
+                    ),
+                    {"dt": test_snap_dt},
+                )
+            ).mappings().one()
+            assert float(snap["current_qty"]) == 88.5
+            assert float(snap["available_qty"]) == 80.0
+
+            await db.execute(
+                text("DELETE FROM sync_ys_records WHERE id IN (:a, :b, :c)"),
+                {"a": test_bom_ids[0], "b": test_bom_ids[1], "c": test_stock_id},
+            )
+            await db.execute(
+                text(
+                    "DELETE FROM ods_ys.inv_current_stock_daily_snapshot "
+                    "WHERE snapshot_date = :dt AND row_uid = 'wh1::mat-fb-1'"
+                ),
+                {"dt": test_snap_dt},
+            )
+            await db.commit()
+    finally:
+        await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_volatile_snapshot_prune_over_50_percent() -> None:
+    """回归：mfg_plan_order 等易失快照域在远端完整返回时，允许平日清理 >50% 幽灵堆积行。"""
+    assert "mfg_plan_order" in reconcile_service._VOLATILE_SNAPSHOT_UNITS
+    assert "scm_current_stock" in reconcile_service._VOLATILE_SNAPSHOT_UNITS
+    old_fetch_univ = reconcile_service._fetch_remote_keys_universal
+    old_mode = settings.YS_SYNC_MODE
+    old_thresh = reconcile_service._WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD
+    old_is_weekly = reconcile_service._is_weekly_global_reconcile_night
+    old_vol = reconcile_service._VOLATILE_SNAPSHOT_UNITS
+
+    u_snap = "pytest_volatile_snap"
+    table_registry._OVERRIDES[u_snap] = TableSyncMeta(
+        unit_key=u_snap,
+        title="易失快照测试",
+        domain_group="mfg",
+        sync_category="anchor_driven",
+        reconcile=ReconcileRule(
+            enabled=True,
+            categories=["deleted_remote", "duplicate"],
+            duplicate_keep="latest_pubts",
+            purge_days_default=0,
+            allow_purge=True,
+        ),
+    )
+    ys_sync.UNIT_API_CONFIG_MAP[u_snap] = {"path": "/mock/snap", "style": "data_paged"}
+    ys_sync.UNIT_INC_CONTRACT_MAP[u_snap] = {"tier": "B", "filter_mode": "date_window"}
+    reconcile_service._VOLATILE_SNAPSHOT_UNITS = old_vol | {u_snap}
+    reconcile_service._WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD = 1
+    reconcile_service._is_weekly_global_reconcile_night = lambda _dt=None: False  # type: ignore[assignment]
+    settings.YS_SYNC_MODE = "live"
+
+    async def fake_universal(db, unit_key, meta, **kwargs):
+        return "completed", set(), {"KEEP_UID_1"}
+
+    reconcile_service._fetch_remote_keys_universal = fake_universal  # type: ignore[assignment]
+    try:
+        async with MainSessionLocal() as db:
+            await _cleanup(db, u_snap)
+            now = utc_now_naive()
+            # 1 条保留 + 3 条幽灵行（75% 判删）
+            for uid in ("KEEP_UID_1", "GHOST_1", "GHOST_2", "GHOST_3"):
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO sync_ys_records (
+                            id, domain_group, unit_key, row_uid, doc_id, line_id, doc_code,
+                            qty, amount, is_mock, raw_payload, synced_at, sync_status, is_frozen
+                        ) VALUES (
+                            :id, 'mfg', :u, :uid, :uid, '', :uid,
+                            1, 0, false, '{}', :now, 'active', false
+                        )
+                        """
+                    ),
+                    {"id": f"ysr-vs-{uid}", "u": u_snap, "uid": uid, "now": now},
+                )
+            await db.commit()
+
+            res = await reconcile_service.run_unit_nightly_auto_reconcile(
+                db, u_snap, force_remote=False
+            )
+            assert res["remote_status"] == "completed"
+            assert res["purged"] == 3
+
+            left = set(
+                (
+                    await db.execute(
+                        text("SELECT row_uid FROM sync_ys_records WHERE unit_key = :u"),
+                        {"u": u_snap},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert left == {"KEEP_UID_1"}
+            await _cleanup(db, u_snap)
+    finally:
+        reconcile_service._VOLATILE_SNAPSHOT_UNITS = old_vol
+        reconcile_service._WEEKDAY_HEAVY_TABLE_ROW_THRESHOLD = old_thresh
+        reconcile_service._is_weekly_global_reconcile_night = old_is_weekly  # type: ignore[assignment]
+        reconcile_service._fetch_remote_keys_universal = old_fetch_univ  # type: ignore[assignment]
+        settings.YS_SYNC_MODE = old_mode
+        ys_sync.UNIT_API_CONFIG_MAP.pop(u_snap, None)
+        ys_sync.UNIT_INC_CONTRACT_MAP.pop(u_snap, None)
+        table_registry._OVERRIDES.pop(u_snap, None)
         await main_engine.dispose()

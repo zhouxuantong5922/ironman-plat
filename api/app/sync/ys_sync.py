@@ -966,6 +966,16 @@ def _extract_normalized_fields(
                 "qty",
             ),
         )
+    elif domain == "scm_current_stock":
+        qty_opt = _pick_first_float(
+            item,
+            ("currentqty", "currentQty", "availableqty", "availableQty", "qty", "subQty"),
+        )
+    elif domain == "mfg_plan_order":
+        qty_opt = _pick_first_float(
+            item,
+            ("suggestPlanQuantity", "originQuantity", "inputQty", "qty", "subQty"),
+        )
     else:
         qty_opt = _pick_first_float(
             item, ("qty", "subQty", "BomComponent_quantity", "OrderProduct_quantity")
@@ -2414,6 +2424,7 @@ class YsMirrorSyncRunner:
         is_backfill_phase = False
         slice_state: dict[str, Any] | None = None
         full_start: datetime | None = None
+        full_only_scan_start: datetime | None = None
         reconcile_soft_delete = False
         diff_escalate = False
         skip_reason: str | None = None
@@ -2497,20 +2508,27 @@ class YsMirrorSyncRunner:
             start_page = int(page_in_month)
 
         def _setup_incremental(escalate: bool = False) -> None:
-            nonlocal phase, fast_incremental, incremental_cursor, start_page, diff_escalate
+            nonlocal phase, fast_incremental, incremental_cursor, start_page, diff_escalate, full_only_scan_start
             phase = "incremental"
             diff_escalate = escalate
+            is_full_only_inc = str(get_unit_inc_contract(domain).get("filter_mode") or "") == "full_only"
             if api_style in ("paged", "efi_paged", "page_pager", "voucher_pager"):
                 fast_incremental = True
                 inc_lower: str | None = None
                 inc_page = 1
                 resumed = False
+                resumed_scan_start: datetime | None = None
                 if bf_marker.startswith(INC_MARKER_PREFIX):
                     parts = bf_marker.split("|")
-                    if len(parts) == 3 and parts[2].isdigit() and parts[1]:
+                    if len(parts) >= 3 and parts[2].isdigit() and parts[1]:
                         inc_lower = parts[1]
                         inc_page = max(1, int(parts[2]))
                         resumed = True
+                        if len(parts) >= 4 and parts[3]:
+                            try:
+                                resumed_scan_start = datetime.strptime(parts[3][:19], FMT_DT)
+                            except ValueError:
+                                resumed_scan_start = None
                 if resumed and inc_lower and current_cursor:
                     try:
                         low_dt = datetime.strptime(inc_lower[:19], FMT_DT)
@@ -2522,6 +2540,8 @@ class YsMirrorSyncRunner:
                 if resumed and inc_lower:
                     incremental_cursor = inc_lower
                     start_page = inc_page
+                    if is_full_only_inc:
+                        full_only_scan_start = resumed_scan_start
                 else:
                     base_dt: datetime | None = None
                     if current_cursor:
@@ -2533,6 +2553,8 @@ class YsMirrorSyncRunner:
                         base_dt = now + timedelta(hours=8) - timedelta(days=3)
                     incremental_cursor = (base_dt - timedelta(days=1)).strftime(FMT_DT)
                     start_page = 1
+                    if is_full_only_inc:
+                        full_only_scan_start = now
             else:
                 if current_cursor:
                     try:
@@ -3266,11 +3288,15 @@ class YsMirrorSyncRunner:
                             },
                         )
                     elif is_live and fast_incremental and uc_exists:
-                        marker_inc = (
-                            None
-                            if is_done_now
-                            else f"{INC_MARKER_PREFIX}{incremental_cursor}|{page + 1}"
-                        )
+                        if is_done_now:
+                            marker_inc = None
+                        elif full_only_scan_start is not None:
+                            marker_inc = (
+                                f"{INC_MARKER_PREFIX}{incremental_cursor}|{page + 1}|"
+                                f"{full_only_scan_start.strftime(FMT_DT)}"
+                            )
+                        else:
+                            marker_inc = f"{INC_MARKER_PREFIX}{incremental_cursor}|{page + 1}"
                         await db.execute(
                             text(
                                 """
@@ -3315,6 +3341,47 @@ class YsMirrorSyncRunner:
                 probed_total = await self.probe_remote_total(client, domain)
                 if probed_total is not None:
                     latest_remote_total = probed_total
+                # 现存量等 full_only 实时快照在从第 1 页完整翻完末页后，零额外 API 清理远端已清零幽灵行
+                if (
+                    domain == "scm_current_stock"
+                    and full_only_scan_start is not None
+                    and upserted_rows > 0
+                ):
+                    cutoff = full_only_scan_start - timedelta(seconds=2)
+                    touched_rows = int(
+                        (
+                            await db.execute(
+                                text(
+                                    """
+                                    SELECT COUNT(*)
+                                    FROM sync_ys_records
+                                    WHERE unit_key = :domain
+                                      AND is_mock = false
+                                      AND synced_at >= :cutoff
+                                    """
+                                ),
+                                {"domain": domain, "cutoff": cutoff},
+                            )
+                        ).scalar()
+                        or 0
+                    )
+                    if touched_rows > 0 and (
+                        not latest_remote_total
+                        or touched_rows >= int(latest_remote_total * 0.90)
+                    ):
+                        del_res = await db.execute(
+                            text(
+                                """
+                                DELETE FROM sync_ys_records
+                                WHERE unit_key = :domain
+                                  AND is_mock = false
+                                  AND is_frozen = false
+                                  AND synced_at < :cutoff
+                                """
+                            ),
+                            {"domain": domain, "cutoff": cutoff},
+                        )
+                        soft_deleted_rows = int(del_res.rowcount or 0)
                 local_after = int(
                     (await db.execute(text(count_sql), {"domain": domain})).scalar() or 0
                 )
