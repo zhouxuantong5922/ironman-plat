@@ -1055,7 +1055,7 @@ def _serialize_doc(r: Any, *, version_count: int = 1) -> dict[str, Any]:
         "mime_type": r["mime_type"],
         "sha256": r["sha256"],
         "nas_path": nas_path,
-        "synology_open_url": build_synology_web_url(nas_path=nas_path),
+        "synology_open_url": build_synology_web_url(nas_path=nas_path, is_dir=False),
         "smb_source_hint": r["smb_source_hint"],
         "owner_user_id": r["owner_user_id"],
         "owner_name": r["owner_name"],
@@ -1171,8 +1171,8 @@ def _serialize_request(r: Any) -> dict[str, Any]:
         "mime_type": str(r["mime_type"]) if r.get("mime_type") else None,
         "inbox_nas_path": str(inbox_path) if inbox_path else None,
         "target_nas_path": str(target_path) if target_path else None,
-        "synology_inbox_url": build_synology_web_url(nas_path=str(inbox_path)) if inbox_path else None,
-        "synology_target_url": build_synology_web_url(nas_path=str(target_path)) if target_path else None,
+        "synology_inbox_url": build_synology_web_url(nas_path=str(inbox_path), is_dir=False) if inbox_path else None,
+        "synology_target_url": build_synology_web_url(nas_path=str(target_path), is_dir=False) if target_path else None,
         "applicant_id": str(r.get("applicant_id") or ""),
         "applicant_name": str(r.get("applicant_name") or ""),
         "manager_id": str(r["manager_id"]) if r.get("manager_id") else None,
@@ -1215,7 +1215,7 @@ def _serialize_checkout(r: Any) -> dict[str, Any]:
         "source_formal_nas_path": str(r["source_formal_nas_path"]),
         "draft_nas_path": draft_path,
         "draft_file_name": str(r["draft_file_name"]),
-        "synology_open_url": build_synology_web_url(nas_path=draft_path),
+        "synology_open_url": build_synology_web_url(nas_path=draft_path, is_dir=False),
         "status": str(r["status"]),
         "request_id": r["request_id"],
         "created_at": _iso(r["created_at"]) or "",
@@ -2009,7 +2009,10 @@ async def browse_user_home_files(
             "isdir": bool(it["isdir"]),
             "size": int(it.get("size") or 0),
             "mtime": int(it.get("mtime") or 0),
-            "synology_open_url": build_synology_web_url(nas_path=str(it["path"])),
+            "synology_open_url": build_synology_web_url(
+                nas_path=str(it["path"]),
+                is_dir=bool(it.get("isdir")),
+            ),
         }
         for it in raw_items
     ]
@@ -2018,7 +2021,7 @@ async def browse_user_home_files(
         "home_root": user_root,
         "current_path": current_path,
         "parent_path": parent_path,
-        "synology_home_url": build_synology_web_url(nas_path=current_path),
+        "synology_home_url": build_synology_web_url(nas_path=current_path, is_dir=True),
         "synology_mode": eff_mode,
         "items": items,
     }
@@ -2055,7 +2058,10 @@ async def browse_zone_folders(
             "isdir": True,
             "size": 0,
             "mtime": int(it.get("mtime") or 0),
-            "synology_open_url": build_synology_web_url(nas_path=str(it["path"])),
+            "synology_open_url": build_synology_web_url(
+                nas_path=str(it["path"]),
+                is_dir=bool(it.get("isdir")),
+            ),
         }
         for it in raw_items
         if bool(it.get("isdir"))
@@ -2067,7 +2073,7 @@ async def browse_zone_folders(
         "current_path": current_path,
         "parent_path": parent_path,
         "relative_subpath": clean_sub,
-        "synology_open_url": build_synology_web_url(nas_path=current_path),
+        "synology_open_url": build_synology_web_url(nas_path=current_path, is_dir=True),
         "synology_mode": eff_mode,
         "folders": folders,
     }
@@ -2153,7 +2159,7 @@ async def create_coded_copy_in_home(
         "copy_nas_path": copy_nas_path,
         "copy_file_name": copy_file_name,
         "doc_code": norm_code,
-        "synology_open_url": build_synology_web_url(nas_path=copy_nas_path),
+        "synology_open_url": build_synology_web_url(nas_path=copy_nas_path, is_dir=False),
         "source_preserved": True,
         "message": f"已在您的 home 另存新编码副本：{copy_file_name}（原文件 {src_name} 完整保留，未被覆盖）。",
     }
@@ -2809,7 +2815,7 @@ async def get_dms_overview(
             "label": zlabel,
             "description": zdesc,
             "nas_root": _zone_root_path(zkey),
-            "synology_open_url": build_synology_web_url(nas_path=_zone_root_path(zkey)),
+            "synology_open_url": build_synology_web_url(nas_path=_zone_root_path(zkey), is_dir=True),
             "doc_count": zone_counts.get(zkey, 0),
             "categories": zcats,
         }
@@ -2834,7 +2840,7 @@ async def get_dms_overview(
         "synology_mode": (settings.SYNOLOGY_MODE or "mock").strip().lower(),
         "synology_base_url": settings.SYNOLOGY_BASE_URL.strip(),
         "synology_web_url": synology_web_url,
-        "synology_home_url": build_synology_web_url(nas_path=user_home_nas_path),
+        "synology_home_url": build_synology_web_url(nas_path=user_home_nas_path, is_dir=True),
         "my_nas_username": my_nas_username,
         "dingtalk_notify_mode": (settings.DINGTALK_SYNC_MODE or "mock").strip().lower(),
         "can_view_smb_source": can_view_smb,
@@ -2979,7 +2985,7 @@ async def get_document_detail(db: AsyncSession, doc_id: str) -> dict[str, Any]:
                 "mime_type": v["mime_type"],
                 "sha256": v["sha256"],
                 "nas_path": str(v["nas_path"]),
-                "synology_open_url": build_synology_web_url(nas_path=str(v["nas_path"])),
+                "synology_open_url": build_synology_web_url(nas_path=str(v["nas_path"]), is_dir=False),
                 "status": str(v["status"]),
                 "author_name": v["author_name"],
                 "manager_name": v["manager_name"],
@@ -3385,7 +3391,7 @@ def _evaluate_project_completeness(
                     "title": str(d["title"]),
                     "current_version": str(d["current_version"]),
                     "file_name": str(d["file_name"]),
-                    "synology_open_url": build_synology_web_url(nas_path=str(d["nas_path"])),
+                    "synology_open_url": build_synology_web_url(nas_path=str(d["nas_path"]), is_dir=False),
                 }
             )
 
@@ -3527,7 +3533,7 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
                 "project_name": pname,
                 "business_line": bline,
                 "smb_source_hint": f"P:\\{bline}\\{pcode}_{pname}\\工程源图_CAD与SW",
-                "synology_folder_url": build_synology_web_url(nas_path=nas_proj_dir),
+                "synology_folder_url": build_synology_web_url(nas_path=nas_proj_dir, is_dir=True),
                 "total_active_docs": 0,
                 "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
             },
@@ -3581,7 +3587,7 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
                                 "project_name": pname,
                                 "business_line": "项目主库",
                                 "smb_source_hint": f"P:\\{top_name}\\工程源图_CAD与SW",
-                                "synology_folder_url": build_synology_web_url(nas_path=top_path),
+                                "synology_folder_url": build_synology_web_url(nas_path=top_path, is_dir=True),
                                 "total_active_docs": 0,
                                 "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
                             }
@@ -3603,7 +3609,7 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
                                 "project_name": pname,
                                 "business_line": top_name,
                                 "smb_source_hint": f"P:\\{top_name}\\{dir_name}\\工程源图_CAD与SW",
-                                "synology_folder_url": build_synology_web_url(nas_path=dir_path),
+                                "synology_folder_url": build_synology_web_url(nas_path=dir_path, is_dir=True),
                                 "total_active_docs": 0,
                                 "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
                             }

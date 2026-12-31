@@ -1,6 +1,6 @@
 # 数据库表结构变更台账（SCHEMA_CHANGELOG）
 
-> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-31 06:24 UTC）。
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2026-12-31 06:46 UTC）。
 > 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
 
 ## 版本演进总览
@@ -30,6 +30,7 @@
 | 21 | `d4e5f6a7b8c0` | `c3d4e5f6a7b9` | DMS governance settings, delegation log, withdrawn status, and RBAC dms_controller/dms_manager support. | `dms_governance_settings` | +`dms_change_requests.delegation_log` |
 | 22 | `e5f6a7b8c9d1` | `d4e5f6a7b8c0` | DMS project document completeness rules table with Ironman initial defaults. | `dms_project_completeness_rules` | - |
 | 23 | `f6a7b8c9d0e2` | `e5f6a7b8c9d1` | DMS custom coding rules JSONB column on dms_governance_settings. | - | +`dms_governance_settings.coding_rules` |
+| 24 | `a7b8c9d0e1f3` | `f6a7b8c9d0e2` | DMS directory-to-manager/controller approval routes JSONB column on dms_governance_settings. | - | +`dms_governance_settings.directory_approval_routes` |
 
 ## 发版前 DDL 干跑预览命令（不修改数据库）
 

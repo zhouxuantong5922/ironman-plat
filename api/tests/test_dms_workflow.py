@@ -173,7 +173,7 @@ async def test_dms_nas_native_control_plane_full_lifecycle() -> None:
             home_root = home_data["home_root"]
             assert home_root == "/homes/ceshiyuangong"
             assert home_data["synology_home_url"].startswith("http://192.168.60.205:5000/")
-            assert "openfile%3D/home" in home_data["synology_home_url"]
+            assert "openfile%3D%2Fhome%2F" in home_data["synology_home_url"]
             assert "/homes/" not in home_data["synology_home_url"]
 
             # 2) 移交前实时校验：源图 .SLDPRT 拦截 + 非规范文件名警告 + 规范文件名通过
@@ -1596,3 +1596,31 @@ async def test_dms_admin_visibility_and_24h_overdue_reminders() -> None:
             user_ids=[u["id"] for u in users.values()],
         )
         await main_engine.dispose()
+
+
+def test_build_synology_web_url_dir_trailing_slash_and_encoding() -> None:
+    """单元测试：群晖 DSM 7 FileStation3 跳转 URL 必须为目录补齐尾斜杠并编码 %2F，文件路径不加尾斜杠。"""
+    from urllib.parse import unquote
+
+    from app.integrations.synology_client import build_synology_web_url
+
+    # 1. 顶层共享目录（如 /PUB_公司制度与公共区）必须带尾斜杠且 `/` 编码为 `%2F`
+    u_pub = build_synology_web_url(nas_path="/PUB_公司制度与公共区", is_dir=True)
+    assert "launchParam=openfile%3D%2FPUB_" in u_pub
+    assert u_pub.endswith("%2F")
+    assert unquote(u_pub).endswith("openfile=/PUB_公司制度与公共区/")
+
+    # 2. 个人 home 目录（自动映射 /homes/<user> -> /home/）带尾斜杠
+    u_home = build_synology_web_url(nas_path="/homes/zhaoyinhong/Backup/ZHAOYINHONG", is_dir=True)
+    assert unquote(u_home).endswith("openfile=/home/Backup/ZHAOYINHONG/")
+    assert "/homes/" not in unquote(u_home)
+
+    # 3. 文件路径不加尾斜杠，让 FileStation 打开其父目录并定位文件
+    u_file = build_synology_web_url(
+        nas_path="/PUB_公司制度与公共区/公司制度/TR-PUB-ZD-2026-001_通讯录_V1.0.xlsx",
+        is_dir=False,
+    )
+    assert not u_file.endswith("%2F")
+    assert unquote(u_file).endswith(
+        "openfile=/PUB_公司制度与公共区/公司制度/TR-PUB-ZD-2026-001_通讯录_V1.0.xlsx"
+    )

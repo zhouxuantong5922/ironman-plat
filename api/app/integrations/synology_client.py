@@ -635,14 +635,22 @@ class SynologyClient:
         )
 
 
-def build_synology_web_url(*, nas_path: str | None = None) -> str:
+def build_synology_web_url(
+    *,
+    nas_path: str | None = None,
+    is_dir: bool | None = None,
+) -> str:
     """构造可配置的群晖 Web 端跳转 URL（上传/查看/下载流量全部转出到群晖自身）。
 
-    重要：后端服务账号调 FileStation API 使用 `/homes/<全拼>/...`，但员工浏览器登录
-    群晖 File Station 时个人目录入口为 `/home`（普通员工无权打开 `/homes`，管理员打开
-    `/homes/<全拼>` 也会落在 `/homes` 总列表），因此跳转到浏览器前自动将
-    `/homes/<全拼>(/<子路径>)?` 映射为 `/home(/<子路径>)?`。
+    重要（群晖 DSM 7 FileStation3 协议要点）：
+    1. 个人目录映射：后端服务账号调 API 用 `/homes/<全拼>/...`，浏览器跳转前自动映射为
+       员工自己的 `/home(/<子路径>)?`；
+    2. 目录尾斜杠铁律：FileStation3 的 `openfile=<path>` 会把最后一个 `/` 之后视为文件名并打开
+       其父目录；若打开的是目录（尤其是顶级共享目录 `/PUB_公司制度与公共区` 或 `/home`），
+       缺少尾斜杠 `/` 会被截成空路径并弹出「指定的目的地文件夹已不存在」。因此目录路径必须以 `/`
+       结尾，文件路径则不加尾斜杠，并对 `launchParam` 整体做 URL 编码（含 `%2F`）。
     """
+    import re
     from urllib.parse import quote
 
     base = (
@@ -653,6 +661,7 @@ def build_synology_web_url(*, nas_path: str | None = None) -> str:
     if not nas_path:
         return base
 
+    raw_ends_slash = nas_path.strip().endswith("/")
     norm = "/" + nas_path.strip("/")
     homes_root = "/" + (settings.SYNOLOGY_HOMES_ROOT or "/homes").strip("/")
     if norm == homes_root:
@@ -665,7 +674,21 @@ def build_synology_web_url(*, nas_path: str | None = None) -> str:
     else:
         browser_path = norm
 
-    return f"{base}/?launchApp=SYNO.SDS.App.FileStation3.Instance&launchParam=openfile%3D{quote(browser_path)}"
+    # 判定目录还是文件：显式 is_dir 优先；未指定时按尾斜杠或末段无扩展名自动识别目录
+    if is_dir is None:
+        last_seg = browser_path.rstrip("/").rsplit("/", 1)[-1]
+        has_file_ext = bool(re.search(r"\.[A-Za-z0-9]{1,8}$", last_seg))
+        treat_as_dir = raw_ends_slash or not has_file_ext
+    else:
+        treat_as_dir = bool(is_dir)
+
+    if treat_as_dir:
+        browser_path = browser_path.rstrip("/") + "/"
+    else:
+        browser_path = browser_path.rstrip("/")
+
+    encoded_param = quote(f"openfile={browser_path}", safe="")
+    return f"{base}/?launchApp=SYNO.SDS.App.FileStation3.Instance&launchParam={encoded_param}"
 
 
 def json_list_param(items: list[str]) -> str:
