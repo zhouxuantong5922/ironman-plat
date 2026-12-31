@@ -47,6 +47,7 @@ async def send_dingtalk_work_card(
             "channel": "dingtalk_work_card",
             "mode": mode,
             "status": "skipped_no_recipient",
+            "error": "接收人账号缺少 dingtalk_userid（请确认其使用钉钉扫码账号且已同步通讯录）",
             "recipients": [],
             "title": title,
             "action_url": action_url,
@@ -73,11 +74,19 @@ async def send_dingtalk_work_card(
         }
 
     if mode != "live" or not agent_id or not settings.dingtalk_oauth_configured:
+        missing_reasons: list[str] = []
+        if mode != "live":
+            missing_reasons.append(f"DINGTALK_SYNC_MODE={mode}（需设为 live）")
+        if not agent_id:
+            missing_reasons.append("未配置 DINGTALK_AGENT_ID")
+        if not settings.dingtalk_oauth_configured:
+            missing_reasons.append("未配置 DINGTALK_CLIENT_ID / SECRET")
         dingtalk_rate_limiter.record_notify_sent()
         return {
             "channel": "dingtalk_work_card",
             "mode": "mock",
             "status": "mock_sent",
+            "error": "未实际推送钉钉：" + "、".join(missing_reasons),
             "recipients": clean_ids,
             "title": title,
             "action_url": action_url,
@@ -135,7 +144,7 @@ async def send_dingtalk_work_card(
                     "channel": "dingtalk_work_card",
                     "mode": "live",
                     "status": "failed",
-                    "error": str(body.get("errmsg") or body)[:200],
+                    "error": f"errcode={body.get('errcode')}: {body.get('errmsg') or body}"[:240],
                     "recipients": clean_ids,
                     "title": title,
                     "sent_at": now_iso,

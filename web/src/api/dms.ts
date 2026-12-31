@@ -522,6 +522,20 @@ export const updateDmsRoleMembersApi = (payload: {
     body: JSON.stringify(payload),
   });
 
+export const testDmsDingtalkNotifyApi = () =>
+  dmsFetchJson<{
+    readonly diagnostics: {
+      readonly dingtalk_sync_mode: string;
+      readonly agent_id_configured: boolean;
+      readonly oauth_configured: boolean;
+      readonly platform_public_url: string;
+      readonly my_dingtalk_userid: string | null;
+    };
+    readonly receipt: Readonly<Record<string, unknown>>;
+  }>("/api/dms/governance/test-notify", {
+    method: "POST",
+  });
+
 export const fetchDmsHomeFiles = (subpath?: string | null) => {
   const sp = new URLSearchParams();
   // subpath 为 null/undefined 时不传参（由后端自动定位默认同步目录 Backup[/<电脑名>]）；
@@ -689,15 +703,23 @@ export const fetchDmsRequests = (params?: {
   readonly status?: string;
   readonly mine_only?: boolean;
   readonly assigned_to_me?: boolean;
+  readonly q?: string;
+  readonly page?: number;
+  readonly page_size?: number;
 }) => {
   const sp = new URLSearchParams();
   if (params?.status && params.status !== "all") sp.set("status", params.status);
   if (params?.mine_only) sp.set("mine_only", "true");
   if (params?.assigned_to_me) sp.set("assigned_to_me", "true");
+  if (params?.q) sp.set("q", params.q);
+  if (params?.page) sp.set("page", String(params.page));
+  if (params?.page_size) sp.set("page_size", String(params.page_size));
   const qs = sp.toString();
   return dmsFetchJson<{
     readonly items: readonly DmsChangeRequestItem[];
     readonly total: number;
+    readonly page: number;
+    readonly page_size: number;
   }>(`/api/dms/requests${qs ? `?${qs}` : ""}`);
 };
 

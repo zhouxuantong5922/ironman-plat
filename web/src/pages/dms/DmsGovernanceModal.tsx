@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  BellRing,
   CheckCircle2,
   Loader2,
   Lock,
@@ -13,6 +14,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   fetchDmsGovernanceSettings,
   fetchDmsRoleMembers,
+  testDmsDingtalkNotifyApi,
   updateDmsGovernanceSettingsApi,
   updateDmsRoleMembersApi,
 } from "../../api/dms";
@@ -46,6 +48,11 @@ export function DmsGovernanceModal({
 
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [testingNotify, setTestingNotify] = useState(false);
+  const [notifyTestRes, setNotifyTestRes] = useState<{
+    readonly ok: boolean;
+    readonly text: string;
+  } | null>(null);
 
   const settingsQuery = useQuery({
     queryKey: ["dms", "governance-settings"],
@@ -391,6 +398,68 @@ export function DmsGovernanceModal({
                     />
                   </div>
                 ))}
+              </div>
+
+              {/* 一键测试钉钉个人工作通知（asyncsend_v2） */}
+              <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/40 p-3.5 dark:border-sky-900 dark:bg-sky-950/20">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
+                      <BellRing className="size-3.5" />
+                      钉钉个人工作通知（asyncsend_v2）连通性自检
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      用于验证生产 `.env` 中 <code>DINGTALK_SYNC_MODE=live</code>、<code>DINGTALK_AGENT_ID</code> 与钉钉应用「发送工作通知」权限是否全部就绪（提交待审、退回给发起人、转委派均走此接口）。
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={testingNotify}
+                    onClick={async () => {
+                      setTestingNotify(true);
+                      setNotifyTestRes(null);
+                      try {
+                        const res = await testDmsDingtalkNotifyApi();
+                        const st = String(res.receipt.status || "");
+                        const err = res.receipt.error ? String(res.receipt.error) : "";
+                        const ok = st === "sent";
+                        setNotifyTestRes({
+                          ok,
+                          text: ok
+                            ? `✅ 发送成功！已向您的钉钉 (${res.diagnostics.my_dingtalk_userid}) 推送测试卡片（task_id=${String(res.receipt.task_id || "")}）。`
+                            : `⚠️ 未实际送达（status=${st}）：${err || "请检查配置"} | SYNC_MODE=${res.diagnostics.dingtalk_sync_mode}, AGENT_ID=${res.diagnostics.agent_id_configured ? "已配" : "未配"}, 我的dingtalk_userid=${res.diagnostics.my_dingtalk_userid || "空"}`,
+                        });
+                      } catch (e) {
+                        setNotifyTestRes({
+                          ok: false,
+                          text: e instanceof Error ? e.message : "测试接口调用失败",
+                        });
+                      } finally {
+                        setTestingNotify(false);
+                      }
+                    }}
+                  >
+                    {testingNotify ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <BellRing className="size-3 text-sky-600" />
+                    )}
+                    给自己发一条测试卡片
+                  </Button>
+                </div>
+                {notifyTestRes && (
+                  <div
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      notifyTestRes.ok
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200"
+                        : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
+                    }`}
+                  >
+                    {notifyTestRes.text}
+                  </div>
+                )}
               </div>
             </div>
           )}

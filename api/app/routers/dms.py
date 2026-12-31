@@ -162,6 +162,52 @@ async def update_dms_role_members_endpoint(
     )
 
 
+@router.post(
+    "/governance/test-notify",
+    summary="管理员一键测试钉钉个人工作通知卡片（asyncsend_v2）并诊断配置状态",
+)
+async def test_dms_dingtalk_notify_endpoint(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> dict[str, Any]:
+    from app.core.config import settings
+    from app.integrations.dingtalk_rate_limiter import dingtalk_rate_limiter
+    from app.services.dingtalk_notify_service import send_dingtalk_work_card
+
+    if not dms_service._is_platform_admin(user):
+        raise HTTPException(
+            status_code=403,
+            detail="仅平台管理员可触发钉钉工作通知连通性测试",
+        )
+    my_info = await dms_service._lookup_user_info(db, str(user.get("id") or ""))
+    dt_uid = my_info.get("dingtalk_userid")
+    base_url = _request_base_url(request)
+    receipt = await send_dingtalk_work_card(
+        dingtalk_userids=[dt_uid] if dt_uid else [],
+        title="[测试] 铁人平台文控钉钉工作通知连通测试",
+        markdown_body=(
+            f"### 钉钉个人工作通知测试成功\n"
+            f"- **接收人**：{my_info.get('name') or user.get('name')}\n"
+            f"- **接口**：`asyncsend_v2`（最大并发 {settings.DINGTALK_MAX_CONCURRENCY} / QPS {settings.DINGTALK_QPS_LIMIT}）\n"
+            f"- **说明**：文控提交待审、主管/文控退回、转委派与上架完成均通过此通道精准通知到人。\n"
+        ),
+        action_title="打开文控中心",
+        action_url=f"{(settings.PLATFORM_PUBLIC_URL.strip() or base_url).rstrip('/')}/assets/nas?tab=approvals",
+    )
+    return {
+        "diagnostics": {
+            "dingtalk_sync_mode": (settings.DINGTALK_SYNC_MODE or "mock").strip().lower(),
+            "agent_id_configured": bool((settings.DINGTALK_AGENT_ID or "").strip()),
+            "oauth_configured": bool(settings.dingtalk_oauth_configured),
+            "platform_public_url": settings.PLATFORM_PUBLIC_URL.strip() or base_url,
+            "my_dingtalk_userid": dt_uid,
+            "rate_limiter": dingtalk_rate_limiter.snapshot(),
+        },
+        "receipt": receipt,
+    }
+
+
 @router.get(
     "/home-files",
     response_model=DmsHomeBrowseResponse,
@@ -487,26 +533,34 @@ async def list_dms_projects_endpoint(
 @router.get(
     "/requests",
     response_model=DmsChangeRequestListResponse,
-    summary="获取文控移交审批工单队列（支持仅看转给我的待办）",
+    summary="获取文控移交审批工单队列（支持关键词搜索、仅看转给我的待办与分页）",
 )
 async def list_dms_requests_endpoint(
     status: str | None = Query(default=None),
     mine_only: bool = Query(default=False),
     assigned_to_me: bool = Query(default=False),
+    q: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=200),
     limit: int = Query(default=80, ge=1, le=200),
     user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_main_db),
 ) -> DmsChangeRequestListResponse:
-    items = await dms_service.list_change_requests(
+    data = await dms_service.list_change_requests(
         db,
         status_filter=status,
         applicant_id=str(user.get("id")) if mine_only else None,
         assigned_user_id=str(user.get("id")) if assigned_to_me else None,
+        q=q,
+        page=page,
+        page_size=page_size,
         limit=limit,
     )
     return DmsChangeRequestListResponse(
-        items=[DmsChangeRequestItem(**i) for i in items],
-        total=len(items),
+        items=[DmsChangeRequestItem(**i) for i in data["items"]],
+        total=int(data["total"]),
+        page=int(data["page"]),
+        page_size=int(data["page_size"]),
     )
 
 

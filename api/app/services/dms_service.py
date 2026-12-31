@@ -1283,8 +1283,17 @@ async def _resolve_default_home_start_path(
     syno: SynologyClient,
     *,
     user_root: str,
+    nas_username: str = "",
+    display_name: str = "",
 ) -> tuple[str, list[dict[str, Any]] | None]:
-    """live 模式下自动定位员工同步目录（如 /homes/<全拼>/Backup 或其下唯一电脑名子目录），不存在则平滑回退到 user_root。"""
+    """live 模式下自动定位员工同步目录（/homes/<全拼>/Backup/<用户名标记文件夹>），不存在则平滑回退。
+
+    匹配优先级：
+    1. Backup 下名称与员工全拼账号（忽略大小写，如 ZHAOYINHONG）或中文姓名完全一致的子目录；
+    2. Backup 下名称包含员工全拼账号或中文姓名的子目录（如 ZHAOYINHONG-PC）；
+    3. Backup 下仅存在唯一 1 个子目录（典型单机备份目录）；
+    4. 否则停在 Backup 根目录；若连 Backup 也不存在，平滑回退到 /home 根目录。
+    """
     default_sub = (settings.SYNOLOGY_HOME_DEFAULT_SUBPATH or "").strip().strip("/")
     if not default_sub or syno.mode != "live":
         return user_root, None
@@ -1293,14 +1302,37 @@ async def _resolve_default_home_start_path(
         backup_items = await syno.list_folder(folder_path=backup_path)
     except HTTPException:
         return user_root, None
-    # 若 Backup 下刚好只有 1 个电脑名子目录且没有散落文件（Synology Drive 典型单机备份结构），再自动下钻一层直达
+
     dirs = [it for it in backup_items if it.get("isdir")]
-    files = [it for it in backup_items if not it.get("isdir")]
-    if len(dirs) == 1 and len(files) == 0:
-        pc_path = str(dirs[0]["path"])
+    if not dirs:
+        return backup_path, backup_items
+
+    u_low = nas_username.strip().lower()
+    d_name = display_name.strip()
+
+    picked: dict[str, Any] | None = None
+    # 1. 精确匹配全拼（不区分大小写，如 ZHAOYINHONG）或中文姓名
+    for d in dirs:
+        dn = str(d.get("name") or "").strip()
+        if (u_low and dn.lower() == u_low) or (d_name and dn == d_name):
+            picked = d
+            break
+    # 2. 包含匹配（如 ZHAOYINHONG-PC / PC-ZHAOYINHONG）
+    if picked is None:
+        for d in dirs:
+            dn = str(d.get("name") or "").strip()
+            if (u_low and u_low in dn.lower()) or (d_name and d_name in dn):
+                picked = d
+                break
+    # 3. 兜底：若 Backup 下仅有 1 个子文件夹，直接进入该文件夹
+    if picked is None and len(dirs) == 1:
+        picked = dirs[0]
+
+    if picked is not None:
+        target_path = str(picked["path"])
         try:
-            pc_items = await syno.list_folder(folder_path=pc_path)
-            return pc_path, pc_items
+            target_items = await syno.list_folder(folder_path=target_path)
+            return target_path, target_items
         except HTTPException:
             return backup_path, backup_items
     return backup_path, backup_items
@@ -1312,7 +1344,7 @@ async def browse_user_home_files(
     user: dict[str, Any],
     subpath: str | None = None,
 ) -> dict[str, Any]:
-    """只读浏览当前登录员工自己的群晖 /homes/<全拼>/ 目录（严禁跨人越权；首次打开优先直达 Backup 同步目录）。"""
+    """只读浏览当前登录员工自己的群晖 /homes/<全拼>/ 目录（严禁跨人越权；首次打开优先直达 Backup/<用户名> 同步目录）。"""
     nas_username = await resolve_user_nas_username(db, user)
     homes_root = (settings.SYNOLOGY_HOMES_ROOT or "/homes").rstrip("/")
     user_root = f"{homes_root}/{nas_username}"
@@ -1320,10 +1352,13 @@ async def browse_user_home_files(
 
     raw_items: list[dict[str, Any]] | None = None
     if subpath is None:
-        # 未显式指定 subpath：live 模式自动定位到 Backup[/<唯一电脑名>]
+        # 未显式指定 subpath：live 模式自动定位到 Backup/<用户名标记目录>
         async with SynologyClient(mode=eff_mode) as syno:
             current_path, preloaded = await _resolve_default_home_start_path(
-                syno, user_root=user_root
+                syno,
+                user_root=user_root,
+                nas_username=nas_username,
+                display_name=str(user.get("name") or ""),
             )
             raw_items = preloaded if preloaded is not None else await syno.list_folder(folder_path=current_path)
         clean_sub = (
@@ -2049,12 +2084,15 @@ async def get_dms_overview(
             try:
                 async with SynologyClient(mode="live") as syno:
                     user_home_nas_path, _ = await _resolve_default_home_start_path(
-                        syno, user_root=user_home_nas_path
+                        syno,
+                        user_root=user_home_nas_path,
+                        nas_username=my_nas_username,
+                        display_name=str(user.get("name") or ""),
                     )
             except Exception:
                 logger.debug("探测个人 Backup 同步目录失败，回退 /home 根目录", exc_info=True)
         else:
-            user_home_nas_path = f"{user_home_nas_path}/{default_home_sub}"
+            user_home_nas_path = f"{user_home_nas_path}/{default_home_sub}/{my_nas_username.upper()}"
     synology_web_url = (
         settings.SYNOLOGY_WEB_URL.strip()
         or settings.SYNOLOGY_BASE_URL.strip()
@@ -2814,10 +2852,16 @@ async def list_change_requests(
     status_filter: str | None = None,
     applicant_id: str | None = None,
     assigned_user_id: str | None = None,
+    q: str | None = None,
+    page: int = 1,
+    page_size: int | None = None,
     limit: int = 80,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     conds = ["1=1"]
-    params: dict[str, Any] = {"lim": max(1, min(200, int(limit)))}
+    eff_page = max(1, int(page))
+    eff_size = max(1, min(200, int(page_size if page_size is not None else limit)))
+    offset = (eff_page - 1) * eff_size
+    params: dict[str, Any] = {"lim": eff_size, "off": offset}
     if status_filter and status_filter != "all":
         conds.append("status = :st")
         params["st"] = status_filter
@@ -2830,12 +2874,29 @@ async def list_change_requests(
             "OR (status = 'pending_controller' AND controller_id = :auid))"
         )
         params["auid"] = assigned_user_id
+    if q and q.strip():
+        conds.append(
+            "(req_no ILIKE :q OR title ILIKE :q OR COALESCE(doc_code, '') ILIKE :q "
+            "OR applicant_name ILIKE :q OR COALESCE(controller_name, '') ILIKE :q "
+            "OR COALESCE(manager_name, '') ILIKE :q)"
+        )
+        params["q"] = f"%{q.strip()}%"
+    where_sql = " AND ".join(conds)
+    total = int(
+        (
+            await db.execute(
+                text(f"SELECT COUNT(*) FROM dms_change_requests WHERE {where_sql}"),
+                params,
+            )
+        ).scalar_one()
+        or 0
+    )
     rows = (
         await db.execute(
             text(
                 f"""
                 SELECT * FROM dms_change_requests
-                WHERE {' AND '.join(conds)}
+                WHERE {where_sql}
                 ORDER BY
                     CASE status
                         WHEN 'pending_controller' THEN 0
@@ -2843,13 +2904,18 @@ async def list_change_requests(
                         ELSE 2
                     END ASC,
                     created_at DESC
-                LIMIT :lim
+                LIMIT :lim OFFSET :off
                 """
             ),
             params,
         )
     ).mappings().all()
-    return [_serialize_request(r) for r in rows]
+    return {
+        "items": [_serialize_request(r) for r in rows],
+        "total": total,
+        "page": eff_page,
+        "page_size": eff_size,
+    }
 
 
 async def manager_decide_request(
@@ -2905,10 +2971,18 @@ async def manager_decide_request(
                 {"now": now, "cid": str(row["checkout_id"])},
             )
         app_info = await _lookup_user_info(db, str(row["applicant_id"]))
+        reject_reason = (comment or "").strip() or "请在个人 home 修订后重新移交"
         receipt = await send_dingtalk_work_card(
             dingtalk_userids=[app_info["dingtalk_userid"]] if app_info["dingtalk_userid"] else [],
             title=f"[文控退回] {title}",
-            markdown_body=f"部门主管 {actor.get('name')} 退回了 `{req_no}`：{comment or '请在个人 home 修订后重新移交'}",
+            markdown_body=(
+                f"### 您的文控移交单已被退回修改\n"
+                f"- **单号**：{req_no}\n"
+                f"- **文档**：{title}\n"
+                f"- **退回人**：部门主管 {actor.get('name') or '主管'}\n"
+                f"- **退回原因**：{reject_reason}\n"
+                f"- **后续指引**：请在个人群晖 home 修订完成后重新发起移交\n"
+            ),
             action_title="查看退回原因",
             action_url=_platform_action_url(base_url, req_no),
         )
@@ -3079,10 +3153,18 @@ async def controller_decide_and_execute(
                 {"now": now, "cid": str(row["checkout_id"])},
             )
         app_info = await _lookup_user_info(db, str(row["applicant_id"]))
+        reject_reason = (comment or "").strip() or "请按文控命名/目录/加密规范修订后重提"
         receipt = await send_dingtalk_work_card(
             dingtalk_userids=[app_info["dingtalk_userid"]] if app_info["dingtalk_userid"] else [],
             title=f"[文控核验退回] {title}",
-            markdown_body=f"文控专员 {actor.get('name')} 退回了 `{req_no}`：{comment or '请按命名/目录规范修订'}",
+            markdown_body=(
+                f"### 您的文控移交单已被文控退回修改\n"
+                f"- **单号**：{req_no}\n"
+                f"- **文档**：{title}\n"
+                f"- **退回人**：文控专员 {actor.get('name') or '文控'}\n"
+                f"- **退回原因**：{reject_reason}\n"
+                f"- **后续指引**：请在个人群晖 home 修改后重新发起移交\n"
+            ),
             action_title="查看退回说明",
             action_url=_platform_action_url(base_url, req_no),
         )

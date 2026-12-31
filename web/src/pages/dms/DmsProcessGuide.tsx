@@ -441,9 +441,10 @@ export function DmsProcessGuide({
     switch (userScenario) {
       case "publish":
         if (stepNum === 1) {
-          return synologyHomeUrl
-            ? { hint: "点击直接打开群晖 home ↗", externalHref: synologyHomeUrl }
-            : { hint: "点击发起移交选稿 →", onClick: () => onStartAction("publish") };
+          return {
+            hint: "点击打开移交选稿窗口（按需去群晖确认） →",
+            onClick: () => onStartAction("publish"),
+          };
         }
         if (stepNum === 2) {
           return {
