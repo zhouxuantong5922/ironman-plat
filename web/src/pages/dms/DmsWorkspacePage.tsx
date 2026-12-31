@@ -120,16 +120,19 @@ export default function DmsWorkspacePage() {
   const [reqPage, setReqPage] = useState<number>(1);
   const [reqPageSize, setReqPageSize] = useState<number>(20);
   const [detailReqId, setDetailReqId] = useState<string | null>(null);
+  const [workspaceFlash, setWorkspaceFlash] = useState(false);
   const workspaceTabsRef = useRef<HTMLDivElement | null>(null);
   const approvalsSectionRef = useRef<HTMLDivElement | null>(null);
 
   const scrollToWorkspace = () => {
+    setWorkspaceFlash(true);
     window.setTimeout(() => {
       workspaceTabsRef.current?.scrollIntoView({
         behavior: "smooth",
         block: "start",
       });
     }, 60);
+    window.setTimeout(() => setWorkspaceFlash(false), 1800);
   };
 
   const openApprovalDrawerWithSelfDelegate = (req: DmsChangeRequestItem) => {
@@ -469,66 +472,57 @@ export default function DmsWorkspacePage() {
   };
 
   return (
-    <div className="space-y-4">
-      {/* 顶栏标题 + 群晖直达 & 发起移交按钮 */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight">
-              群晖 NAS 文控移交与审核中心
-            </h1>
-            <Badge variant="secondary" className="text-[11px]">
-              零流量过平台 · 纯 NAS 内部移交/归档
-            </Badge>
-            <Badge variant="outline" className="font-mono text-[11px]">
-              NAS:{ov?.synology_mode || "mock"} · 我的目录:/homes/
-              {ov?.my_nas_username || "..."}
-            </Badge>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            上传、编辑与下载直接跳转群晖完成；本平台专注「选稿校验 → 移交待审 → 检出改版 → 主管/文控审批 → NAS 内部自动上架/冷库封存/移交 AI」。
-          </p>
+    <div className="space-y-2.5">
+      {/* 第 1 层：单行紧凑顶栏（标题 + 精简状态胶囊 + 全部主操作按钮合并同行，释放首屏空间） */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-lg font-bold tracking-tight">
+            群晖 NAS 文控移交与审核中心
+          </h1>
+          <Badge variant="outline" className="font-mono text-[10px]">
+            NAS:{ov?.synology_mode || "mock"} · /home/{ov?.my_nas_username || "..."}
+          </Badge>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Button
-            size="sm"
+            size="xs"
             variant="outline"
             onClick={() => navigate("/help?cat=dms")}
             title="打开文控中心完整图文总体使用手册（含全部 8 大流程、角色权限与安全防呆）"
           >
-            <BookOpen className="size-3.5 text-emerald-600" />
+            <BookOpen className="size-3 text-emerald-600" />
             使用手册
           </Button>
           {ov?.is_dms_admin && (
             <Button
-              size="sm"
+              size="xs"
               variant="outline"
               onClick={() => setGovernanceOpen(true)}
             >
-              <Settings2 className="size-3.5 text-primary" />
-              文控治理与人员设置
+              <Settings2 className="size-3 text-primary" />
+              治理与人员
             </Button>
           )}
           <Button
-            size="sm"
+            size="xs"
             variant={showCodingRules ? "secondary" : "outline"}
             onClick={() => setShowCodingRules((v) => !v)}
           >
-            <Hash className="size-3.5 text-sky-600" />
-            {showCodingRules ? "收起编码规范" : "编码规范速查"}
+            <Hash className="size-3 text-sky-600" />
+            {showCodingRules ? "收起编码规范" : "编码规范"}
           </Button>
           <Button
-            size="sm"
+            size="xs"
             variant={showGuide ? "secondary" : "outline"}
             onClick={() => setShowGuide((v) => !v)}
           >
-            <Sparkles className="size-3.5 text-amber-500" />
-            {showGuide ? "收起操作流程图" : "展开操作流程图"}
+            <Sparkles className="size-3 text-amber-500" />
+            {showGuide ? "收起流程图" : "展开流程图"}
             {showGuide ? (
-              <ChevronUp className="size-3.5" />
+              <ChevronUp className="size-3" />
             ) : (
-              <ChevronDown className="size-3.5" />
+              <ChevronDown className="size-3" />
             )}
           </Button>
           {ov?.synology_home_url ? (
@@ -536,24 +530,24 @@ export default function DmsWorkspacePage() {
               href={ov.synology_home_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border bg-background px-3 text-xs font-medium hover:bg-muted"
+              className="inline-flex h-7 items-center gap-1 rounded-md border bg-background px-2.5 text-[11px] font-medium hover:bg-muted"
             >
-              <ExternalLink className="size-3.5 text-sky-600" />
-              打开我的群晖 home
+              <ExternalLink className="size-3 text-sky-600" />
+              我的群晖 home
             </a>
           ) : (
             <Button
-              size="sm"
+              size="xs"
               variant="outline"
               disabled
-              title="正在读取群晖目录地址；若接口报错请先查看下方红色提示"
+              title="正在读取群晖目录地址"
             >
-              <ExternalLink className="size-3.5 text-muted-foreground" />
-              打开我的群晖 home
+              <ExternalLink className="size-3 text-muted-foreground" />
+              我的群晖 home
             </Button>
           )}
-          <Button size="sm" onClick={() => openWizard("publish")}>
-            <FilePlus2 className="size-4" />
+          <Button size="xs" onClick={() => openWizard("publish")}>
+            <FilePlus2 className="size-3.5" />
             发起 NAS 移交 / 审批
           </Button>
         </div>
@@ -584,14 +578,14 @@ export default function DmsWorkspacePage() {
         </Alert>
       )}
 
-      {/* 第 2 层：全局 KPI 统计概览条（置于流程指引之上，形成「全局统计 → 流程指引 → 业务工作台」清晰层级，支持一键点击钻取） */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+      {/* 第 2 层：超紧凑单行 KPI 钻取条（左右排布消灭空白，总高仅 ~42px，点击直达对应明细） */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
         {[
           {
             label: "现行唯一有效文档",
             val: ov?.active_documents ?? 0,
             tone: "text-emerald-600",
-            hint: "点击查看正式文件 →",
+            hint: "查看正式文件",
             active: currentTab === "formal",
             onClick: () => {
               setSelectedZone("");
@@ -607,7 +601,7 @@ export default function DmsWorkspacePage() {
             label: "待部门主管审批",
             val: ov?.pending_manager_count ?? 0,
             tone: "text-amber-600",
-            hint: "点击钻取待主管审批 →",
+            hint: "去主管审批",
             active: currentTab === "approvals" && reqFilter === "pending_manager",
             onClick: () => {
               setReqFilter("pending_manager");
@@ -621,7 +615,7 @@ export default function DmsWorkspacePage() {
             label: "待文控 NAS 移交",
             val: ov?.pending_controller_count ?? 0,
             tone: "text-blue-600",
-            hint: "点击钻取待文控核验 →",
+            hint: "去文控核验",
             active: currentTab === "approvals" && reqFilter === "pending_controller",
             onClick: () => {
               setReqFilter("pending_controller");
@@ -635,7 +629,7 @@ export default function DmsWorkspacePage() {
             label: "冷库归档历史版",
             val: ov?.archived_versions ?? 0,
             tone: "text-slate-600 dark:text-slate-300",
-            hint: "点击查看冷库追溯 →",
+            hint: "看冷库追溯",
             active: currentTab === "archive",
             onClick: () => {
               setShowGuide(false);
@@ -647,7 +641,7 @@ export default function DmsWorkspacePage() {
             label: "我的待修订草稿",
             val: ov?.my_checked_out_count ?? 0,
             tone: "text-primary",
-            hint: myCheckouts.length > 0 ? "点击去传递送审 →" : "点击去检出修改 →",
+            hint: myCheckouts.length > 0 ? "传递送审" : "检出修改",
             active: false,
             onClick: () => {
               if (myCheckouts.length > 0) {
@@ -662,16 +656,21 @@ export default function DmsWorkspacePage() {
             key={k.label}
             type="button"
             onClick={k.onClick}
-            className={`group rounded-xl border bg-card px-3.5 py-2.5 text-left shadow-2xs transition hover:-translate-y-0.5 hover:border-primary/60 hover:shadow-sm ${
+            title={`点击钻取：${k.hint}`}
+            className={`group flex items-center justify-between gap-2 rounded-lg border bg-card px-3 py-1.5 text-left shadow-2xs transition hover:border-primary/60 hover:bg-primary/[0.02] ${
               k.active ? "border-primary bg-primary/5 ring-1 ring-primary/30" : ""
             }`}
           >
-            <div className="text-[11px] text-muted-foreground">{k.label}</div>
-            <div className={`mt-0.5 font-mono text-lg font-bold ${k.tone}`}>
-              {k.val}
+            <div className="min-w-0">
+              <div className="truncate text-[11px] font-medium text-foreground">
+                {k.label}
+              </div>
+              <div className="text-[10px] text-primary/75 group-hover:text-primary">
+                {k.hint} →
+              </div>
             </div>
-            <div className="mt-1 text-[10px] font-medium text-primary/75 group-hover:text-primary">
-              {k.hint}
+            <div className={`shrink-0 font-mono text-xl font-bold leading-none ${k.tone}`}>
+              {k.val}
             </div>
           </button>
         ))}
@@ -852,13 +851,20 @@ export default function DmsWorkspacePage() {
       )}
 
       {/* 4 大工作台视角 */}
-      <div ref={workspaceTabsRef} className="scroll-mt-4">
+      <div
+        ref={workspaceTabsRef}
+        className={`scroll-mt-16 rounded-xl transition-all duration-300 ${
+          workspaceFlash
+            ? "ring-2 ring-amber-400/80 ring-offset-2 ring-offset-background"
+            : ""
+        }`}
+      >
       <Tabs
         value={currentTab}
         onValueChange={(v) => {
           setSearchParams(v === "formal" ? {} : { tab: v }, { replace: true });
         }}
-        className="w-full gap-4"
+        className="w-full gap-2.5"
       >
         <TabsList className="flex h-auto flex-wrap justify-start gap-1">
           <TabsTrigger value="formal" className="gap-1.5 px-3 py-1.5 text-xs sm:text-sm">

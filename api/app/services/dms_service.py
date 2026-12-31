@@ -2276,16 +2276,23 @@ async def get_dms_overview(
         or 0
     )
     uid_str = str(user.get("id") or "")
+    viewer_is_admin = _is_platform_admin(user)
+    req_scope_sql = (
+        ""
+        if viewer_is_admin
+        else "WHERE (applicant_id = :uid OR manager_id = :uid OR controller_id = :uid)"
+    )
     req_stats = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT
                     COUNT(*) FILTER (WHERE status = 'pending_manager') AS pm,
                     COUNT(*) FILTER (WHERE status = 'pending_controller') AS pc,
                     COUNT(*) FILTER (WHERE status = 'pending_manager' AND manager_id = :uid) AS my_pm,
                     COUNT(*) FILTER (WHERE status = 'pending_controller' AND controller_id = :uid) AS my_pc
                 FROM dms_change_requests
+                {req_scope_sql}
                 """
             ),
             {"uid": uid_str},
@@ -3679,6 +3686,7 @@ async def submit_transfer_request(
 async def list_change_requests(
     db: AsyncSession,
     *,
+    viewer: dict[str, Any] | None = None,
     status_filter: str | None = None,
     applicant_id: str | None = None,
     assigned_user_id: str | None = None,
@@ -3692,6 +3700,13 @@ async def list_change_requests(
     eff_size = max(1, min(200, int(page_size if page_size is not None else limit)))
     offset = (eff_page - 1) * eff_size
     params: dict[str, Any] = {"lim": eff_size, "off": offset}
+    # 严格行级可见性隔离：管理员可见全部；其余用户仅可见「指派给本人审核」或「本人发起」的工单，无关人员一律不可见
+    if viewer is not None and not _is_platform_admin(viewer):
+        viewer_uid = str(viewer.get("id") or "")
+        conds.append(
+            "(applicant_id = :viewer_uid OR manager_id = :viewer_uid OR controller_id = :viewer_uid)"
+        )
+        params["viewer_uid"] = viewer_uid
     if status_filter and status_filter != "all":
         conds.append("status = :st")
         params["st"] = status_filter

@@ -697,6 +697,7 @@ async def list_dms_requests_endpoint(
 ) -> DmsChangeRequestListResponse:
     data = await dms_service.list_change_requests(
         db,
+        viewer=user,
         status_filter=status,
         applicant_id=str(user.get("id")) if mine_only else None,
         assigned_user_id=str(user.get("id")) if assigned_to_me else None,

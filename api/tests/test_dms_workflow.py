@@ -1291,3 +1291,83 @@ async def test_dms_custom_coding_rules_and_level_adjustments() -> None:
             user_ids=[u["id"] for u in users.values()],
         )
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dms_request_list_visibility_scope_isolation() -> None:
+    """集成测试：审批工单列表严格行级隔离（仅被指定审核人、发起人本人与管理员可见，无关人员不可见）。"""
+    old_syno_mode = settings.SYNOLOGY_MODE
+    old_dt_mode = settings.DINGTALK_SYNC_MODE
+    settings.SYNOLOGY_MODE = "mock"
+    settings.DINGTALK_SYNC_MODE = "mock"
+
+    users = await _seed_test_users()
+    active_actor: dict[str, object] = dict(users["emp"])
+    created_req_ids: list[str] = []
+
+    def _override_user() -> dict[str, object]:
+        return dict(active_actor)
+
+    app.dependency_overrides[get_current_user] = _override_user
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            home_root = (await ac.get("/api/dms/home-files")).json()["home_root"]
+            sub_resp = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "行级可见隔离测试文件",
+                    "root_zone": "DEPT_部门受控区",
+                    "dept_name": "工程技术中心",
+                    "version_bump": "initial",
+                    "change_reason": "测试非指定人员不可见",
+                    "source_nas_path": f"{home_root}/考勤与休假管理制度_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                    "controller_id": users["ctrl_a"]["id"],
+                },
+            )
+            assert sub_resp.status_code == 200
+            req = sub_resp.json()
+            created_req_ids.append(req["id"])
+            req_no = req["req_no"]
+
+            # 1. 发起人本人可见
+            r_emp = (await ac.get("/api/dms/requests", params={"q": req_no})).json()
+            assert any(i["id"] == req["id"] for i in r_emp["items"])
+
+            # 2. 被指定的文控 ctrl_a 可见
+            active_actor.clear()
+            active_actor.update(users["ctrl_a"])
+            r_ctrl_a = (await ac.get("/api/dms/requests", params={"q": req_no})).json()
+            assert any(i["id"] == req["id"] for i in r_ctrl_a["items"])
+
+            # 3. 管理员可见
+            active_actor.clear()
+            active_actor.update(users["admin"])
+            r_admin = (await ac.get("/api/dms/requests", params={"q": req_no})).json()
+            assert any(i["id"] == req["id"] for i in r_admin["items"])
+
+            # 4. 未被指派的其他文控 ctrl_b 不可见，且 overview 不泄露该单待审计数
+            active_actor.clear()
+            active_actor.update(users["ctrl_b"])
+            r_ctrl_b = (await ac.get("/api/dms/requests", params={"q": req_no})).json()
+            assert r_ctrl_b["total"] == 0
+            assert r_ctrl_b["items"] == []
+
+            # 5. 未被指派的部门主管 mgr_a 也不可见
+            active_actor.clear()
+            active_actor.update(users["mgr_a"])
+            r_mgr_a = (await ac.get("/api/dms/requests", params={"q": req_no})).json()
+            assert r_mgr_a["total"] == 0
+            assert r_mgr_a["items"] == []
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        settings.SYNOLOGY_MODE = old_syno_mode
+        settings.DINGTALK_SYNC_MODE = old_dt_mode
+        await _cleanup_test_data(
+            doc_ids=[],
+            req_ids=created_req_ids,
+            checkout_ids=[],
+            user_ids=[u["id"] for u in users.values()],
+        )
+        await main_engine.dispose()

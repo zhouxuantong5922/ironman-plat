@@ -5,10 +5,8 @@ import {
   BellRing,
   Bot,
   CheckCircle2,
-  ClipboardCheck,
   CopyPlus,
   FilePlus2,
-  Search,
   Send,
   ShieldCheck,
   Sparkles,
@@ -366,7 +364,6 @@ interface DmsProcessGuideProps {
 }
 
 export function DmsProcessGuide({
-  myNasUsername,
   myCheckoutCount,
   pendingManagerCount,
   pendingControllerCount,
@@ -468,298 +465,188 @@ export function DmsProcessGuide({
     }
   };
 
+  const launch = getCurrentScenarioLaunch();
+
   return (
     <Card size="sm" className={`${activeDef.accentBorder} ${activeDef.accentBg}`}>
-      <CardContent className="space-y-3 p-3.5 text-xs">
-        {/* 第一层：普通用户 vs 文控/审批专员 角色 Tab（默认普通用户；文控/待审增加醒目标记） */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="flex items-center gap-1.5 font-semibold text-foreground">
-              <Sparkles className="size-4 text-amber-500" />
-              操作流程指引：
+      <CardContent className="space-y-2 px-3 py-2 text-xs">
+        {/* 第一层（合并原顶栏与原底栏 3 个合规徽章，零浪费空间） */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-foreground">
+              <Sparkles className="size-3.5 text-amber-500" />
+              操作流程：
             </span>
-            <div className="inline-flex rounded-lg border bg-background p-0.5">
+            <div className="inline-flex rounded-md border bg-background p-0.5">
               <button
                 type="button"
                 onClick={() => setRoleTab("user")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition ${
                   roleTab === "user"
                     ? "bg-primary text-primary-foreground shadow-2xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <User className="size-3.5" />
-                普通员工操作流程
-                <Badge
-                  variant={roleTab === "user" ? "secondary" : "outline"}
-                  className="px-1 py-0 text-[10px]"
-                >
-                  默认
-                </Badge>
+                <User className="size-3" />
+                普通员工
               </button>
               <button
                 type="button"
                 onClick={() => setRoleTab("controller")}
-                className={`relative inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                className={`relative inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition ${
                   roleTab === "controller"
                     ? "bg-amber-600 text-white shadow-2xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <ShieldCheck className="size-3.5" />
-                文控 / 主管审批流程
-                <Badge
-                  variant={roleTab === "controller" ? "secondary" : "outline"}
-                  className={
-                    roleTab === "controller"
-                      ? "bg-white/20 px-1 py-0 text-[10px] text-white"
-                      : "border-amber-400 px-1 py-0 text-[10px] text-amber-700 dark:text-amber-300"
-                  }
-                >
-                  文控标记
-                </Badge>
+                <ShieldCheck className="size-3" />
+                文控 / 主管审批
                 {pendingTotal > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                    <span className="size-1.5 animate-pulse rounded-full bg-white" />
+                  <span className="inline-flex items-center gap-0.5 rounded-full bg-rose-600 px-1.5 py-0 text-[10px] font-bold text-white">
                     待审 {pendingTotal}
                   </span>
                 )}
               </button>
             </div>
-          </div>
 
-          {/* 若为文控/管理员或存在待审工单，显示醒目文控提示标记条 */}
-          {(isControllerOrAdmin || pendingTotal > 0) && (
-            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-100/80 px-2.5 py-1 text-[11px] font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
-              <BellRing className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
-              <span>
-                <strong>【文控/审批标记】</strong>
-                {pendingTotal > 0
-                  ? `当前待主管审 ${pendingManagerCount} 笔 · 待文控核验 ${pendingControllerCount} 笔`
-                  : "您具备文控/管理权限，可切至「文控审批流程」查看核验要点"}
+            {/* 原底栏 3 个合规保障徽章合并到右侧空位 */}
+            <div className="hidden flex-wrap items-center gap-1 text-[10px] text-muted-foreground xl:flex">
+              <span className="inline-flex items-center gap-0.5 rounded border bg-background/80 px-1.5 py-0.5">
+                <CheckCircle2 className="size-2.5 text-emerald-600" />
+                直走群晖零卡顿
               </span>
-              {pendingTotal > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onJumpTab("approvals")}
-                  className="ml-1 rounded bg-amber-700 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-800"
-                >
-                  立即审批 →
-                </button>
-              )}
+              <span className="inline-flex items-center gap-0.5 rounded border bg-background/80 px-1.5 py-0.5">
+                <Archive className="size-2.5 text-amber-600" />
+                只移不删不覆盖
+              </span>
+              <span className="inline-flex items-center gap-0.5 rounded border bg-background/80 px-1.5 py-0.5">
+                <ShieldCheck className="size-2.5 text-sky-600" />
+                512B 绿盾防加密
+              </span>
             </div>
-          )}
-        </div>
-
-        {/* 第二层：当前角色下的具体动作场景按钮 */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {roleTab === "user"
-            ? USER_SCENARIOS.map((sc) => {
-                const selected = sc.key === userScenario;
-                return (
-                  <button
-                    key={sc.key}
-                    type="button"
-                    onClick={() => setUserScenario(sc.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                      selected
-                        ? "border-primary bg-primary text-primary-foreground shadow-xs"
-                        : "bg-background text-foreground hover:border-primary/50 hover:bg-muted/40"
-                    }`}
-                  >
-                    {userScenarioIcon(sc.key)}
-                    <span>{sc.label}</span>
-                    <span
-                      className={`rounded px-1 py-0.5 text-[10px] ${
-                        selected
-                          ? "bg-white/20 text-primary-foreground"
-                          : "bg-muted text-muted-foreground"
-                      }`}
-                    >
-                      {sc.buttonHint}
-                    </span>
-                  </button>
-                );
-              })
-            : CONTROLLER_SCENARIOS.map((sc) => {
-                const selected = sc.key === controllerScenario;
-                return (
-                  <button
-                    key={sc.key}
-                    type="button"
-                    onClick={() => setControllerScenario(sc.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                      selected
-                        ? "border-amber-600 bg-amber-600 text-white shadow-xs"
-                        : "bg-background text-foreground hover:border-amber-400 hover:bg-muted/40"
-                    }`}
-                  >
-                    {ctrlScenarioIcon(sc.key)}
-                    <span>{sc.label}</span>
-                    <span
-                      className={`rounded px-1 py-0.5 text-[10px] ${
-                        selected
-                          ? "bg-white/20 text-white"
-                          : "bg-muted text-muted-foreground"
-                      }`}
-                    >
-                      {sc.buttonHint}
-                    </span>
-                  </button>
-                );
-              })}
-        </div>
-
-        {/* 场景一句话摘要 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/85 px-3 py-1.5 text-[11px] text-muted-foreground">
-          <span>
-            <strong className="text-foreground">
-              {roleTab === "controller" ? "【文控/审批】" : ""}
-              {activeDef.label}：
-            </strong>
-            {activeDef.summary}
-          </span>
-          <span className="font-mono text-[10px]">
-            你的个人目录：/homes/{myNasUsername || "你的全拼"}/
-          </span>
-        </div>
-
-        {/* 第三层：4 步可视化横排流程图（同一流程的 4 张卡片点击均统一启动当前流程弹窗/审批台） */}
-        <div className="grid gap-2 md:grid-cols-4">
-          {(() => {
-            const launch = getCurrentScenarioLaunch();
-            const cardClass =
-              "group flex flex-1 cursor-pointer flex-col justify-between rounded-xl border bg-background p-3 text-left shadow-2xs transition hover:border-primary/60 hover:bg-primary/[0.03] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40";
-            return activeDef.steps.map((st, idx) => (
-              <div key={st.step} className="relative flex items-stretch gap-1.5">
-                <button
-                  type="button"
-                  onClick={launch.onClick}
-                  className={cardClass}
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span
-                        className={`flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white ${
-                          roleTab === "controller" ? "bg-amber-600" : "bg-primary"
-                        }`}
-                      >
-                        {st.step}
-                      </span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${st.whoTone}`}
-                      >
-                        {st.who}
-                      </span>
-                    </div>
-                    <div className="mt-2 text-xs font-semibold text-foreground group-hover:text-primary">
-                      {st.title}
-                    </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      {st.desc}
-                    </p>
-                  </div>
-                  <div className="mt-2.5 flex items-center justify-end gap-1 border-t border-dashed pt-1.5 text-[10px] font-medium text-primary/85 group-hover:text-primary">
-                    <span>{launch.hint}</span>
-                  </div>
-                </button>
-                {idx < activeDef.steps.length - 1 && (
-                  <div className="hidden items-center justify-center text-muted-foreground/70 md:flex">
-                    <ArrowRight className="size-4 shrink-0" />
-                  </div>
-                )}
-              </div>
-            ));
-          })()}
-        </div>
-
-        {/* 第四层：底部合规保障标签 + 仅保留与顶栏不重复的场景直达入口 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-            <Badge variant="outline" className="gap-1 font-normal">
-              <CheckCircle2 className="size-3 text-emerald-600" />
-              上传/看图/下载直走群晖零卡顿
-            </Badge>
-            <Badge variant="outline" className="gap-1 font-normal">
-              <Archive className="size-3 text-amber-600" />
-              全程只移不删 · 原文件永不覆盖
-            </Badge>
-            <Badge variant="outline" className="gap-1 font-normal">
-              <ShieldCheck className="size-3 text-sky-600" />
-              提交前 512B 绿盾加密自动检测拦截
-            </Badge>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {roleTab === "user" && userScenario === "publish" && (
-              <span className="text-[11px] text-muted-foreground">
-                请使用页面右上角「打开我的群晖 home」放文件，再点「发起 NAS 移交 / 审批」提交
-              </span>
-            )}
-
-            {roleTab === "user" && userScenario === "upgrade" && (
-              <>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => onJumpTab("formal")}
-                >
-                  <Search className="size-3" />
-                  找正式文档检出草稿
-                </Button>
-                {myCheckoutCount > 0 && (
-                  <Button
-                    size="xs"
-                    onClick={() => onStartAction("upgrade")}
-                  >
-                    <Send className="size-3.5" />
-                    传递草稿送审 ({myCheckoutCount})
-                  </Button>
-                )}
-              </>
-            )}
-
-            {roleTab === "user" && userScenario === "recode" && (
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => onJumpTab("formal")}
-              >
-                <CopyPlus className="size-3" />
-                去正式文档列表点「改编码另存新份」
-              </Button>
-            )}
-
-            {roleTab === "user" && userScenario === "to_ai" && (
-              <Button size="xs" onClick={() => onStartAction("to_ai")}>
-                <Bot className="size-3.5" />
-                发起转 AI 语料库移交
-              </Button>
-            )}
-
-            {roleTab === "user" && userScenario === "obsolete" && (
-              <Button
-                size="xs"
-                variant="destructive"
-                onClick={() => onStartAction("obsolete")}
-              >
-                <Ban className="size-3.5" />
-                发起作废移入冷库
-              </Button>
-            )}
-
-            {roleTab === "controller" && (
-              <Button
-                size="xs"
-                className="bg-amber-600 text-white hover:bg-amber-700"
+            {(isControllerOrAdmin || pendingTotal > 0) && pendingTotal > 0 && (
+              <button
+                type="button"
                 onClick={() => onJumpTab("approvals")}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-400 bg-amber-100/90 px-2 py-0.5 text-[11px] font-semibold text-amber-950 transition hover:bg-amber-200 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
               >
-                <ClipboardCheck className="size-3.5" />
-                进入审核与文控移交台
-                {pendingTotal > 0 ? ` (待处理 ${pendingTotal})` : ""}
-              </Button>
+                <BellRing className="size-3 text-amber-700 dark:text-amber-300" />
+                待主管 {pendingManagerCount} · 待文控 {pendingControllerCount} · 立即审批 →
+              </button>
             )}
+            <Button
+              size="xs"
+              className={
+                roleTab === "controller"
+                  ? "h-6 bg-amber-600 px-2.5 text-[11px] font-semibold text-white hover:bg-amber-700"
+                  : "h-6 px-2.5 text-[11px] font-semibold"
+              }
+              onClick={launch.onClick}
+            >
+              {launch.hint}
+            </Button>
           </div>
+        </div>
+
+        {/* 第二层：场景选择按钮（右侧顺带利用空位展示当前场景一句话说明） */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            {roleTab === "user"
+              ? USER_SCENARIOS.map((sc) => {
+                  const selected = sc.key === userScenario;
+                  return (
+                    <button
+                      key={sc.key}
+                      type="button"
+                      onClick={() => setUserScenario(sc.key)}
+                      title={sc.summary}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                        selected
+                          ? "border-primary bg-primary text-primary-foreground shadow-2xs"
+                          : "bg-background text-foreground hover:border-primary/50 hover:bg-muted/40"
+                      }`}
+                    >
+                      {userScenarioIcon(sc.key)}
+                      <span>{sc.label}</span>
+                      {sc.key === "upgrade" && myCheckoutCount > 0 && (
+                        <Badge
+                          variant={selected ? "secondary" : "outline"}
+                          className="px-1 py-0 text-[9px]"
+                        >
+                          {myCheckoutCount}
+                        </Badge>
+                      )}
+                    </button>
+                  );
+                })
+              : CONTROLLER_SCENARIOS.map((sc) => {
+                  const selected = sc.key === controllerScenario;
+                  return (
+                    <button
+                      key={sc.key}
+                      type="button"
+                      onClick={() => setControllerScenario(sc.key)}
+                      title={sc.summary}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                        selected
+                          ? "border-amber-600 bg-amber-600 text-white shadow-2xs"
+                          : "bg-background text-foreground hover:border-amber-400 hover:bg-muted/40"
+                      }`}
+                    >
+                      {ctrlScenarioIcon(sc.key)}
+                      <span>{sc.label}</span>
+                    </button>
+                  );
+                })}
+          </div>
+          <span className="hidden truncate text-[11px] text-muted-foreground 2xl:inline">
+            {activeDef.summary}
+          </span>
+        </div>
+
+        {/* 第三层：4 步超紧凑横排流程图（数字+标题同行，去掉底部 4 遍重复提示行；点击任意框格均统一启动该流程） */}
+        <div className="grid gap-1.5 md:grid-cols-4">
+          {activeDef.steps.map((st, idx) => (
+            <div key={st.step} className="relative flex items-stretch gap-1">
+              <button
+                type="button"
+                onClick={launch.onClick}
+                title={launch.hint}
+                className="group flex flex-1 cursor-pointer flex-col rounded-lg border bg-background px-2.5 py-2 text-left transition hover:border-primary/70 hover:bg-primary/[0.03] hover:shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className={`flex size-4.5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-white ${
+                        roleTab === "controller" ? "bg-amber-600" : "bg-primary"
+                      }`}
+                    >
+                      {st.step}
+                    </span>
+                    <span className="truncate text-[11px] font-semibold text-foreground group-hover:text-primary">
+                      {st.title}
+                    </span>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0 text-[9px] font-medium ${st.whoTone}`}
+                  >
+                    {st.who}
+                  </span>
+                </div>
+                <p className="mt-1 line-clamp-2 text-[10px] leading-snug text-muted-foreground">
+                  {st.desc}
+                </p>
+              </button>
+              {idx < activeDef.steps.length - 1 && (
+                <div className="hidden items-center justify-center text-muted-foreground/60 md:flex">
+                  <ArrowRight className="size-3.5 shrink-0" />
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       </CardContent>
     </Card>
