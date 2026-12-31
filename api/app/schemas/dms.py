@@ -514,11 +514,79 @@ class DmsProjectSummaryItem(BaseModel):
     synology_folder_url: str
     total_active_docs: int
     subdir_counts: dict[str, int]
+    required_total: int = 0
+    required_met: int = 0
+    optional_total: int = 0
+    optional_met: int = 0
+    completion_rate: int = 100
+    missing_required_names: list[str] = Field(default_factory=list)
 
 
 class DmsProjectListResponse(BaseModel):
     items: list[DmsProjectSummaryItem]
     total: int
+
+
+class DmsCompletenessRuleItem(BaseModel):
+    id: str | None = None
+    rule_code: str = Field(..., min_length=2, max_length=64)
+    name: str = Field(..., min_length=1, max_length=128)
+    business_line: str = Field(default="ALL", max_length=64)
+    project_subdir: str = Field(..., min_length=1, max_length=64)
+    keyword_patterns: list[str] = Field(default_factory=list)
+    file_exts: list[str] = Field(default_factory=list)
+    min_count: int = Field(default=1, ge=1, le=50)
+    is_required: bool = True
+    sort_order: int = Field(default=10, ge=0, le=9999)
+    is_active: bool = True
+    description: str | None = Field(default=None, max_length=500)
+    updated_by: str | None = None
+    updated_at: str | None = None
+
+
+class DmsCompletenessRuleListResponse(BaseModel):
+    items: list[DmsCompletenessRuleItem]
+    total: int
+
+
+class DmsCompletenessRulesUpdateRequest(BaseModel):
+    items: list[DmsCompletenessRuleItem] = Field(..., min_length=1, max_length=50)
+
+
+class DmsProjectCompletenessCheckItem(BaseModel):
+    rule_code: str
+    name: str
+    project_subdir: str
+    keyword_patterns: list[str] = Field(default_factory=list)
+    file_exts: list[str] = Field(default_factory=list)
+    min_count: int
+    matched_count: int
+    is_required: bool
+    satisfied: bool
+    description: str | None = None
+    matched_docs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DmsProjectCompletenessResponse(BaseModel):
+    project_code: str
+    project_name: str
+    business_line: str
+    required_total: int
+    required_met: int
+    optional_total: int
+    optional_met: int
+    completion_rate: int
+    is_complete: bool
+    items: list[DmsProjectCompletenessCheckItem]
+
+
+class DmsPdfRenderTriggerResponse(BaseModel):
+    mode: Literal["hook_dispatched", "manual_transfer_fallback"]
+    document_id: str
+    doc_code: str
+    source_file_name: str
+    target_pdf_subdir: str = "正式发布图纸_PDF"
+    message: str
 
 
 class DmsReviewerOption(BaseModel):

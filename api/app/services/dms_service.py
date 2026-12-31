@@ -126,11 +126,11 @@ DEPT_SHORT_CODES: dict[str, str] = {
 }
 
 PROJ_SUBDIR_CODES: dict[str, str] = {
-    "正式发布图纸_PDF": "DWG",
+    "正式发布图纸_PDF": "PDF",
     "BOM与采购清单": "BOM",
     "商务与合同": "CON",
     "质量与现场交付": "QA",
-    "工程源图_CAD与SW": "SRC",
+    "工程源图_CAD与SW": "CAD",
 }
 
 LIB_CATEGORY_CODES: dict[str, str] = {
@@ -171,9 +171,9 @@ def get_coding_rules_catalog() -> list[dict[str, Any]]:
             "root_zone": "PROJ_项目交付主库",
             "label": "项目交付主库",
             "formula": "{项目号}-{子目录码}-{NNN}",
-            "example": "IMA202601-DWG-001",
-            "description": "ERP项目编号 - 分区码(DWG图纸/BOM清单/CON商务/QA质检) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
-            "code_map": {k: v for k, v in PROJ_SUBDIR_CODES.items() if k != "工程源图_CAD与SW"},
+            "example": "IMA202601-PDF-001",
+            "description": "ERP项目编号 - 分区码(PDF发布图/CAD工程原图/BOM清单/CON商务/QA质检) - 3位顺序号；标准文件名：{编码}_{文档名}_V1.0.pdf",
+            "code_map": dict(PROJ_SUBDIR_CODES),
         },
         {
             "root_zone": "LIB_研发标准件与通用库",
@@ -295,7 +295,7 @@ def _build_code_prefix_and_segments(
         ]
     elif root_zone == "PROJ_项目交付主库":
         p_code = normalize_doc_code(project_code) or f"IMA{year}01"
-        sub_code = PROJ_SUBDIR_CODES.get(eff_cat or "正式发布图纸_PDF", "DWG")
+        sub_code = PROJ_SUBDIR_CODES.get(eff_cat or "正式发布图纸_PDF", "PDF")
         segs = [
             {"key": "project", "label": "项目编号", "value": p_code, "editable": True},
             {"key": "sub", "label": "分区码", "value": sub_code, "editable": True},
@@ -524,11 +524,6 @@ def validate_transfer_and_build_paths(
             folder_issues.append("目标为「项目交付主库」时必须明确项目编号（如 IMA202601）")
         if not (project_subdir and project_subdir in STANDARD_PROJECT_SUBDIRS):
             folder_issues.append("请明确选择项目下 5 大标准子目录之一")
-        if project_subdir == "工程源图_CAD与SW":
-            blocked_reason = (
-                "工程源图（.SLDPRT/.SLDASM/.DWG）严禁通过文控移交或 Drive 同步，"
-                "请直接在万兆 SMB 映射盘 P:\\ 原地编辑；下游发图请选「正式发布图纸_PDF」移交 PDF/STEP。"
-            )
     elif root_zone == "PUB_公司制度与公共区":
         if not eff_cat or eff_cat not in PUB_CATEGORIES:
             folder_issues.append(
@@ -547,7 +542,8 @@ def validate_transfer_and_build_paths(
             f"目标为「摩世勒独立区」时必须明确子公司归口部门（{' / '.join(SUB_DEPTS)}）"
         )
 
-    # 源图后缀硬拦截
+    # 源图防误放校验：工程原图（.DWG/.DXF/.SLDPRT/.SLDASM/.SLDDRW）允许经评审移交至「工程源图_CAD与SW」或标准件库，
+    # 但严禁错放入「正式发布图纸_PDF」、公司公共区或 AI 语料库
     if (
         not blocked_reason
         and src_name
@@ -558,8 +554,8 @@ def validate_transfer_and_build_paths(
         and ext in _BLOCKED_CAD_SOURCE_EXTS
     ):
         blocked_reason = (
-            f"检测到 CAD/SolidWorks 源图文件（{ext}）：正式发布图纸区、公司公共区与 AI 语料库严禁直接放入工程源图，"
-            "请先在本地导出带水印 PDF / STEP 轻量文件至个人 home 后再移交。"
+            f"检测到工程原图文件（{ext}）：工程原图请将目标子目录切换为「工程源图_CAD与SW」提交评审归档；"
+            "「正式发布图纸_PDF」、公司公共区及 AI 语料库请移交 PDF 交付版（外部转发也仅允许使用 PDF）。"
         )
 
     proposed_version = compute_next_version(
@@ -2374,23 +2370,488 @@ async def get_document_detail(db: AsyncSession, doc_id: str) -> dict[str, Any]:
     }
 
 
-async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
-    rows = (
+DEFAULT_PROJECT_COMPLETENESS_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "dmscr-contract",
+        "rule_code": "COMP_CONTRACT",
+        "name": "项目合同与技术协议",
+        "business_line": "ALL",
+        "project_subdir": "商务与合同",
+        "keyword_patterns": ["合同", "协议", "标书", "技术规范", "技术要求"],
+        "file_exts": [],
+        "min_count": 1,
+        "is_required": True,
+        "sort_order": 10,
+        "is_active": True,
+        "description": "项目立项与技术边界基准文件（合同/技术协议/澄清纪要）",
+    },
+    {
+        "id": "dmscr-cad-src",
+        "rule_code": "COMP_CAD_SRC",
+        "name": "工程原图归档（CAD / SolidWorks）",
+        "business_line": "ALL",
+        "project_subdir": "工程源图_CAD与SW",
+        "keyword_patterns": [],
+        "file_exts": [".dwg", ".dxf", ".sldprt", ".sldasm", ".slddrw"],
+        "min_count": 1,
+        "is_required": True,
+        "sort_order": 20,
+        "is_active": True,
+        "description": "经评审移交归档的原生三维/二维工程源文件（严禁直接对外转发）",
+    },
+    {
+        "id": "dmscr-pdf-pub",
+        "rule_code": "COMP_PDF_PUB",
+        "name": "正式发布图纸（PDF 交付版）",
+        "business_line": "ALL",
+        "project_subdir": "正式发布图纸_PDF",
+        "keyword_patterns": [],
+        "file_exts": [".pdf"],
+        "min_count": 1,
+        "is_required": True,
+        "sort_order": 30,
+        "is_active": True,
+        "description": "供车间生产、采购及对外转发使用的标准 PDF 交付图纸",
+    },
+    {
+        "id": "dmscr-bom",
+        "rule_code": "COMP_BOM",
+        "name": "项目 BOM 与采购清单",
+        "business_line": "ALL",
+        "project_subdir": "BOM与采购清单",
+        "keyword_patterns": ["BOM", "清单", "明细", "采购"],
+        "file_exts": [],
+        "min_count": 1,
+        "is_required": True,
+        "sort_order": 40,
+        "is_active": True,
+        "description": "项目成套物料清单与关键外购件规格明细",
+    },
+    {
+        "id": "dmscr-elec-pid",
+        "rule_code": "COMP_ELEC_PID",
+        "name": "系统原理图 / 电气控制图（PDF）",
+        "business_line": "ALL",
+        "project_subdir": "正式发布图纸_PDF",
+        "keyword_patterns": ["原理", "电气", "管路", "接线", "P&ID"],
+        "file_exts": [".pdf"],
+        "min_count": 1,
+        "is_required": False,
+        "sort_order": 50,
+        "is_active": True,
+        "description": "建议齐套：消防系统管路原理图或电控柜接线原理图 PDF",
+    },
+    {
+        "id": "dmscr-qa-fat",
+        "rule_code": "COMP_QA_FAT",
+        "name": "出厂检验报告 / 合格证（FAT）",
+        "business_line": "ALL",
+        "project_subdir": "质量与现场交付",
+        "keyword_patterns": ["检验", "检测", "FAT", "合格证", "质检", "试压"],
+        "file_exts": [],
+        "min_count": 1,
+        "is_required": True,
+        "sort_order": 60,
+        "is_active": True,
+        "description": "设备出厂前耐压、联动及质检合格证明文件",
+    },
+    {
+        "id": "dmscr-manual",
+        "rule_code": "COMP_MANUAL",
+        "name": "使用维护说明书 / 装箱清单",
+        "business_line": "ALL",
+        "project_subdir": "质量与现场交付",
+        "keyword_patterns": ["说明", "手册", "装箱", "维护", "操作"],
+        "file_exts": [],
+        "min_count": 1,
+        "is_required": False,
+        "sort_order": 70,
+        "is_active": True,
+        "description": "建议齐套：随货发运的装箱清单及客户运维手册",
+    },
+    {
+        "id": "dmscr-accept",
+        "rule_code": "COMP_ACCEPTANCE",
+        "name": "现场安装调试与终验收单（SAT）",
+        "business_line": "ALL",
+        "project_subdir": "质量与现场交付",
+        "keyword_patterns": ["验收", "调试", "SAT", "交付", "签收"],
+        "file_exts": [],
+        "min_count": 1,
+        "is_required": True,
+        "sort_order": 80,
+        "is_active": True,
+        "description": "项目现场安装调试记录与客户签字盖章的终验收单",
+    },
+)
+
+
+def _serialize_completeness_rule(r: Any) -> dict[str, Any]:
+    return {
+        "id": str(r["id"]),
+        "rule_code": str(r["rule_code"]),
+        "name": str(r["name"]),
+        "business_line": str(r.get("business_line") or "ALL"),
+        "project_subdir": str(r["project_subdir"]),
+        "keyword_patterns": [
+            str(x).strip() for x in _parse_json_obj(r.get("keyword_patterns"), []) if str(x).strip()
+        ],
+        "file_exts": [
+            ("." + str(x).strip().lstrip(".")).lower()
+            for x in _parse_json_obj(r.get("file_exts"), [])
+            if str(x).strip()
+        ],
+        "min_count": max(1, int(r.get("min_count") or 1)),
+        "is_required": bool(r.get("is_required", True)),
+        "sort_order": int(r.get("sort_order") or 10),
+        "is_active": bool(r.get("is_active", True)),
+        "description": r.get("description"),
+        "updated_by": r.get("updated_by"),
+        "updated_at": _iso(r.get("updated_at")),
+    }
+
+
+async def list_project_completeness_rules(
+    db: AsyncSession, *, active_only: bool = False
+) -> list[dict[str, Any]]:
+    """读取项目文档完备性检查标准（含 SAVEPOINT 降级兜底初始 8 项，绝不拖垮页面）。"""
+    try:
+        async with db.begin_nested():
+            where = "WHERE is_active = true" if active_only else ""
+            rows = (
+                await db.execute(
+                    text(
+                        f"""
+                        SELECT * FROM dms_project_completeness_rules
+                        {where}
+                        ORDER BY sort_order ASC, rule_code ASC
+                        """
+                    )
+                )
+            ).mappings().all()
+    except Exception:
+        logger.warning(
+            "读取 dms_project_completeness_rules 失败（请确认已执行迁移 e5f6a7b8c9d1），已降级使用内置初始 8 项标准",
+            exc_info=True,
+        )
+        return [
+            dict(item)
+            for item in DEFAULT_PROJECT_COMPLETENESS_RULES
+            if (not active_only or item["is_active"])
+        ]
+    if not rows:
+        return [
+            dict(item)
+            for item in DEFAULT_PROJECT_COMPLETENESS_RULES
+            if (not active_only or item["is_active"])
+        ]
+    return [_serialize_completeness_rule(r) for r in rows]
+
+
+async def update_project_completeness_rules(
+    db: AsyncSession,
+    *,
+    items: list[dict[str, Any]],
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    """管理员维护项目文档完备性检查规则列表（全量同步保存并记录审计日志）。"""
+    if not _is_platform_admin(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员 / 数字化部可调整项目完备性检查标准",
+        )
+    now = utc_now_naive()
+    actor_name = str(actor.get("name") or actor.get("username") or "管理员")
+    seen_codes: set[str] = set()
+    normalized_items: list[dict[str, Any]] = []
+    for idx, raw in enumerate(items):
+        code = re.sub(r"[^A-Z0-9_-]+", "", str(raw.get("rule_code") or "").strip().upper())
+        if not code:
+            code = f"COMP_{idx + 1:02d}"
+        if code in seen_codes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"完备性规则编码重复：{code}",
+            )
+        seen_codes.add(code)
+        subdir = str(raw.get("project_subdir") or "").strip()
+        if subdir not in STANDARD_PROJECT_SUBDIRS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"规则 {code} 的目标子目录无效：{subdir}",
+            )
+        kws = [str(k).strip() for k in (raw.get("keyword_patterns") or []) if str(k).strip()]
+        exts = [
+            ("." + str(e).strip().lstrip(".")).lower()
+            for e in (raw.get("file_exts") or [])
+            if str(e).strip()
+        ]
+        normalized_items.append(
+            {
+                "id": str(raw.get("id") or f"dmscr-{uuid.uuid4().hex[:14]}"),
+                "rule_code": code,
+                "name": str(raw.get("name") or code).strip()[:128],
+                "business_line": str(raw.get("business_line") or "ALL").strip()[:64] or "ALL",
+                "project_subdir": subdir,
+                "keyword_patterns": kws[:20],
+                "file_exts": exts[:20],
+                "min_count": max(1, min(50, int(raw.get("min_count") or 1))),
+                "is_required": bool(raw.get("is_required", True)),
+                "sort_order": int(raw.get("sort_order") if raw.get("sort_order") is not None else (idx + 1) * 10),
+                "is_active": bool(raw.get("is_active", True)),
+                "description": (str(raw.get("description") or "").strip()[:500] or None),
+            }
+        )
+
+    keep_codes = [it["rule_code"] for it in normalized_items]
+    await db.execute(
+        text("DELETE FROM dms_project_completeness_rules WHERE NOT (rule_code = ANY(:codes))"),
+        {"codes": keep_codes},
+    )
+    for it in normalized_items:
         await db.execute(
             text(
                 """
-                SELECT project_code,
-                       MAX(COALESCE(project_name, project_code)) AS project_name,
-                       MAX(COALESCE(business_line, '储能_宁德项目')) AS business_line,
-                       COALESCE(project_subdir, '正式发布图纸_PDF') AS project_subdir,
-                       COUNT(*) AS cnt
+                INSERT INTO dms_project_completeness_rules (
+                    id, rule_code, name, business_line, project_subdir,
+                    keyword_patterns, file_exts, min_count, is_required,
+                    sort_order, is_active, description, updated_by, updated_at
+                ) VALUES (
+                    :id, :code, :name, :bline, :sub,
+                    CAST(:kws AS jsonb), CAST(:exts AS jsonb), :min_c, :req,
+                    :sort_o, :active, :desc, :uby, :now
+                )
+                ON CONFLICT (rule_code) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    business_line = EXCLUDED.business_line,
+                    project_subdir = EXCLUDED.project_subdir,
+                    keyword_patterns = EXCLUDED.keyword_patterns,
+                    file_exts = EXCLUDED.file_exts,
+                    min_count = EXCLUDED.min_count,
+                    is_required = EXCLUDED.is_required,
+                    sort_order = EXCLUDED.sort_order,
+                    is_active = EXCLUDED.is_active,
+                    description = EXCLUDED.description,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """
+            ),
+            {
+                "id": it["id"],
+                "code": it["rule_code"],
+                "name": it["name"],
+                "bline": it["business_line"],
+                "sub": it["project_subdir"],
+                "kws": json.dumps(it["keyword_patterns"], ensure_ascii=False),
+                "exts": json.dumps(it["file_exts"], ensure_ascii=False),
+                "min_c": it["min_count"],
+                "req": it["is_required"],
+                "sort_o": it["sort_order"],
+                "active": it["is_active"],
+                "desc": it["description"],
+                "uby": actor_name,
+                "now": now,
+            },
+        )
+    await _write_audit(
+        db,
+        action="update_completeness_rules",
+        summary=f"更新项目完备性检查标准（共 {len(normalized_items)} 项，其中必齐 {sum(1 for i in normalized_items if i['is_required'] and i['is_active'])} 项）",
+        actor=actor,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return await list_project_completeness_rules(db, active_only=False)
+
+
+async def reset_project_completeness_rules(
+    db: AsyncSession,
+    *,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    """一键恢复铁人消防成套项目 8 项初始完备性检查标准。"""
+    return await update_project_completeness_rules(
+        db,
+        items=[dict(x) for x in DEFAULT_PROJECT_COMPLETENESS_RULES],
+        actor=actor,
+        client_ip=client_ip,
+    )
+
+
+def _evaluate_project_completeness(
+    *,
+    rules: list[dict[str, Any]],
+    docs: list[dict[str, Any]],
+    project_code: str,
+    project_name: str,
+    business_line: str,
+) -> dict[str, Any]:
+    """根据配置的完备性规则逐条核验单项目现行有效文档齐套情况。"""
+    items: list[dict[str, Any]] = []
+    req_total = 0
+    req_met = 0
+    opt_total = 0
+    opt_met = 0
+    missing_req: list[str] = []
+
+    for rule in rules:
+        if not rule.get("is_active", True):
+            continue
+        r_bline = str(rule.get("business_line") or "ALL")
+        if r_bline != "ALL" and r_bline != business_line:
+            continue
+
+        r_sub = str(rule["project_subdir"])
+        kws = [str(k).strip().lower() for k in (rule.get("keyword_patterns") or []) if str(k).strip()]
+        exts = {
+            ("." + str(e).strip().lstrip(".")).lower()
+            for e in (rule.get("file_exts") or [])
+            if str(e).strip()
+        }
+        min_cnt = max(1, int(rule.get("min_count") or 1))
+        is_req = bool(rule.get("is_required", True))
+
+        matched: list[dict[str, Any]] = []
+        for d in docs:
+            if str(d.get("project_subdir") or "") != r_sub:
+                continue
+            d_ext = str(d.get("file_ext") or "").lower()
+            if exts and d_ext not in exts:
+                continue
+            if kws:
+                haystack = f"{d.get('title') or ''} {d.get('file_name') or ''} {d.get('doc_code') or ''}".lower()
+                if not any(kw in haystack for kw in kws):
+                    continue
+            matched.append(
+                {
+                    "id": str(d["id"]),
+                    "doc_code": str(d["doc_code"]),
+                    "title": str(d["title"]),
+                    "current_version": str(d["current_version"]),
+                    "file_name": str(d["file_name"]),
+                    "synology_open_url": build_synology_web_url(nas_path=str(d["nas_path"])),
+                }
+            )
+
+        satisfied = len(matched) >= min_cnt
+        if is_req:
+            req_total += 1
+            if satisfied:
+                req_met += 1
+            else:
+                missing_req.append(str(rule["name"]))
+        else:
+            opt_total += 1
+            if satisfied:
+                opt_met += 1
+
+        items.append(
+            {
+                "rule_code": str(rule["rule_code"]),
+                "name": str(rule["name"]),
+                "project_subdir": r_sub,
+                "keyword_patterns": list(rule.get("keyword_patterns") or []),
+                "file_exts": list(rule.get("file_exts") or []),
+                "min_count": min_cnt,
+                "matched_count": len(matched),
+                "is_required": is_req,
+                "satisfied": satisfied,
+                "description": rule.get("description"),
+                "matched_docs": matched[:10],
+            }
+        )
+
+    rate = 100 if req_total == 0 else round((req_met / req_total) * 100)
+    return {
+        "project_code": project_code,
+        "project_name": project_name,
+        "business_line": business_line,
+        "required_total": req_total,
+        "required_met": req_met,
+        "optional_total": opt_total,
+        "optional_met": opt_met,
+        "completion_rate": rate,
+        "is_complete": req_met >= req_total,
+        "missing_required_names": missing_req,
+        "items": items,
+    }
+
+
+async def get_project_completeness_report(
+    db: AsyncSession,
+    *,
+    project_code: str,
+) -> dict[str, Any]:
+    """获取单个项目的完整文档完备性检查报告。"""
+    pcode = project_code.strip()
+    rules = await list_project_completeness_rules(db, active_only=True)
+    doc_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT id, doc_code, title, current_version, file_name, file_ext,
+                       nas_path, project_name, business_line, project_subdir
+                FROM dms_documents
+                WHERE root_zone = 'PROJ_项目交付主库'
+                  AND status = 'active'
+                  AND project_code = :pc
+                ORDER BY updated_at DESC
+                """
+            ),
+            {"pc": pcode},
+        )
+    ).mappings().all()
+    docs = [dict(r) for r in doc_rows]
+    pname = str(docs[0]["project_name"] or pcode) if docs else pcode
+    bline = str(docs[0]["business_line"] or "储能_宁德项目") if docs else "储能_宁德项目"
+    if not docs:
+        try:
+            er = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT material_name FROM sync_ys_records
+                        WHERE unit_key = 'master_project' AND doc_code = :pc
+                        LIMIT 1
+                        """
+                    ),
+                    {"pc": pcode},
+                )
+            ).mappings().first()
+            if er and er.get("material_name"):
+                pname = str(er["material_name"]).strip()
+        except Exception:
+            logger.debug("查询项目名称兜底跳过 project_code=%s", pcode, exc_info=True)
+    report = _evaluate_project_completeness(
+        rules=rules,
+        docs=docs,
+        project_code=pcode,
+        project_name=pname,
+        business_line=bline,
+    )
+    report.pop("missing_required_names", None)
+    return report
+
+
+async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
+    rules = await list_project_completeness_rules(db, active_only=True)
+    doc_rows = (
+        await db.execute(
+            text(
+                """
+                SELECT id, doc_code, title, current_version, file_name, file_ext, nas_path,
+                       project_code,
+                       COALESCE(project_name, project_code) AS project_name,
+                       COALESCE(business_line, '储能_宁德项目') AS business_line,
+                       COALESCE(project_subdir, '正式发布图纸_PDF') AS project_subdir
                 FROM dms_documents
                 WHERE root_zone = 'PROJ_项目交付主库'
                   AND status = 'active'
                   AND project_code IS NOT NULL
                   AND project_code <> ''
-                GROUP BY project_code, COALESCE(project_subdir, '正式发布图纸_PDF')
-                ORDER BY project_code DESC
+                ORDER BY project_code DESC, updated_at DESC
                 """
             )
         )
@@ -2398,12 +2859,12 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
 
     proj_root = (settings.SYNOLOGY_PROJECT_ROOT or "/PROJ_项目交付主库").rstrip("/")
     by_proj: dict[str, dict[str, Any]] = {}
-    for r in rows:
+    docs_by_proj: dict[str, list[dict[str, Any]]] = {}
+    for r in doc_rows:
         pcode = str(r["project_code"]).strip()
         pname = str(r["project_name"] or pcode).strip()
         bline = str(r["business_line"] or "储能_宁德项目").strip()
         sub = str(r["project_subdir"] or "正式发布图纸_PDF").strip()
-        cnt = int(r["cnt"] or 0)
         nas_proj_dir = f"{proj_root}/{bline}/{pcode}_{pname}"
         entry = by_proj.setdefault(
             pcode,
@@ -2417,8 +2878,9 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
                 "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
             },
         )
-        entry["subdir_counts"][sub] = entry["subdir_counts"].get(sub, 0) + cnt
-        entry["total_active_docs"] += cnt
+        entry["subdir_counts"][sub] = entry["subdir_counts"].get(sub, 0) + 1
+        entry["total_active_docs"] += 1
+        docs_by_proj.setdefault(pcode, []).append(dict(r))
 
     try:
         erp_rows = (
@@ -2452,8 +2914,24 @@ async def list_project_summaries(db: AsyncSession) -> list[dict[str, Any]]:
                     "total_active_docs": 0,
                     "subdir_counts": {s: 0 for s in STANDARD_PROJECT_SUBDIRS},
                 }
+                docs_by_proj.setdefault(pcode, [])
     except Exception:
         logger.debug("跳过补充 ERP 项目列表至文控项目视图", exc_info=True)
+
+    for pcode, entry in by_proj.items():
+        comp = _evaluate_project_completeness(
+            rules=rules,
+            docs=docs_by_proj.get(pcode, []),
+            project_code=pcode,
+            project_name=entry["project_name"],
+            business_line=entry["business_line"],
+        )
+        entry["required_total"] = comp["required_total"]
+        entry["required_met"] = comp["required_met"]
+        entry["optional_total"] = comp["optional_total"]
+        entry["optional_met"] = comp["optional_met"]
+        entry["completion_rate"] = comp["completion_rate"]
+        entry["missing_required_names"] = comp["missing_required_names"]
 
     return sorted(
         by_proj.values(),
@@ -3960,6 +4438,15 @@ async def create_controlled_share_link(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="已作废文档严禁对外分享，请仅外发最新现行受控版",
         )
+    doc_ext = str(doc_row.get("file_ext") or Path(str(doc_row["file_name"])).suffix).lower()
+    if doc_ext in _BLOCKED_CAD_SOURCE_EXTS or str(doc_row.get("project_subdir") or "") == "工程源图_CAD与SW":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"工程原图（{doc_ext or 'CAD/SW'}）严禁直接对外转发！"
+                "外部转发必须使用对应的 PDF 正式发布版，请先移交或自动生成 PDF 发布图后再创建受控外发链接。"
+            ),
+        )
 
     now = utc_now_naive()
     expires_at = now + timedelta(days=max(1, min(30, int(expires_days))))
@@ -4060,6 +4547,98 @@ async def revoke_share_link(
     )
     await db.commit()
     return {"ok": True, "message": "已吊销该外发分享链接"}
+
+
+async def trigger_cad_pdf_render(
+    db: AsyncSession,
+    *,
+    doc_id: str,
+    actor: dict[str, Any],
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """为已归档工程原图触发自动生成 PDF 发布版（配置内网 CAD/SW 渲染节点则自动派发，否则引导手动移交 PDF）。"""
+    import httpx
+
+    doc_row = (
+        await db.execute(text("SELECT * FROM dms_documents WHERE id = :id"), {"id": doc_id})
+    ).mappings().first()
+    if doc_row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="受控文档不存在")
+    if str(doc_row["status"]) != "active":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="已作废文档不支持生成 PDF 发布版")
+
+    doc_ext = str(doc_row.get("file_ext") or Path(str(doc_row["file_name"])).suffix).lower()
+    if doc_ext not in _BLOCKED_CAD_SOURCE_EXTS and str(doc_row.get("project_subdir") or "") != "工程源图_CAD与SW":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅工程原图（.DWG/.DXF/.SLDPRT/.SLDASM/.SLDDRW）需要触发自动转 PDF",
+        )
+
+    hook_url = (settings.DMS_CAD_TO_PDF_HOOK_URL or "").strip()
+    if hook_url:
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        token = (settings.DMS_CAD_TO_PDF_HOOK_TOKEN or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = {
+            "document_id": str(doc_row["id"]),
+            "doc_code": str(doc_row["doc_code"]),
+            "title": str(doc_row["title"]),
+            "source_nas_path": str(doc_row["nas_path"]),
+            "file_name": str(doc_row["file_name"]),
+            "project_code": doc_row.get("project_code"),
+            "project_name": doc_row.get("project_name"),
+            "business_line": doc_row.get("business_line"),
+            "target_pdf_subdir": "正式发布图纸_PDF",
+            "requested_by": str(actor.get("name") or actor.get("username") or "员工"),
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+                resp = await client.post(hook_url, json=payload, headers=headers)
+                resp.raise_for_status()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"调用内网 CAD 自动转 PDF 节点失败：{exc}",
+            ) from exc
+        await _write_audit(
+            db,
+            action="cad_pdf_render_dispatched",
+            summary=f"已向内网 CAD 渲染节点派发自动转 PDF 任务：{doc_row['file_name']}",
+            actor=actor,
+            document_id=doc_id,
+            client_ip=client_ip,
+        )
+        await db.commit()
+        return {
+            "mode": "hook_dispatched",
+            "document_id": str(doc_row["id"]),
+            "doc_code": str(doc_row["doc_code"]),
+            "source_file_name": str(doc_row["file_name"]),
+            "target_pdf_subdir": "正式发布图纸_PDF",
+            "message": f"已派发内网 CAD/SW 渲染节点自动生成「{doc_row['title']}」的 PDF 发布版，生成后将进入待审交稿箱。",
+        }
+
+    await _write_audit(
+        db,
+        action="cad_pdf_render_manual_hint",
+        summary=f"请求生成 PDF 发布版（当前未接入内网自动渲染节点，引导通过移交上架 PDF）：{doc_row['file_name']}",
+        actor=actor,
+        document_id=doc_id,
+        client_ip=client_ip,
+    )
+    await db.commit()
+    return {
+        "mode": "manual_transfer_fallback",
+        "document_id": str(doc_row["id"]),
+        "doc_code": str(doc_row["doc_code"]),
+        "source_file_name": str(doc_row["file_name"]),
+        "target_pdf_subdir": "正式发布图纸_PDF",
+        "message": (
+            "当前尚未接入内网 Windows CAD/SW 自动转 PDF 服务（环境变量 DMS_CAD_TO_PDF_HOOK_URL 留空）；"
+            "请先在本地导出 PDF 后，直接点下方按钮移交至「正式发布图纸_PDF」即可对外转发。"
+        ),
+    }
 
 
 async def list_recent_audits(db: AsyncSession, *, limit: int = 50) -> list[dict[str, Any]]:

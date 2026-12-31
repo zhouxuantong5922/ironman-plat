@@ -2,19 +2,29 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BellRing,
   CheckCircle2,
+  ClipboardList,
   Loader2,
   Lock,
+  Plus,
+  RotateCcw,
   Search,
   Settings2,
   ShieldCheck,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
+  DMS_BUSINESS_LINES,
+  DMS_PROJECT_SUBDIRS,
+  type DmsCompletenessRuleItem,
+  fetchDmsCompletenessRules,
   fetchDmsGovernanceSettings,
   fetchDmsRoleMembers,
+  resetDmsCompletenessRulesApi,
   testDmsDingtalkNotifyApi,
+  updateDmsCompletenessRulesApi,
   updateDmsGovernanceSettingsApi,
   updateDmsRoleMembersApi,
 } from "../../api/dms";
@@ -25,17 +35,19 @@ import { Switch } from "#components/ui/switch";
 
 interface DmsGovernanceModalProps {
   readonly open: boolean;
+  readonly initialTab?: "roles" | "switches" | "completeness";
   readonly onClose: () => void;
   readonly onSaved: (message: string) => void;
 }
 
 export function DmsGovernanceModal({
   open,
+  initialTab = "roles",
   onClose,
   onSaved,
 }: DmsGovernanceModalProps) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"roles" | "switches">("roles");
+  const [tab, setTab] = useState<"roles" | "switches" | "completeness">(initialTab);
   const [kw, setKw] = useState("");
   const [roleFilter, setRoleFilter] = useState<"all" | "controllers" | "managers">("all");
   const [controllerIds, setControllerIds] = useState<readonly string[]>([]);
@@ -45,6 +57,8 @@ export function DmsGovernanceModal({
   const [upgMgr, setUpgMgr] = useState(false);
   const [aiMgr, setAiMgr] = useState(false);
   const [allowSelf, setAllowSelf] = useState(true);
+  const [rulesDraft, setRulesDraft] = useState<readonly DmsCompletenessRuleItem[]>([]);
+  const [resettingRules, setResettingRules] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -65,6 +79,21 @@ export function DmsGovernanceModal({
     queryFn: fetchDmsRoleMembers,
     enabled: open,
   });
+
+  const completenessRulesQuery = useQuery({
+    queryKey: ["dms", "completeness-rules"],
+    queryFn: () => fetchDmsCompletenessRules(false),
+    enabled: open,
+  });
+
+  useEffect(() => {
+    if (open) setTab(initialTab);
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!completenessRulesQuery.data) return;
+    setRulesDraft(completenessRulesQuery.data.items);
+  }, [completenessRulesQuery.data]);
 
   useEffect(() => {
     if (!settingsQuery.data) return;
@@ -129,9 +158,12 @@ export function DmsGovernanceModal({
         require_manager_for_to_ai: aiMgr,
         allow_self_approve: allowSelf,
       });
+      if (rulesDraft.length > 0) {
+        await updateDmsCompletenessRulesApi(rulesDraft);
+      }
       await queryClient.invalidateQueries({ queryKey: ["dms"] });
       onSaved(
-        `已保存文控治理配置：文控专员 ${controllerIds.length} 人、部门主管 ${managerIds.length} 人，审批开关已同步生效。`,
+        `已保存文控治理配置：文控专员 ${controllerIds.length} 人、部门主管 ${managerIds.length} 人、项目完备性规则 ${rulesDraft.length} 项。`,
       );
       onClose();
     } catch (err) {
@@ -173,7 +205,15 @@ export function DmsGovernanceModal({
             onClick={() => setTab("switches")}
           >
             <ShieldCheck className="size-3.5" />
-            审批流程开关（日常文控直审 / 废弃强制主管必审）
+            审批流程开关 & 钉钉测试
+          </Button>
+          <Button
+            size="xs"
+            variant={tab === "completeness" ? "default" : "outline"}
+            onClick={() => setTab("completeness")}
+          >
+            <ClipboardList className="size-3.5" />
+            项目完备性标准 ({rulesDraft.filter((r) => r.is_active).length})
           </Button>
         </div>
 
@@ -460,6 +500,223 @@ export function DmsGovernanceModal({
                     {notifyTestRes.text}
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {tab === "completeness" && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/50 p-3 text-[11px] text-slate-700 dark:border-sky-900 dark:bg-sky-950/20 dark:text-slate-300">
+                <span>
+                  用于「按项目找图」中自动核验每个项目的文档是否齐套（已预置铁人消防 8 项交付初始值，支持自由增删改、切换必齐/建议与匹配关键词）。
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={resettingRules}
+                    onClick={async () => {
+                      setResettingRules(true);
+                      setErrMsg(null);
+                      try {
+                        const res = await resetDmsCompletenessRulesApi();
+                        setRulesDraft(res.items);
+                        await queryClient.invalidateQueries({ queryKey: ["dms"] });
+                      } catch (e) {
+                        setErrMsg(e instanceof Error ? e.message : "恢复初始值失败");
+                      } finally {
+                        setResettingRules(false);
+                      }
+                    }}
+                  >
+                    {resettingRules ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="size-3" />
+                    )}
+                    恢复 8 项初始值
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    onClick={() =>
+                      setRulesDraft((prev) => [
+                        ...prev,
+                        {
+                          rule_code: `COMP_CUSTOM_${prev.length + 1}`,
+                          name: `自定义检查项 ${prev.length + 1}`,
+                          business_line: "ALL",
+                          project_subdir: "正式发布图纸_PDF",
+                          keyword_patterns: [],
+                          file_exts: [],
+                          min_count: 1,
+                          is_required: true,
+                          sort_order: (prev.length + 1) * 10,
+                          is_active: true,
+                          description: "",
+                        },
+                      ])
+                    }
+                  >
+                    <Plus className="size-3" />
+                    新增检查项
+                  </Button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {rulesDraft.map((rule, idx) => {
+                  const updateRule = (patch: Partial<DmsCompletenessRuleItem>) =>
+                    setRulesDraft((prev) =>
+                      prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)),
+                    );
+                  return (
+                    <div
+                      key={`${rule.rule_code}-${idx}`}
+                      className={`space-y-2 rounded-xl border p-3 ${
+                        rule.is_active ? "bg-background" : "bg-muted/30 opacity-70"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant="secondary" className="font-mono text-[10px]">
+                            #{idx + 1}
+                          </Badge>
+                          <Input
+                            className="h-7 w-48 text-xs font-semibold"
+                            placeholder="检查项名称 *"
+                            value={rule.name}
+                            onChange={(e) => updateRule({ name: e.target.value })}
+                          />
+                          <Input
+                            className="h-7 w-32 font-mono text-[11px]"
+                            placeholder="规则编码"
+                            value={rule.rule_code}
+                            onChange={(e) =>
+                              updateRule({
+                                rule_code: e.target.value
+                                  .toUpperCase()
+                                  .replace(/[^A-Z0-9_-]/g, ""),
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <label className="inline-flex cursor-pointer items-center gap-1 text-[11px]">
+                            <input
+                              type="checkbox"
+                              className="size-3.5 accent-rose-600"
+                              checked={rule.is_required}
+                              onChange={(e) =>
+                                updateRule({ is_required: e.target.checked })
+                              }
+                            />
+                            <span className={rule.is_required ? "font-semibold text-rose-600" : "text-muted-foreground"}>
+                              必齐项
+                            </span>
+                          </label>
+                          <label className="inline-flex cursor-pointer items-center gap-1 text-[11px]">
+                            <input
+                              type="checkbox"
+                              className="size-3.5 accent-primary"
+                              checked={rule.is_active}
+                              onChange={(e) =>
+                                updateRule({ is_active: e.target.checked })
+                              }
+                            />
+                            <span>启用</span>
+                          </label>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground hover:text-rose-600"
+                            disabled={rulesDraft.length <= 1}
+                            onClick={() =>
+                              setRulesDraft((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            title="删除此检查项"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+
+                      <div className="grid gap-2 sm:grid-cols-4">
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-muted-foreground">对应项目分区 *</span>
+                          <select
+                            className="h-7 w-full rounded-md border border-input bg-background px-1.5 text-[11px]"
+                            value={rule.project_subdir}
+                            onChange={(e) =>
+                              updateRule({ project_subdir: e.target.value })
+                            }
+                          >
+                            {DMS_PROJECT_SUBDIRS.map((s) => (
+                              <option key={s} value={s}>
+                                {s}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-muted-foreground">适用业务线</span>
+                          <select
+                            className="h-7 w-full rounded-md border border-input bg-background px-1.5 text-[11px]"
+                            value={rule.business_line || "ALL"}
+                            onChange={(e) =>
+                              updateRule({ business_line: e.target.value })
+                            }
+                          >
+                            <option value="ALL">全部业务线通用</option>
+                            {DMS_BUSINESS_LINES.map((b) => (
+                              <option key={b} value={b}>
+                                {b}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-muted-foreground">
+                            标题/文件名关键词（逗号分隔，留空不限）
+                          </span>
+                          <Input
+                            className="h-7 text-[11px]"
+                            placeholder="如：合同,协议,标书"
+                            value={rule.keyword_patterns.join(",")}
+                            onChange={(e) =>
+                              updateRule({
+                                keyword_patterns: e.target.value
+                                  .split(/[,，]/)
+                                  .map((x) => x.trim())
+                                  .filter(Boolean),
+                              })
+                            }
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-muted-foreground">
+                            限定格式（如 .pdf,.dwg，留空不限）
+                          </span>
+                          <Input
+                            className="h-7 font-mono text-[11px]"
+                            placeholder=".pdf"
+                            value={rule.file_exts.join(",")}
+                            onChange={(e) =>
+                              updateRule({
+                                file_exts: e.target.value
+                                  .split(/[,，]/)
+                                  .map((x) => x.trim().toLowerCase())
+                                  .filter(Boolean),
+                              })
+                            }
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

@@ -59,10 +59,18 @@ import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
 import { Input } from "#components/ui/input";
 
+export interface DmsWizardProjectPreset {
+  readonly business_line?: string;
+  readonly project_code?: string;
+  readonly project_name?: string;
+  readonly project_subdir?: string;
+}
+
 interface SubmitRequestWizardDialogProps {
   readonly open: boolean;
   readonly initialAction?: DmsActionType;
   readonly initialRootZone?: DmsRootZone;
+  readonly initialProjectPreset?: DmsWizardProjectPreset | null;
   readonly initialDocument?: DmsDocumentItem | null;
   readonly initialCheckout?: DmsDraftCheckoutItem | null;
   readonly activeDocuments: readonly DmsDocumentItem[];
@@ -340,6 +348,7 @@ export function SubmitRequestWizardDialog({
   open,
   initialAction = "publish",
   initialRootZone,
+  initialProjectPreset = null,
   initialDocument = null,
   initialCheckout = null,
   activeDocuments,
@@ -520,15 +529,18 @@ export function SubmitRequestWizardDialog({
       setRootZone(
         initialAction === "to_ai"
           ? "AI_知识语料库"
-          : initialRootZone || "PUB_公司制度与公共区",
+          : initialProjectPreset?.project_code
+            ? "PROJ_项目交付主库"
+            : initialRootZone || "PUB_公司制度与公共区",
       );
       setDeptName(defaultDeptName || "工程技术中心");
       setSubDeptName(DMS_SUB_DEPTS[0]);
       setPubCategory(DMS_PUB_CATEGORIES[0]);
       setLibCategory(DMS_LIB_CATEGORIES[0]);
-      setProjectCode("");
-      setProjectName("");
-      setProjectSubdir("正式发布图纸_PDF");
+      setBusinessLine(initialProjectPreset?.business_line || "储能_宁德项目");
+      setProjectCode(initialProjectPreset?.project_code || "");
+      setProjectName(initialProjectPreset?.project_name || "");
+      setProjectSubdir(initialProjectPreset?.project_subdir || "正式发布图纸_PDF");
       setAiCategory("脱敏标书与方案");
       setSecurityLevel("internal");
       setVersionBump(
@@ -540,12 +552,13 @@ export function SubmitRequestWizardDialog({
               ? "ai_copy"
               : "minor",
       );
-      setStep(1);
+      setStep(initialProjectPreset?.project_code ? 2 : 1);
     }
   }, [
     open,
     initialAction,
     initialRootZone,
+    initialProjectPreset,
     initialDocument,
     initialCheckout,
     activeDocuments,

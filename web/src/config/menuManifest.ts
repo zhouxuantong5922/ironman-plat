@@ -421,7 +421,7 @@ export const PLATFORM_UI_DESIGN_PROMPT = `【铁人统一数智平台 · 界面�
    - 4. 项目域（对标 YS 项目云）：项目过程与里程碑看板、项目预算与结算分析、3D 装配 SOP 过关考
    - 5. 生产制造与质量域（对标 YS 制造云）：生产排程与工单监控、车间报工与制造防呆、QA/QC 质量检验台账、设备后服务与调试记录
    - 6. 财务与合规风控域（对标 YS 财务云）：综合经营分析与业财对账（/finance/analytics）、千万级大单 90 天现金流推演、核心指标唯一口径字典
-   - 7. 工程文控与密级知识域（内网非结构化资产）：NAS 七级文控与 30s 动态水印、小而专密级知识库 (WeKnora)
+   - 7. 文控与密级知识域（内网非结构化资产）：全员 NAS 受控文控与 30s 动态水印、小而专密级知识库 (WeKnora)
    - 8. 应用平台与数据治理（对标 YS 应用平台）：用友数据同步中心（/platform/ys-sync）、ERP 数据校验与用户防呆中心、部门×角色权限赋权矩阵（/platform/rbac）、Web 服务 DNAT 与运维审计
    - 9. FDE 实验室与孵化沙盒：数字员工与 FDE 任务台（/lab/fde-tasks）、个人散兵 AI 纳管与脱敏、新 Demo 孵化沙盒画廊（/lab/sandbox）
 
@@ -1077,12 +1077,12 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_assets",
     ysBadge: "非结构化资产 · 内网",
-    title: "7. 工程文控与密级知识域",
+    title: "7. 文控与密级知识域",
     items: [
       {
         id: "asset_nas",
         title: "群晖 NAS 受控文控中心",
-        simpleTitle: "查项目图纸（文控与看图）",
+        simpleTitle: "受控文档与图纸（文控中心）",
         icon: FolderLock,
         route: "/assets/nas",
         status: "LIVE",

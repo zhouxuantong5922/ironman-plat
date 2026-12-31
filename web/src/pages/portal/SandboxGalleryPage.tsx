@@ -96,7 +96,7 @@ export default function SandboxGalleryPage() {
             <option value="4. 项目域">拟归属：4. 项目域</option>
             <option value="5. 生产制造与质量域">拟归属：5. 生产制造与质量域</option>
             <option value="6. 财务与合规风控域">拟归属：6. 财务与合规风控域</option>
-            <option value="7. 工程文控与密级知识域">拟归属：7. 工程文控与密级知识域</option>
+            <option value="7. 文控与密级知识域">拟归属：7. 文控与密级知识域</option>
           </select>
           <Button size="sm" onClick={handleAdd}>
             <Plus className="size-3.5" />

@@ -8,6 +8,7 @@ import {
   Copy,
   CopyPlus,
   ExternalLink,
+  FileOutput,
   FileUp,
   FolderOpen,
   History,
@@ -31,6 +32,7 @@ import {
   generateDmsDocCodesApi,
   recodeDmsDocumentCopyApi,
   revokeDmsShareLinkApi,
+  triggerDmsPdfRenderApi,
 } from "../../api/dms";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
@@ -46,7 +48,10 @@ interface DocumentDetailDrawerProps {
   readonly onCheckedOut: (checkout: DmsDraftCheckoutItem) => void;
   readonly onStartObsolete: (doc: DmsDocumentItem) => void;
   readonly onStartToAi: (doc: DmsDocumentItem) => void;
+  readonly onStartPdfTransfer?: (doc: DmsDocumentItem) => void;
 }
+
+const CAD_SOURCE_EXTS = new Set([".dwg", ".dxf", ".sldprt", ".sldasm", ".slddrw"]);
 
 export function DocumentDetailDrawer({
   docId,
@@ -58,6 +63,7 @@ export function DocumentDetailDrawer({
   onCheckedOut,
   onStartObsolete,
   onStartToAi,
+  onStartPdfTransfer,
 }: DocumentDetailDrawerProps) {
   const queryClient = useQueryClient();
   const [showCheckoutPanel, setShowCheckoutPanel] = useState(false);
@@ -82,6 +88,7 @@ export function DocumentDetailDrawer({
   const [recodeControllerId, setRecodeControllerId] = useState("");
   const [recodeManagerId, setRecodeManagerId] = useState("");
   const [recodeBusy, setRecodeBusy] = useState(false);
+  const [pdfRenderBusy, setPdfRenderBusy] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -298,8 +305,32 @@ export function DocumentDetailDrawer({
             </div>
           )}
 
-          {doc && detail && (
+          {doc && detail && (() => {
+            const isCadSource =
+              CAD_SOURCE_EXTS.has((doc.file_ext || "").toLowerCase()) ||
+              doc.project_subdir === "工程源图_CAD与SW";
+            return (
             <>
+              {isCadSource && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                  <span>
+                    <strong>工程原图受控保护：</strong>
+                    本文件为原生工程源图（经评审入库），<strong>严禁直接对外转发</strong>；对外发图请使用对应的 PDF 正式发布版。
+                  </span>
+                  {onStartPdfTransfer && doc.status === "active" && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="border-amber-400 bg-background"
+                      onClick={() => onStartPdfTransfer(doc)}
+                    >
+                      <FileOutput className="size-3" />
+                      去移交 PDF 发布版
+                    </Button>
+                  )}
+                </div>
+              )}
+
               {/* 快捷操作按钮条（全部直跳群晖或 NAS 内部移交，零流量过平台） */}
               <div className="flex flex-wrap items-center gap-2">
                 <a
@@ -337,7 +368,37 @@ export function DocumentDetailDrawer({
                       <CopyPlus className="size-3.5" />
                       改编码另存新份
                     </Button>
-                    {doc.root_zone !== "AI_知识语料库" && (
+                    {isCadSource && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={pdfRenderBusy}
+                        onClick={async () => {
+                          setPdfRenderBusy(true);
+                          setMsg(null);
+                          try {
+                            const res = await triggerDmsPdfRenderApi(doc.id);
+                            setMsg(res.message);
+                            if (res.mode === "manual_transfer_fallback" && onStartPdfTransfer) {
+                              onStartPdfTransfer(doc);
+                            }
+                          } catch (err) {
+                            setMsg(err instanceof Error ? err.message : "触发 PDF 生成失败");
+                          } finally {
+                            setPdfRenderBusy(false);
+                          }
+                        }}
+                        title="已接入内网 CAD/SW 渲染节点时自动转 PDF，未接入时引导直接移交 PDF 发布版"
+                      >
+                        {pdfRenderBusy ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <FileOutput className="size-3.5 text-sky-600" />
+                        )}
+                        生成 / 移交 PDF 版
+                      </Button>
+                    )}
+                    {doc.root_zone !== "AI_知识语料库" && !isCadSource && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -347,14 +408,26 @@ export function DocumentDetailDrawer({
                         移交 AI 语料库
                       </Button>
                     )}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setShowShareForm((v) => !v)}
-                    >
-                      <Link2 className="size-3.5" />
-                      群晖受控外发
-                    </Button>
+                    {isCadSource ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled
+                        title="工程原图严禁直接对外转发，请使用 PDF 发布版创建外发链接"
+                      >
+                        <Link2 className="size-3.5" />
+                        受控外发（仅限 PDF）
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setShowShareForm((v) => !v)}
+                      >
+                        <Link2 className="size-3.5" />
+                        群晖受控外发
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -787,7 +860,8 @@ export function DocumentDetailDrawer({
                 </div>
               )}
             </>
-          )}
+            );
+          })()}
         </div>
       </div>
     </div>

@@ -17,6 +17,9 @@ from app.schemas.dms import (
     DmsChangeRequestListResponse,
     DmsCheckoutDraftRequest,
     DmsCodingRuleItem,
+    DmsCompletenessRuleItem,
+    DmsCompletenessRuleListResponse,
+    DmsCompletenessRulesUpdateRequest,
     DmsCreateCodedCopyRequest,
     DmsCreateCodedCopyResponse,
     DmsDocumentDetailResponse,
@@ -33,6 +36,9 @@ from app.schemas.dms import (
     DmsGovernanceSettingsUpdateRequest,
     DmsHomeBrowseResponse,
     DmsOverviewResponse,
+    DmsPdfRenderTriggerResponse,
+    DmsProjectCompletenessCheckItem,
+    DmsProjectCompletenessResponse,
     DmsProjectListResponse,
     DmsProjectSummaryItem,
     DmsReassignRequest,
@@ -512,6 +518,106 @@ async def get_dms_document_detail_endpoint(
 ) -> DmsDocumentDetailResponse:
     detail = await dms_service.get_document_detail(db, doc_id)
     return DmsDocumentDetailResponse(**detail)
+
+
+@router.get(
+    "/governance/completeness-rules",
+    response_model=DmsCompletenessRuleListResponse,
+    summary="获取项目文档完备性检查标准（含 8 项铁人消防初始清单，支持自定义增删改）",
+)
+async def list_completeness_rules_endpoint(
+    active_only: bool = Query(default=False),
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsCompletenessRuleListResponse:
+    items = await dms_service.list_project_completeness_rules(db, active_only=active_only)
+    return DmsCompletenessRuleListResponse(
+        items=[DmsCompletenessRuleItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.put(
+    "/governance/completeness-rules",
+    response_model=DmsCompletenessRuleListResponse,
+    summary="管理员批量维护项目文档完备性检查标准（必齐/建议、目标分区、关键词与格式）",
+)
+async def update_completeness_rules_endpoint(
+    payload: DmsCompletenessRulesUpdateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsCompletenessRuleListResponse:
+    items = await dms_service.update_project_completeness_rules(
+        db,
+        items=[i.model_dump() for i in payload.items],
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsCompletenessRuleListResponse(
+        items=[DmsCompletenessRuleItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.post(
+    "/governance/completeness-rules/reset-defaults",
+    response_model=DmsCompletenessRuleListResponse,
+    summary="管理员一键恢复项目文档完备性 8 项初始标准",
+)
+async def reset_completeness_rules_endpoint(
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsCompletenessRuleListResponse:
+    items = await dms_service.reset_project_completeness_rules(
+        db,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsCompletenessRuleListResponse(
+        items=[DmsCompletenessRuleItem(**i) for i in items],
+        total=len(items),
+    )
+
+
+@router.get(
+    "/projects/{project_code}/completeness",
+    response_model=DmsProjectCompletenessResponse,
+    summary="实时检查单个项目文档完备性（逐项列出已齐/缺失及一键补交目标分区）",
+)
+async def get_project_completeness_endpoint(
+    project_code: str,
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsProjectCompletenessResponse:
+    data = await dms_service.get_project_completeness_report(db, project_code=project_code)
+    return DmsProjectCompletenessResponse(
+        **{
+            **data,
+            "items": [DmsProjectCompletenessCheckItem(**i) for i in data["items"]],
+        }
+    )
+
+
+@router.post(
+    "/documents/{doc_id}/request-pdf-render",
+    response_model=DmsPdfRenderTriggerResponse,
+    summary="工程原图自动转 PDF 发布版触发接口（配置内网渲染节点则自动派发，否则引导手动移交 PDF）",
+)
+async def request_pdf_render_endpoint(
+    doc_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> DmsPdfRenderTriggerResponse:
+    data = await dms_service.trigger_cad_pdf_render(
+        db,
+        doc_id=doc_id,
+        actor=user,
+        client_ip=_client_ip(request),
+    )
+    return DmsPdfRenderTriggerResponse(**data)
 
 
 @router.get(

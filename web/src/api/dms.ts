@@ -434,6 +434,72 @@ export interface DmsProjectSummaryItem {
   readonly synology_folder_url: string;
   readonly total_active_docs: number;
   readonly subdir_counts: Readonly<Record<string, number>>;
+  readonly required_total?: number;
+  readonly required_met?: number;
+  readonly optional_total?: number;
+  readonly optional_met?: number;
+  readonly completion_rate?: number;
+  readonly missing_required_names?: readonly string[];
+}
+
+export interface DmsCompletenessRuleItem {
+  readonly id?: string | null;
+  readonly rule_code: string;
+  readonly name: string;
+  readonly business_line: string;
+  readonly project_subdir: string;
+  readonly keyword_patterns: readonly string[];
+  readonly file_exts: readonly string[];
+  readonly min_count: number;
+  readonly is_required: boolean;
+  readonly sort_order: number;
+  readonly is_active: boolean;
+  readonly description?: string | null;
+  readonly updated_by?: string | null;
+  readonly updated_at?: string | null;
+}
+
+export interface DmsProjectCompletenessCheckItem {
+  readonly rule_code: string;
+  readonly name: string;
+  readonly project_subdir: string;
+  readonly keyword_patterns: readonly string[];
+  readonly file_exts: readonly string[];
+  readonly min_count: number;
+  readonly matched_count: number;
+  readonly is_required: boolean;
+  readonly satisfied: boolean;
+  readonly description?: string | null;
+  readonly matched_docs: readonly {
+    readonly id: string;
+    readonly doc_code: string;
+    readonly title: string;
+    readonly current_version: string;
+    readonly file_name: string;
+    readonly synology_open_url: string;
+  }[];
+}
+
+export interface DmsProjectCompletenessResponse {
+  readonly project_code: string;
+  readonly project_name: string;
+  readonly business_line: string;
+  readonly required_total: number;
+  readonly required_met: number;
+  readonly optional_total: number;
+  readonly optional_met: number;
+  readonly completion_rate: number;
+  readonly is_complete: boolean;
+  readonly items: readonly DmsProjectCompletenessCheckItem[];
+}
+
+export interface DmsPdfRenderTriggerResponse {
+  readonly mode: "hook_dispatched" | "manual_transfer_fallback";
+  readonly document_id: string;
+  readonly doc_code: string;
+  readonly source_file_name: string;
+  readonly target_pdf_subdir: string;
+  readonly message: string;
 }
 
 export interface DmsTransferRequestCreatePayload {
@@ -698,6 +764,42 @@ export const fetchDmsProjects = () =>
     readonly items: readonly DmsProjectSummaryItem[];
     readonly total: number;
   }>("/api/dms/projects");
+
+export const fetchDmsProjectCompleteness = (projectCode: string) =>
+  dmsFetchJson<DmsProjectCompletenessResponse>(
+    `/api/dms/projects/${encodeURIComponent(projectCode)}/completeness`,
+  );
+
+export const fetchDmsCompletenessRules = (activeOnly = false) =>
+  dmsFetchJson<{
+    readonly items: readonly DmsCompletenessRuleItem[];
+    readonly total: number;
+  }>(`/api/dms/governance/completeness-rules${activeOnly ? "?active_only=true" : ""}`);
+
+export const updateDmsCompletenessRulesApi = (
+  items: readonly DmsCompletenessRuleItem[],
+) =>
+  dmsFetchJson<{
+    readonly items: readonly DmsCompletenessRuleItem[];
+    readonly total: number;
+  }>("/api/dms/governance/completeness-rules", {
+    method: "PUT",
+    body: JSON.stringify({ items }),
+  });
+
+export const resetDmsCompletenessRulesApi = () =>
+  dmsFetchJson<{
+    readonly items: readonly DmsCompletenessRuleItem[];
+    readonly total: number;
+  }>("/api/dms/governance/completeness-rules/reset-defaults", {
+    method: "POST",
+  });
+
+export const triggerDmsPdfRenderApi = (docId: string) =>
+  dmsFetchJson<DmsPdfRenderTriggerResponse>(
+    `/api/dms/documents/${encodeURIComponent(docId)}/request-pdf-render`,
+    { method: "POST" },
+  );
 
 export const fetchDmsRequests = (params?: {
   readonly status?: string;

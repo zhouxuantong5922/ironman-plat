@@ -57,7 +57,7 @@ ALL_KNOWN_MENU_IDS: tuple[str, ...] = (
     "fin_analytics",
     "fin_cashflow",
     "fin_dict",
-    # 7. 工程文控与密级知识域
+    # 7. 文控与密级知识域
     "asset_nas",
     "asset_ecn_change",
     "asset_kb",

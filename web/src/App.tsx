@@ -123,7 +123,7 @@ export default function App() {
                 {/* 6. 财务与合规风控域 */}
                 <Route path="finance/analytics" element={<AnalyticsPage />} />
 
-                {/* 7. 工程文控与密级知识域 */}
+                {/* 7. 文控与密级知识域 */}
                 <Route path="assets/nas" element={<DmsWorkspacePage />} />
 
                 {/* 8. 应用平台与数据治理 */}

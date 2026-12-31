@@ -43,6 +43,7 @@ import {
   fetchDmsCheckouts,
   fetchDmsDocuments,
   fetchDmsOverview,
+  fetchDmsProjectCompleteness,
   fetchDmsProjects,
   fetchDmsRequests,
   managerDecideDmsRequestApi,
@@ -53,7 +54,10 @@ import { useAuth } from "../../contexts/AuthContext";
 import { DmsGovernanceModal } from "./DmsGovernanceModal";
 import { DmsProcessGuide } from "./DmsProcessGuide";
 import { DocumentDetailDrawer } from "./DocumentDetailDrawer";
-import { SubmitRequestWizardDialog } from "./SubmitRequestWizardDialog";
+import {
+  type DmsWizardProjectPreset,
+  SubmitRequestWizardDialog,
+} from "./SubmitRequestWizardDialog";
 import { Alert, AlertDescription, AlertTitle } from "#components/ui/alert";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
@@ -115,11 +119,16 @@ export default function DmsWorkspacePage() {
 
   // 向导、抽屉与治理设置状态
   const [governanceOpen, setGovernanceOpen] = useState(false);
+  const [governanceTab, setGovernanceTab] = useState<
+    "roles" | "switches" | "completeness"
+  >("roles");
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardAction, setWizardAction] = useState<DmsActionType>("publish");
   const [wizardRootZone, setWizardRootZone] = useState<DmsRootZone | undefined>(
     undefined,
   );
+  const [wizardProjectPreset, setWizardProjectPreset] =
+    useState<DmsWizardProjectPreset | null>(null);
   const [wizardDoc, setWizardDoc] = useState<DmsDocumentItem | null>(null);
   const [wizardCheckout, setWizardCheckout] =
     useState<DmsDraftCheckoutItem | null>(null);
@@ -203,7 +212,12 @@ export default function DmsWorkspacePage() {
         project_subdir: selectedSubdir,
         status: "active",
       }),
-    enabled: Boolean(selectedProjectCode) && selectedSubdir !== "工程源图_CAD与SW",
+    enabled: Boolean(selectedProjectCode),
+  });
+  const projectCompletenessQuery = useQuery({
+    queryKey: ["dms", "project-completeness", selectedProjectCode],
+    queryFn: () => fetchDmsProjectCompleteness(selectedProjectCode),
+    enabled: Boolean(selectedProjectCode),
   });
   const requestsQuery = useQuery({
     queryKey: ["dms", "requests", reqFilter, reqSearch, reqPage, reqPageSize],
@@ -267,9 +281,11 @@ export default function DmsWorkspacePage() {
     doc: DmsDocumentItem | null = null,
     checkout: DmsDraftCheckoutItem | null = null,
     rootZonePreset?: DmsRootZone,
+    projectPreset: DmsWizardProjectPreset | null = null,
   ) => {
     setWizardAction(action);
     setWizardRootZone(rootZonePreset);
+    setWizardProjectPreset(projectPreset);
     setWizardDoc(doc);
     setWizardCheckout(checkout);
     setWizardOpen(true);
@@ -1216,6 +1232,19 @@ export default function DmsWorkspacePage() {
                           <div className="truncate text-[11px] text-muted-foreground">
                             {p.project_name}
                           </div>
+                          {(p.required_total ?? 0) > 0 && (
+                            <div className="mt-1 flex items-center gap-1.5 text-[10px]">
+                              <span
+                                className={`rounded px-1.5 py-0.5 font-medium ${
+                                  (p.completion_rate ?? 0) >= 100
+                                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                                    : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                                }`}
+                              >
+                                完备 {p.required_met ?? 0}/{p.required_total ?? 0} ({p.completion_rate ?? 0}%)
+                              </span>
+                            </div>
+                          )}
                         </div>
                         <Badge variant="secondary">{p.total_active_docs}</Badge>
                       </button>
@@ -1247,11 +1276,120 @@ export default function DmsWorkspacePage() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-3 text-xs">
+                      {/* 项目文档完备性检查看板（支持管理员设定标准 + 缺项一键补交） */}
+                      {projectCompletenessQuery.data && (
+                        <div className="space-y-2 rounded-xl border bg-muted/15 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-foreground">
+                                项目文档完备性检查
+                              </span>
+                              <Badge
+                                variant={
+                                  projectCompletenessQuery.data.is_complete
+                                    ? "default"
+                                    : "outline"
+                                }
+                                className={
+                                  projectCompletenessQuery.data.is_complete
+                                    ? "bg-emerald-600 text-white"
+                                    : "border-amber-400 text-amber-800 dark:text-amber-300"
+                                }
+                              >
+                                必齐项 {projectCompletenessQuery.data.required_met}/
+                                {projectCompletenessQuery.data.required_total}（
+                                {projectCompletenessQuery.data.completion_rate}%）
+                              </Badge>
+                              {projectCompletenessQuery.data.optional_total > 0 && (
+                                <span className="text-[11px] text-muted-foreground">
+                                  建议项 {projectCompletenessQuery.data.optional_met}/
+                                  {projectCompletenessQuery.data.optional_total}
+                                </span>
+                              )}
+                            </div>
+                            {ov?.is_dms_admin && (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => {
+                                  setGovernanceTab("completeness");
+                                  setGovernanceOpen(true);
+                                }}
+                              >
+                                <Settings2 className="size-3" />
+                                设定完备性标准
+                              </Button>
+                            )}
+                          </div>
+                          <div className="grid gap-1.5 sm:grid-cols-2">
+                            {projectCompletenessQuery.data.items.map((item) => (
+                              <div
+                                key={item.rule_code}
+                                className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                                  item.satisfied
+                                    ? "border-emerald-200 bg-emerald-50/50 dark:border-emerald-900 dark:bg-emerald-950/20"
+                                    : item.is_required
+                                      ? "border-rose-200 bg-rose-50/40 dark:border-rose-900 dark:bg-rose-950/20"
+                                      : "bg-background"
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`inline-block size-2 shrink-0 rounded-full ${
+                                        item.satisfied
+                                          ? "bg-emerald-600"
+                                          : item.is_required
+                                            ? "bg-rose-500"
+                                            : "bg-slate-400"
+                                      }`}
+                                    />
+                                    <span className="truncate font-medium">
+                                      {item.name}
+                                    </span>
+                                    <Badge
+                                      variant="outline"
+                                      className="px-1 py-0 text-[9px]"
+                                    >
+                                      {item.is_required ? "必齐" : "建议"}
+                                    </Badge>
+                                  </div>
+                                  <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                                    {item.project_subdir} · 已归档 {item.matched_count}/{item.min_count} 份
+                                  </div>
+                                </div>
+                                {item.satisfied ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="shrink-0 border-emerald-300 text-[10px] text-emerald-700 dark:border-emerald-800 dark:text-emerald-300"
+                                  >
+                                    已齐
+                                  </Badge>
+                                ) : (
+                                  <Button
+                                    size="xs"
+                                    variant={item.is_required ? "default" : "outline"}
+                                    className="shrink-0"
+                                    onClick={() =>
+                                      openWizard("publish", null, null, "PROJ_项目交付主库", {
+                                        business_line: activeProject.business_line,
+                                        project_code: activeProject.project_code,
+                                        project_name: activeProject.project_name,
+                                        project_subdir: item.project_subdir,
+                                      })
+                                    }
+                                  >
+                                    去补交 →
+                                  </Button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       <div className="flex flex-wrap gap-1.5">
                         {DMS_PROJECT_SUBDIRS.map((sub) => {
-                          if (sub === "工程源图_CAD与SW" && !ov?.can_view_smb_source) {
-                            return null;
-                          }
                           const cnt = activeProject.subdir_counts[sub] ?? 0;
                           return (
                             <Button
@@ -1260,41 +1398,57 @@ export default function DmsWorkspacePage() {
                               variant={selectedSubdir === sub ? "default" : "outline"}
                               onClick={() => setSelectedSubdir(sub)}
                             >
-                              {sub} {sub !== "工程源图_CAD与SW" ? `(${cnt})` : "(万兆SMB)"}
+                              {sub} ({cnt})
                             </Button>
                           );
                         })}
                       </div>
 
-                      {selectedSubdir === "工程源图_CAD与SW" ? (
-                        <div className="space-y-2 rounded-xl border border-amber-300 bg-amber-50/70 p-4 dark:border-amber-800 dark:bg-amber-950/25">
-                          <div className="flex items-center gap-2 text-sm font-semibold text-amber-900 dark:text-amber-200">
-                            <FolderOpen className="size-4" />
-                            工程源图专属万兆 SMB 路径（仅工程/研发可见）
+                      {selectedSubdir === "工程源图_CAD与SW" && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/60 px-3 py-2 text-[11px] dark:border-amber-800 dark:bg-amber-950/25">
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                              <FolderOpen className="size-3.5" />
+                              工程原图受控归档区（须经文控评审移交入库 · 严禁直接对外转发，外发请使用 PDF 发布版）
+                            </div>
+                            <div className="font-mono text-[10px] text-muted-foreground">
+                              万兆 SMB 路径：{activeProject.smb_source_hint}
+                            </div>
                           </div>
-                          <p className="text-slate-700 dark:text-slate-300">
-                            SolidWorks / CAD 源图直接在万兆映射盘原地编辑，定稿后导出带水印 PDF/STEP 放入个人 home 再通过平台移交审批。
-                          </p>
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2">
-                            <code className="font-mono text-xs font-semibold">
-                              {activeProject.smb_source_hint}
-                            </code>
+                          <div className="flex items-center gap-1.5">
                             <Button
                               size="xs"
+                              variant="outline"
                               onClick={() =>
                                 void copySmbPath(activeProject.smb_source_hint)
                               }
                             >
                               {copiedSmb === activeProject.smb_source_hint ? (
-                                <Check className="size-3.5 text-emerald-500" />
+                                <Check className="size-3 text-emerald-500" />
                               ) : (
-                                <Copy className="size-3.5" />
+                                <Copy className="size-3" />
                               )}
-                              一键复制 P:\ 盘路径
+                              复制 SMB 路径
+                            </Button>
+                            <Button
+                              size="xs"
+                              onClick={() =>
+                                openWizard("publish", null, null, "PROJ_项目交付主库", {
+                                  business_line: activeProject.business_line,
+                                  project_code: activeProject.project_code,
+                                  project_name: activeProject.project_name,
+                                  project_subdir: "工程源图_CAD与SW",
+                                })
+                              }
+                            >
+                              <FilePlus2 className="size-3" />
+                              移交工程原图评审
                             </Button>
                           </div>
                         </div>
-                      ) : (projectDocsQuery.data?.items ?? []).length === 0 ? (
+                      )}
+
+                      {(projectDocsQuery.data?.items ?? []).length === 0 ? (
                         <div className="rounded-xl border border-dashed py-10 text-center text-muted-foreground">
                           该项目「{selectedSubdir}」分区下暂无现行受控文件。
                         </div>
@@ -1311,6 +1465,14 @@ export default function DmsWorkspacePage() {
                                   <Badge className="bg-emerald-600 font-mono text-[10px] text-white">
                                     {doc.current_version}
                                   </Badge>
+                                  {selectedSubdir === "工程源图_CAD与SW" && (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-amber-400 text-[10px] text-amber-800 dark:text-amber-300"
+                                    >
+                                      原图禁外发 · 外发用 PDF
+                                    </Badge>
+                                  )}
                                 </div>
                                 <div className="font-mono text-[11px] text-muted-foreground">
                                   {doc.file_name} · 生效 {doc.effective_at.slice(0, 10)}
@@ -2157,9 +2319,10 @@ export default function DmsWorkspacePage() {
         );
       })()}
 
-      {/* 管理员专属：文控角色授权与审批流程开关弹窗 */}
+      {/* 管理员专属：文控角色授权、审批流程开关与项目完备性标准弹窗 */}
       <DmsGovernanceModal
         open={governanceOpen}
+        initialTab={governanceTab}
         onClose={() => setGovernanceOpen(false)}
         onSaved={(msg) => {
           setBanner({ tone: "success", text: msg });
@@ -2172,6 +2335,7 @@ export default function DmsWorkspacePage() {
         open={wizardOpen}
         initialAction={wizardAction}
         initialRootZone={wizardRootZone}
+        initialProjectPreset={wizardProjectPreset}
         initialDocument={wizardDoc}
         initialCheckout={wizardCheckout}
         activeDocuments={allActiveDocs}
@@ -2214,6 +2378,15 @@ export default function DmsWorkspacePage() {
         onStartToAi={(doc) => {
           setDetailDocId(null);
           openWizard("to_ai", doc);
+        }}
+        onStartPdfTransfer={(doc) => {
+          setDetailDocId(null);
+          openWizard("publish", null, null, "PROJ_项目交付主库", {
+            business_line: doc.business_line || "储能_宁德项目",
+            project_code: doc.project_code || "",
+            project_name: doc.project_name || "",
+            project_subdir: "正式发布图纸_PDF",
+          });
         }}
       />
     </div>

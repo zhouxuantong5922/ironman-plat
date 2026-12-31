@@ -159,6 +159,9 @@ class Settings(BaseSettings):
     DMS_ENCRYPTION_CHECK_ENABLED: bool = True
     DMS_ENCRYPTION_BLOCK_ON_DETECT: bool = True
     DMS_ENCRYPTION_EXTRA_SIGNATURES_HEX: str = ""  # 可选：逗号分隔十六进制加密头特征（如 54524C44,4C44454E43）
+    # 可选：工程原图（DWG/SLDDRW）自动转 PDF 发布版的内网渲染服务挂钩（留空则走手动移交 PDF 兜底）
+    DMS_CAD_TO_PDF_HOOK_URL: str = ""
+    DMS_CAD_TO_PDF_HOOK_TOKEN: str = ""
     PLATFORM_PUBLIC_URL: str = ""  # 钉钉审批工作通知卡片跳转链接前缀（留空时自动取请求域名）
 
     @property

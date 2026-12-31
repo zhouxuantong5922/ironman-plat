@@ -951,3 +951,203 @@ async def test_dms_greenshield_512b_inspection_and_transfer_blocking() -> None:
             user_ids=[u["id"] for u in users.values()],
         )
         await main_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dms_cad_source_review_pdf_share_guard_and_project_completeness() -> None:
+    """端到端测试：
+    1. 工程原图（.DWG）允许经评审移交至「工程源图_CAD与SW」，但严禁错放入「正式发布图纸_PDF」；
+    2. 已归档工程原图严禁直接对外转发（400，提示仅限 PDF），并支持触发自动转 PDF 挂钩/手动移交兜底；
+    3. 项目文档完备性检查默认预置 8 项规则，管理员可自定义修改并恢复初始值；
+    4. 归档工程原图后 COMP_CAD_SRC 自动变为已齐，补交 PDF 后 COMP_PDF_PUB 同步变为已齐且允许对外转发。
+    """
+    old_syno_mode = settings.SYNOLOGY_MODE
+    old_dt_mode = settings.DINGTALK_SYNC_MODE
+    old_hook = settings.DMS_CAD_TO_PDF_HOOK_URL
+    users: dict[str, dict] = {}
+    created_doc_ids: list[str] = []
+    created_req_ids: list[str] = []
+    proj_code = "IMCOMP2026"
+
+    settings.SYNOLOGY_MODE = "mock"
+    settings.DINGTALK_SYNC_MODE = "mock"
+    settings.DMS_CAD_TO_PDF_HOOK_URL = ""
+
+    try:
+        users = await _seed_test_users()
+        active_actor = dict(users["emp"])
+        app.dependency_overrides[get_current_user] = lambda: active_actor
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as ac:
+            # 1. 工程原图 (.dwg) 选择「工程源图_CAD与SW」校验放行（不再被硬拦截）
+            val_ok = await ac.post(
+                "/api/dms/validate-transfer",
+                json={
+                    "action_type": "publish",
+                    "title": "高压泵组总装原图",
+                    "doc_code": f"{proj_code}-CAD-001",
+                    "root_zone": "PROJ_项目交付主库",
+                    "business_line": "储能_宁德项目",
+                    "project_code": proj_code,
+                    "project_name": "完备性测试项目",
+                    "project_subdir": "工程源图_CAD与SW",
+                    "version_bump": "initial",
+                    "source_nas_path": "/homes/ceshiyuangong/高压泵组总装原图.dwg",
+                    "original_file_name": "高压泵组总装原图.dwg",
+                },
+            )
+            assert val_ok.status_code == 200
+            assert val_ok.json()["blocked_reason"] is None
+            assert val_ok.json()["folder_valid"] is True
+
+            # 2. 工程原图提交评审并由文控审核上架
+            sub_cad = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "高压泵组总装原图",
+                    "doc_code": f"{proj_code}-CAD-001",
+                    "root_zone": "PROJ_项目交付主库",
+                    "business_line": "储能_宁德项目",
+                    "project_code": proj_code,
+                    "project_name": "完备性测试项目",
+                    "project_subdir": "工程源图_CAD与SW",
+                    "version_bump": "initial",
+                    "change_reason": "工程原图评审归档",
+                    "source_nas_path": "/homes/ceshiyuangong/高压泵组总装原图.dwg",
+                    "auto_rename_to_standard": True,
+                    "controller_id": users["ctrl_a"]["id"],
+                },
+            )
+            assert sub_cad.status_code == 200
+            cad_req = sub_cad.json()
+            created_req_ids.append(cad_req["id"])
+
+            active_actor.clear()
+            active_actor.update(users["ctrl_a"])
+            exec_cad = await ac.post(
+                f"/api/dms/requests/{cad_req['id']}/controller-decide",
+                json={"decision": "approve", "naming_ok": True, "version_ok": True, "security_ok": True},
+            )
+            assert exec_cad.status_code == 200
+            cad_doc_id = exec_cad.json()["document_id"]
+            created_doc_ids.append(cad_doc_id)
+
+            # 3. 工程原图严禁直接创建外部转发链接（400）
+            share_cad = await ac.post(
+                f"/api/dms/documents/{cad_doc_id}/share-links",
+                json={"recipient_org": "外部供应商A", "expires_days": 7},
+            )
+            assert share_cad.status_code == 400
+            assert "PDF" in share_cad.json()["detail"]
+
+            # 4. 触发自动转 PDF 挂钩（未配置渲染节点时返回 manual_transfer_fallback）
+            render_resp = await ac.post(f"/api/dms/documents/{cad_doc_id}/request-pdf-render")
+            assert render_resp.status_code == 200
+            assert render_resp.json()["mode"] == "manual_transfer_fallback"
+
+            # 5. 检查项目完备性：初始 8 项规则生效，COMP_CAD_SRC=已齐，COMP_PDF_PUB=缺失
+            rules_resp = await ac.get("/api/dms/governance/completeness-rules")
+            assert rules_resp.status_code == 200
+            assert rules_resp.json()["total"] >= 8
+
+            comp_1 = await ac.get(f"/api/dms/projects/{proj_code}/completeness")
+            assert comp_1.status_code == 200
+            c1 = comp_1.json()
+            by_code_1 = {it["rule_code"]: it for it in c1["items"]}
+            assert by_code_1["COMP_CAD_SRC"]["satisfied"] is True
+            assert by_code_1["COMP_PDF_PUB"]["satisfied"] is False
+            assert c1["is_complete"] is False
+
+            # 6. 移交正式发布图纸 PDF 并上架 -> COMP_PDF_PUB 变已齐 + 允许外部转发
+            active_actor.clear()
+            active_actor.update(users["emp"])
+            sub_pdf = await ac.post(
+                "/api/dms/requests",
+                json={
+                    "action_type": "publish",
+                    "title": "高压泵组总装图",
+                    "doc_code": f"{proj_code}-PDF-001",
+                    "root_zone": "PROJ_项目交付主库",
+                    "business_line": "储能_宁德项目",
+                    "project_code": proj_code,
+                    "project_name": "完备性测试项目",
+                    "project_subdir": "正式发布图纸_PDF",
+                    "version_bump": "initial",
+                    "change_reason": "补交 PDF 正式交付图",
+                    "source_nas_path": "/homes/ceshiyuangong/IMA202601_高压细水雾泵组总图_V1.0.pdf",
+                    "auto_rename_to_standard": True,
+                    "controller_id": users["ctrl_a"]["id"],
+                },
+            )
+            assert sub_pdf.status_code == 200
+            pdf_req = sub_pdf.json()
+            created_req_ids.append(pdf_req["id"])
+
+            active_actor.clear()
+            active_actor.update(users["ctrl_a"])
+            exec_pdf = await ac.post(
+                f"/api/dms/requests/{pdf_req['id']}/controller-decide",
+                json={"decision": "approve", "naming_ok": True, "version_ok": True, "security_ok": True},
+            )
+            assert exec_pdf.status_code == 200
+            pdf_doc_id = exec_pdf.json()["document_id"]
+            created_doc_ids.append(pdf_doc_id)
+
+            # PDF 发布版允许对外受控转发
+            share_pdf = await ac.post(
+                f"/api/dms/documents/{pdf_doc_id}/share-links",
+                json={"recipient_org": "外部供应商A", "expires_days": 7},
+            )
+            assert share_pdf.status_code == 200
+
+            comp_2 = await ac.get(f"/api/dms/projects/{proj_code}/completeness")
+            assert comp_2.status_code == 200
+            by_code_2 = {it["rule_code"]: it for it in comp_2.json()["items"]}
+            assert by_code_2["COMP_PDF_PUB"]["satisfied"] is True
+
+            # 7. 管理员自定义完备性标准并一键恢复初始 8 项
+            active_actor.clear()
+            active_actor.update(users["admin"])
+            upd_rules = await ac.put(
+                "/api/dms/governance/completeness-rules",
+                json={
+                    "items": [
+                        {
+                            "rule_code": "COMP_ONLY_PDF",
+                            "name": "仅检查 PDF 图纸",
+                            "business_line": "ALL",
+                            "project_subdir": "正式发布图纸_PDF",
+                            "keyword_patterns": [],
+                            "file_exts": [".pdf"],
+                            "min_count": 1,
+                            "is_required": True,
+                            "sort_order": 10,
+                            "is_active": True,
+                        }
+                    ]
+                },
+            )
+            assert upd_rules.status_code == 200
+            assert upd_rules.json()["total"] == 1
+
+            comp_3 = await ac.get(f"/api/dms/projects/{proj_code}/completeness")
+            assert comp_3.status_code == 200
+            assert comp_3.json()["is_complete"] is True
+            assert comp_3.json()["completion_rate"] == 100
+
+            reset_resp = await ac.post("/api/dms/governance/completeness-rules/reset-defaults")
+            assert reset_resp.status_code == 200
+            assert reset_resp.json()["total"] == 8
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        settings.SYNOLOGY_MODE = old_syno_mode
+        settings.DINGTALK_SYNC_MODE = old_dt_mode
+        settings.DMS_CAD_TO_PDF_HOOK_URL = old_hook
+        await _cleanup_test_data(
+            doc_ids=created_doc_ids,
+            req_ids=created_req_ids,
+            checkout_ids=[],
+            user_ids=[u["id"] for u in users.values()],
+        )
+        await main_engine.dispose()
