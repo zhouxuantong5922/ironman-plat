@@ -154,7 +154,7 @@ async def _batched_update(db, sql_stmt: str, batch_limit: int = 5000, max_rounds
     return total
 
 
-async def _apply_local_repairs(db) -> dict[str, int]:
+async def _apply_local_repairs(db, *, skip_bom_key_upgrade: bool = False) -> dict[str, int]:
     stock_fixed = await _batched_update(
         db,
         """
@@ -237,7 +237,7 @@ async def _apply_local_repairs(db) -> dict[str, int]:
         WHERE s.ctid = p.ctid
         """,
     )
-    bom_upgraded = await ensure_keys_backfilled(db, "mfg_bom")
+    bom_upgraded = 0 if skip_bom_key_upgrade else await ensure_keys_backfilled(db, "mfg_bom")
     return {
         "stock_qty_fixed": stock_fixed,
         "plan_qty_fixed": plan_fixed,
@@ -246,63 +246,148 @@ async def _apply_local_repairs(db) -> dict[str, int]:
     }
 
 
-async def _run_live_convergence(db, *, gl_from: str, gl_to: str, max_pages: int) -> None:
+async def _run_live_convergence(
+    db, *, gl_from: str, gl_to: str, max_pages: int, start_stage: int = 1
+) -> None:
     if (settings.YS_SYNC_MODE or "mock").lower() != "live":
-        print("WARN: YS_SYNC_MODE != live，跳过远端 API 追平与对账。")
+        print("WARN: YS_SYNC_MODE != live，跳过远端 API 追平与对账。", flush=True)
         return
 
-    runner = YsMirrorSyncRunner(qps_limit=1)
+    runner = YsMirrorSyncRunner(mode="live", qps_limit=1)
 
-    print("==> [1/5] 全量刷新 scm_current_stock 并清理幽灵行...")
-    await runner.sync_domain(
-        db,
-        "scm_current_stock",
-        mode="live",
-        sync_strategy="full",
-        max_pages=max_pages,
-        operator_id="repair_script",
+    async def _run_sync_rounds(
+        domain: str,
+        *,
+        max_rounds: int,
+        slice_start_month: str | None = None,
+        slice_end_month: str | None = None,
+    ) -> None:
+        sent_slice = False
+        for r_idx in range(max_rounds):
+            res = await runner.run_unit_sync(
+                db,
+                domain=domain,
+                sync_strategy="full",
+                max_pages=max_pages,
+                slice_start_month=(slice_start_month if not sent_slice else None),
+                slice_end_month=(slice_end_month if not sent_slice else None),
+                operator_id="repair_script",
+            )
+            st = str(res.get("status") or "")
+            print(
+                f"    {domain} round={r_idx + 1} status={st} "
+                f"fetched={res.get('fetched_rows')} local={res.get('local_total')} "
+                f"remote={res.get('remote_total')} has_more={res.get('has_more')} "
+                f"msg={str(res.get('message') or '')[:140]}",
+                flush=True,
+            )
+            if "lock" in st.lower() or "正在同步" in str(res.get("message") or ""):
+                await asyncio.sleep(15)
+                continue
+            sent_slice = True
+            if not res.get("has_more"):
+                break
+
+    if start_stage <= 1:
+        print("==> [1/5] 全量刷新 scm_current_stock 并清理幽灵行...", flush=True)
+        await _run_sync_rounds("scm_current_stock", max_rounds=10)
+        # 物理清除刚刚软删的现存量幽灵行，并刷新今日快照与水位
+        del_stk = await db.execute(
+            text(
+                "DELETE FROM sync_ys_records "
+                "WHERE unit_key = 'scm_current_stock' AND is_mock = false "
+                "AND (status = 'DELETED' OR sync_status IN ('deleted_remote', 'duplicate', 'orphan'))"
+            )
+        )
+        await db.execute(
+            text(
+                "UPDATE sync_ys_watermarks SET record_count = ("
+                "  SELECT COUNT(*) FROM sync_ys_records "
+                "  WHERE unit_key = 'scm_current_stock' AND is_mock = false "
+                "    AND COALESCE(status, '') <> 'DELETED' AND COALESCE(sync_status, 'active') = 'active'"
+                ") WHERE domain = 'scm_current_stock'"
+            )
+        )
+        await db.commit()
+        snap_cnt = await snapshot_current_stock_daily(db)
+        print(
+            f"    scm_current_stock 物理清理幽灵行={int(del_stk.rowcount or 0)}，今日快照更新={snap_cnt} 行",
+            flush=True,
+        )
+
+    # 清除今日日快照中已从 scm_current_stock 移除的幽灵行，确保今日快照与现存量 1:1 一致
+    del_snap = await db.execute(
+        text(
+            """
+            DELETE FROM ods_ys.inv_current_stock_daily_snapshot s
+            WHERE s.snapshot_date = CURRENT_DATE
+              AND NOT EXISTS (
+                  SELECT 1 FROM sync_ys_records r
+                  WHERE r.unit_key = 'scm_current_stock'
+                    AND r.is_mock = false
+                    AND COALESCE(r.status, '') <> 'DELETED'
+                    AND COALESCE(r.sync_status, 'active') = 'active'
+                    AND r.row_uid = s.row_uid
+              )
+            """
+        )
     )
-    await snapshot_current_stock_daily(db)
+    if int(del_snap.rowcount or 0) > 0:
+        await db.execute(
+            text(
+                "UPDATE sync_ys_watermarks SET record_count = "
+                "(SELECT COUNT(*) FROM ods_ys.inv_current_stock_daily_snapshot) "
+                "WHERE domain = 'audit_stock_snapshot'"
+            )
+        )
+        await db.commit()
+        print(
+            f"    今日日快照同步剔除已清理幽灵行={int(del_snap.rowcount or 0)} 行",
+            flush=True,
+        )
 
-    print("==> [2/5] 对账清理 mfg_plan_order 历史堆积行...")
-    await reconcile_service.run_unit_nightly_auto_reconcile(
-        db, "mfg_plan_order", force_remote=True, is_weekly_global=True
-    )
+    if start_stage <= 2:
+        print("==> [2/5] 对账清理 mfg_plan_order 历史堆积行...", flush=True)
+        plan_rec = await reconcile_service.run_unit_nightly_auto_reconcile(
+            db, "mfg_plan_order", force_remote=True
+        )
+        print(
+            f"    mfg_plan_order remote={plan_rec.get('remote_status')} "
+            f"purged={plan_rec.get('purged')} counts={plan_rec.get('category_counts')}",
+            flush=True,
+        )
 
-    print("==> [3/5] 补拉 mfg_bom（4 段 biz_key 防误删）...")
-    await runner.sync_domain(
-        db,
-        "mfg_bom",
-        mode="live",
-        sync_strategy="full",
-        max_pages=max_pages,
-        operator_id="repair_script",
-    )
+    if start_stage <= 3:
+        print("==> [3/5] 全量补拉 mfg_bom（4 段 biz_key 防误删）...", flush=True)
+        await _run_sync_rounds("mfg_bom", max_rounds=25)
 
-    print(f"==> [4/5] 按月切片补采 fin_gl_voucher 缺失期间 ({gl_from} ~ {gl_to})...")
-    for _round in range(40):
-        res = await runner.sync_domain(
-            db,
+    if start_stage <= 4:
+        print(f"==> [4/5] 按月切片补采 fin_gl_voucher 缺失期间 ({gl_from} ~ {gl_to})...", flush=True)
+        await _run_sync_rounds(
             "fin_gl_voucher",
-            mode="live",
-            sync_strategy="full",
-            max_pages=max_pages,
+            max_rounds=40,
             slice_start_month=gl_from,
             slice_end_month=gl_to,
-            operator_id="repair_script",
-        )
-        if not res.get("has_more"):
-            break
-
-    print("==> [5/5] 对轻微偏差表执行 1 QPS 安全对账与宽表刷新...")
-    for uk in MINOR_DRIFT_UNITS:
-        await reconcile_service.run_unit_nightly_auto_reconcile(
-            db, uk, force_remote=True, is_weekly_global=False
         )
 
-    from app.services.wide_table_refresh_service import refresh_all_wide_tables
+    if start_stage <= 5:
+        print("==> [5/5] 对轻微偏差表执行 1 QPS 安全对账与宽表刷新...", flush=True)
+        for uk in MINOR_DRIFT_UNITS:
+            try:
+                rec = await reconcile_service.run_unit_nightly_auto_reconcile(
+                    db, uk, force_remote=True
+                )
+                print(
+                    f"    reconcile {uk}: remote={rec.get('remote_status')} purged={rec.get('purged')}",
+                    flush=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"    WARN reconcile {uk} failed: {exc}", flush=True)
 
-    await refresh_all_wide_tables(db)
+        from app.services.wide_table_refresh_service import refresh_all_wide_tables
+
+        wt_res = await refresh_all_wide_tables(db)
+        print(f"==> 宽表刷新完成: {wt_res}", flush=True)
 
 
 async def main() -> None:
@@ -312,6 +397,11 @@ async def main() -> None:
     )
     parser.add_argument("--apply", action="store_true", help="执行写入修复（默认仅只读预检）")
     parser.add_argument(
+        "--skip-bom-key-upgrade",
+        action="store_true",
+        help="暂不升级 mfg_bom 4 段 biz_key（在旧版 sync-worker 尚未发版替换前使用，避免旧版 3 段远端对账不匹配）",
+    )
+    parser.add_argument(
         "--with-live-sync",
         action="store_true",
         help="在本地修复后，继续执行用友实盘追平、幽灵行清理、凭证补采与宽表刷新",
@@ -319,6 +409,7 @@ async def main() -> None:
     parser.add_argument("--gl-from", default="2026-02", help="总账凭证补采起始月 (YYYY-MM)")
     parser.add_argument("--gl-to", default="2026-09", help="总账凭证补采结束月 (YYYY-MM)")
     parser.add_argument("--max-pages", type=int, default=200, help="单轮最大翻页数")
+    parser.add_argument("--start-stage", type=int, default=1, help="从第几阶段开始执行 (1-5)")
     args = parser.parse_args()
 
     async with MainSessionLocal() as db:
@@ -331,14 +422,20 @@ async def main() -> None:
             print("\n当前为 --dry-run 只读模式，未修改任何数据。确认后加 --apply 执行修复。")
             return
 
-        applied = await _apply_local_repairs(db)
+        applied = await _apply_local_repairs(
+            db, skip_bom_key_upgrade=args.skip_bom_key_upgrade
+        )
         print("\n=== 本地零 API 修复结果 ===")
         for k, v in applied.items():
             print(f"  {k}: {v}")
 
         if args.with_live_sync:
             await _run_live_convergence(
-                db, gl_from=args.gl_from, gl_to=args.gl_to, max_pages=args.max_pages
+                db,
+                gl_from=args.gl_from,
+                gl_to=args.gl_to,
+                max_pages=args.max_pages,
+                start_stage=args.start_stage,
             )
 
         after = await _inspect_before(db)
