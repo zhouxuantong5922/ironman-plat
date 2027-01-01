@@ -505,6 +505,14 @@ async def _run_dingtalk_directory_sync_impl(
         {"now": now, "active_union_ids": active_union_ids},
     )
     deactivated_users = int(deact_res.rowcount or 0)
+    # 员工离职停用同步自动吊销名下所有活跃个人 PAT，杜绝离职后外部 CLI/IDE 残留访问权限
+    pats_revoked = 0
+    try:
+        from app.services.fde_gateway.pat_service import revoke_tokens_for_inactive_users
+
+        pats_revoked = await revoke_tokens_for_inactive_users(db)
+    except Exception:
+        logger.warning("钉钉离职同步自动吊销 PAT 跳过（表可能尚未迁移）", exc_info=True)
     await db.commit()
 
     # 钉钉通讯录同步后自动补齐新入职员工的群晖全拼账号（nas_username）
@@ -520,6 +528,7 @@ async def _run_dingtalk_directory_sync_impl(
         "departments_upserted": len(active_dt_dept_ids),
         "users_upserted": upserted_users,
         "users_deactivated": deactivated_users,
+        "pats_revoked": pats_revoked,
         "synced_at": now.isoformat(),
     }
 

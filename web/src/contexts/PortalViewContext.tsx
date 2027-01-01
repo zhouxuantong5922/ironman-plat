@@ -10,6 +10,7 @@ import {
 import { fetchMenuPermissionsOverview } from "../api/rbac";
 import {
   type MenuItemSpec,
+  type PortalZone,
   ROLE_META,
   type RolePerspectiveKey,
 } from "../config/menuManifest";
@@ -33,12 +34,17 @@ interface PortalViewContextValue {
   readonly statusFilter: PortalStatusFilter;
   readonly setStatusFilter: (next: PortalStatusFilter) => void;
   readonly isItemVisible: (item: MenuItemSpec) => boolean;
+  /** 前台统一工作区 (workspace) 与平台支撑后台 (admin) 双区模式切换 */
+  readonly portalZone: PortalZone;
+  readonly setPortalZone: (next: PortalZone) => void;
+  readonly canAccessAdminZone: boolean;
   readonly designPromptOpen: boolean;
   readonly setDesignPromptOpen: (open: boolean) => void;
 }
 
 const STORAGE_ROLE_KEY = "ironman_portal_role_perspective";
 const STORAGE_UIMODE_KEY = "ironman_portal_ui_mode";
+const STORAGE_ZONE_KEY = "ironman_portal_zone";
 
 const BACKEND_ROLE_TO_PERSPECTIVE: Readonly<
   Record<string, RolePerspectiveKey>
@@ -101,6 +107,18 @@ function readInitialUiMode(): PortalUiMode {
   return "PRO";
 }
 
+function readInitialZone(): PortalZone {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_ZONE_KEY);
+    if (saved === "workspace" || saved === "admin") {
+      return saved;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return "workspace";
+}
+
 const PortalViewContext = createContext<PortalViewContextValue | null>(null);
 
 export function PortalViewProvider({
@@ -112,6 +130,7 @@ export function PortalViewProvider({
   const [previewRole, setPreviewRoleState] =
     useState<RolePerspectiveKey>(readInitialRole);
   const [uiMode, setUiModeState] = useState<PortalUiMode>(readInitialUiMode);
+  const [rawZone, setRawZone] = useState<PortalZone>(readInitialZone);
   const [entryMode, setEntryMode] = useState<PortalEntryMode>("WEB");
   const [statusFilter, setStatusFilter] = useState<PortalStatusFilter>("ALL");
   const [designPromptOpen, setDesignPromptOpen] = useState(false);
@@ -189,6 +208,18 @@ export function PortalViewProvider({
     }
   }, []);
 
+  const canAccessAdminZone = canSwitchRolePerspective;
+  const portalZone: PortalZone = canAccessAdminZone ? rawZone : "workspace";
+
+  const setPortalZone = useCallback((next: PortalZone) => {
+    setRawZone(next);
+    try {
+      window.localStorage.setItem(STORAGE_ZONE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const isItemVisible = useCallback(
     (item: MenuItemSpec): boolean => {
       if (canSwitchRolePerspective) {
@@ -249,6 +280,9 @@ export function PortalViewProvider({
       statusFilter,
       setStatusFilter,
       isItemVisible,
+      portalZone,
+      setPortalZone,
+      canAccessAdminZone,
       designPromptOpen,
       setDesignPromptOpen,
     }),
@@ -262,6 +296,9 @@ export function PortalViewProvider({
       entryMode,
       statusFilter,
       isItemVisible,
+      portalZone,
+      setPortalZone,
+      canAccessAdminZone,
       designPromptOpen,
     ],
   );

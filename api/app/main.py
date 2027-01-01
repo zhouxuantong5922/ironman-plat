@@ -13,12 +13,15 @@ from app.routers import (
     analytics,
     auth,
     cockpit,
+    digital_employees,
     dms,
     engineering,
     engineering_materials,
     fde,
+    fde_gateway,
     gross_margin,
     health,
+    mcp_gateway,
     mrp,
     oidc,
     rbac,
@@ -26,6 +29,7 @@ from app.routers import (
     requirements,
     roadmap,
     sync,
+    workspace,
 )
 from app.services.dms_service import (
     start_dms_overdue_reminder_scheduler,
@@ -108,3 +112,8 @@ app.include_router(ai_hub.router)
 app.include_router(mrp_audit_router)
 app.include_router(engineering.router)
 app.include_router(engineering_materials.router)
+app.include_router(workspace.router)
+app.include_router(fde_gateway.router)
+app.include_router(fde_gateway.llm_proxy_router)
+app.include_router(mcp_gateway.router)
+app.include_router(digital_employees.router)

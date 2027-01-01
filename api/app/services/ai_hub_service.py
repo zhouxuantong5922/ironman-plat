@@ -92,6 +92,10 @@ BIZ_TOOL_CATALOG: list[dict[str, str]] = [
     {"key": "purchase_margin", "label": "采购毛利", "route": "/purchase/gross-margin"},
     {"key": "mrp_kitting", "label": "MRP 齐套", "route": "/purchase/mrp"},
     {"key": "bom_audit", "label": "BOM 巡检", "route": "/purchase/bom-gate"},
+    {"key": "project_federated", "label": "项目一页通", "route": "/"},
+    {"key": "dms_completeness", "label": "DMS 8项齐套", "route": "/assets/nas"},
+    {"key": "material_mdm", "label": "工程物料库", "route": "/engineering/materials"},
+    {"key": "enterprise_kb", "label": "受控文档/规范", "route": "/assets/nas"},
     {"key": "requirements", "label": "全员需求", "route": "/requirements"},
     {"key": "roadmap", "label": "规划进展", "route": "/roadmap"},
 ]
@@ -993,56 +997,17 @@ async def _collect_biz_tables(
     db: AsyncSession,
     question: str,
     requested_tools: list[str] | None = None,
+    current_user: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
-    selected = _select_biz_tools(question, requested_tools)
-    query_map = {
-        "sales_orders": _query_sales_orders,
-        "receivables": _query_receivables,
-        "purchase_margin": _query_purchase_margin,
-        "mrp_kitting": _query_mrp_kitting,
-        "bom_audit": _query_bom_audit,
-        "requirements": _query_requirements,
-        "roadmap": _query_roadmap,
-    }
-    label_map = {t["key"]: t["label"] for t in BIZ_TOOL_CATALOG}
-    used: list[str] = []
-    tables: list[dict[str, Any]] = []
-    traces: list[dict[str, Any]] = []
-    for key in selected:
-        fn = query_map.get(key)
-        if not fn:
-            continue
-        t_q = time.monotonic()
-        label = label_map.get(key, key)
-        try:
-            async with db.begin_nested():
-                tbl = await fn(db)
-            dur = int((time.monotonic() - t_q) * 1000)
-            used.append(key)
-            tables.append(tbl)
-            traces.append(
-                {
-                    "stage": "data_source",
-                    "label": f"数据源 · {label}",
-                    "status": "ok",
-                    "duration_ms": dur,
-                    "detail": f"查询成功，返回 {len(tbl['rows'])} 行明细",
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            dur = int((time.monotonic() - t_q) * 1000)
-            err_msg = str(exc).splitlines()[0][:180]
-            logger.warning("只读业务工具 %s 查询跳过: %s", key, err_msg)
-            traces.append(
-                {
-                    "stage": "data_source",
-                    "label": f"数据源 · {label}",
-                    "status": "error",
-                    "duration_ms": dur,
-                    "detail": f"查表失败（已通过 SAVEPOINT 隔离跳过）：{err_msg}",
-                }
-            )
-    return used, tables, traces
+    """统一委托至 api/app/services/ai_runtime/tool_registry.py 执行只读查数与行/列 RBAC 脱敏。"""
+    from app.services.ai_runtime.ai_hub_adapter import collect_ai_hub_tables_via_registry
+
+    return await collect_ai_hub_tables_via_registry(
+        db,
+        question=question,
+        requested_tools=requested_tools,
+        current_user=current_user or {"id": "anonymous", "roles": ["member"], "is_admin": False},
+    )
 
 
 async def _search_kb(
@@ -1428,6 +1393,7 @@ async def run_ai_chat(
             db,
             question,
             selected_tools,
+            current_user=user,
         )
         tools_used.extend(tools_used_biz)
         trace.extend(db_traces)
@@ -1722,6 +1688,7 @@ async def stream_ai_chat(
             db,
             question,
             selected_tools,
+            current_user=user,
         )
         tools_used.extend(tools_used_biz)
         trace.extend(db_traces)
