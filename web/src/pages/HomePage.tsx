@@ -1,14 +1,24 @@
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
+  Bot,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Database,
-  GitMerge,
+  FileCheck2,
+  Loader2,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
   UserCheck,
 } from "lucide-react";
+import { type FormEvent, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useHealthQuery } from "../api/health";
+import { useWorkspaceHomeQuery } from "../api/workspace";
 import {
   ALL_MENU_ITEMS,
   ERP_TAG_META,
@@ -19,177 +29,572 @@ import {
 } from "../config/menuManifest";
 import { findRoleGuide } from "../config/hubBlueprintData";
 import { usePortalView } from "../contexts/PortalViewContext";
+import { ProjectFederatedDrawer } from "../components/workspace/ProjectFederatedDrawer";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
 import {
   Card,
-  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
 } from "#components/ui/card";
 
+type TodoTabKey = "dms" | "anomalies" | "drafts";
+
 export default function HomePage() {
-  const { data, isLoading, isError } = useHealthQuery();
-  const { role, uiMode, isItemVisible } = usePortalView();
+  const { data: healthData, isLoading: healthLoading, isError: healthError } =
+    useHealthQuery();
+  const {
+    data: wsData,
+    isLoading: wsLoading,
+    isFetching: wsFetching,
+    refetch: refetchWs,
+  } = useWorkspaceHomeQuery(20);
+
+  const { role, uiMode, isItemVisible, canAccessAdminZone } = usePortalView();
+
+  const [activeTab, setActiveTab] = useState<TodoTabKey>("dms");
+  const [projectInput, setProjectInput] = useState("");
+  const [selectedProjectCode, setSelectedProjectCode] = useState<string | null>(
+    null,
+  );
 
   const roleMeta = ROLE_META[role];
   const roleGuide = findRoleGuide(role);
-  const overallHealthy = !isLoading && !isError && data?.status === "ok";
+  const overallHealthy =
+    !healthLoading && !healthError && healthData?.status === "ok";
 
-  const roleItems = ALL_MENU_ITEMS.filter(
-    (it) => it.id !== "role_home" && isItemVisible(it),
+  // 首页仅展示前台工作区业务与知识卡片（管理后台已独立收敛至管理后台模式）
+  const workspaceCards = useMemo(
+    () =>
+      ALL_MENU_ITEMS.filter((it) => {
+        if (it.id === "role_home") return false;
+        if (!isItemVisible(it)) return false;
+        if (canAccessAdminZone && it.zone === "admin") return false;
+        return true;
+      }),
+    [isItemVisible, canAccessAdminZone],
   );
-  const liveRoleItems = roleItems.filter(
+
+  const liveRoleItems = workspaceCards.filter(
     (it) => it.status === "LIVE" || it.status === "SPLIT",
   );
-  const plannedRoleItems = roleItems.filter(
+  const plannedRoleItems = workspaceCards.filter(
     (it) => it.status === "PLANNED" || it.status === "SANDBOX",
   );
-  const blueprintItem = ALL_MENU_ITEMS.find((it) => it.id === "blueprint");
-  const canSeeBlueprint = blueprintItem ? isItemVisible(blueprintItem) : false;
+
+  const handleProjectSearch = (e: FormEvent) => {
+    e.preventDefault();
+    const clean = projectInput.trim().toUpperCase();
+    if (!clean) return;
+    setSelectedProjectCode(clean);
+  };
+
+  const counts = wsData?.counts;
 
   return (
     <div className="flex flex-col gap-5">
-      {/* 角色工作台顶部概览 */}
-      <div className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border bg-card p-5 shadow-2xs">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
-              <UserCheck className="size-3.5" />
-              当前钉钉部门工作台：{roleMeta.label}（{roleMeta.count}）
-            </span>
-            <Badge variant="secondary" data-size="sm">
-              已开放菜单 {liveRoleItems.length} 项
-              {plannedRoleItems.length > 0
-                ? ` · 待建设(置灰) ${plannedRoleItems.length} 项`
-                : ""}
-            </Badge>
+      {/* 1. 顶部个人工作台概览 + 项目号「文+数」快查入口 */}
+      <div className="flex flex-col gap-3 rounded-2xl border bg-card p-5 shadow-2xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
+                <UserCheck className="size-3.5" />
+                {wsData?.user_name ? `${wsData.user_name} · ` : ""}
+                {roleMeta.label}（{roleMeta.count}）
+              </span>
+              <Badge variant="secondary" data-size="sm">
+                本工作区 {liveRoleItems.length} 项已投产
+                {plannedRoleItems.length > 0
+                  ? ` · ${plannedRoleItems.length} 项待建设`
+                  : ""}
+              </Badge>
+              <Badge
+                variant={overallHealthy ? "outline" : "destructive"}
+                data-size="sm"
+                className="gap-1"
+              >
+                <Activity className="size-3" />
+                {healthLoading
+                  ? "底座检测中"
+                  : overallHealthy
+                    ? "双库正常"
+                    : "服务降级"}
+              </Badge>
+            </div>
+            <h1 className="text-xl font-bold tracking-tight">
+              {uiMode === "SIMPLE"
+                ? "今天我要干什么（个人统一工作台）"
+                : `${roleMeta.label} · 企业统一工作台`}
+            </h1>
+            <p className="text-[13px] leading-relaxed text-muted-foreground">
+              聚合本人 DMS 待审批、关联异常工单、数字员工待确认草稿与今日晨报；输入项目号可一键穿透「毛利 + 应收 + BOM 门禁 + DMS 8 项齐套」。
+            </p>
           </div>
-          <h1 className="text-xl font-bold tracking-tight">
-            {uiMode === "SIMPLE"
-              ? "今天我要干什么（本部门快捷工作台）"
-              : `${roleMeta.label} · 极简业务工作台`}
-          </h1>
-          <p className="text-[13px] leading-relaxed text-muted-foreground">
-            本部门职责聚焦：{roleMeta.focus}。
-            {plannedRoleItems.length > 0
-              ? "彩色卡片可直接进入业务工作台，灰色虚线卡片为待建设规划模块。"
-              : "仅展示与本部门职责直接对应的已上线核心菜单，保持清爽无干扰。"}
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" render={<Link to="/help" />}>
-            界面使用帮助
-          </Button>
-          {canSeeBlueprint && (
-            <Button size="sm" variant="outline" render={<Link to="/blueprint" />}>
-              <GitMerge className="size-3.5" />
-              协同中枢全景蓝图
+          {/* 项目号快速联邦检索框 */}
+          <form
+            onSubmit={handleProjectSearch}
+            className="flex w-full max-w-md items-center gap-2"
+          >
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+              <input
+                type="text"
+                value={projectInput}
+                onChange={(e) => setProjectInput(e.target.value)}
+                placeholder="输入项目号一页通快查（如 IM2601）..."
+                className="h-9 w-full rounded-lg border border-slate-200 bg-background pr-3 pl-9 text-xs focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none dark:border-border"
+              />
+            </div>
+            <Button type="submit" size="sm" disabled={!projectInput.trim()}>
+              项目一页通
             </Button>
-          )}
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="outline"
+              onClick={() => void refetchWs()}
+              disabled={wsFetching}
+              title="刷新工作台待办与晨报"
+            >
+              <RefreshCw
+                className={`size-3.5 ${wsFetching ? "animate-spin" : ""}`}
+              />
+            </Button>
+          </form>
         </div>
 
-        {/* 本岗位上下游协作与新人快速定位条 */}
-        <div className="mt-2 grid w-full grid-cols-1 gap-2 border-t border-slate-100 pt-3 text-xs md:grid-cols-3 dark:border-border">
+        {/* 上下游定位条 */}
+        <div className="grid w-full grid-cols-1 gap-2 border-t border-slate-100 pt-3 text-xs md:grid-cols-3 dark:border-border">
           <div className="rounded-xl bg-slate-50/90 px-3 py-2 dark:bg-muted/30">
             <span className="font-semibold text-slate-500">← 上游输入：</span>
-            <span className="text-slate-700 dark:text-foreground">{roleGuide.upstream}</span>
+            <span className="text-slate-700 dark:text-foreground">
+              {roleGuide.upstream}
+            </span>
           </div>
           <div className="rounded-xl bg-blue-50/70 px-3 py-2 dark:bg-blue-950/30">
             <span className="font-semibold text-blue-700">★ 本岗核心：</span>
-            <span className="text-slate-800 dark:text-foreground">{roleGuide.coreWork}</span>
+            <span className="text-slate-800 dark:text-foreground">
+              {roleGuide.coreWork}
+            </span>
           </div>
           <div className="rounded-xl bg-emerald-50/70 px-3 py-2 dark:bg-emerald-950/30">
             <span className="font-semibold text-emerald-700">交付下游 →：</span>
-            <span className="text-slate-700 dark:text-foreground">{roleGuide.downstream}</span>
+            <span className="text-slate-700 dark:text-foreground">
+              {roleGuide.downstream}
+            </span>
           </div>
         </div>
       </div>
 
-      {/* 系统与双库底座状态 */}
-      <div className="grid gap-3 md:grid-cols-3">
-        <Card size="sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5 text-xs">
-              <Activity className="size-3.5 text-primary" />
-              后端服务健康度
-            </CardDescription>
-            <CardTitle className="text-base">
-              {isLoading
-                ? "检测中..."
-                : isError
-                  ? "服务不可达"
-                  : overallHealthy
-                    ? "运行正常 (OK)"
-                    : "部分降级"}
-            </CardTitle>
-            <CardAction>
-              <Badge
-                variant={overallHealthy ? "default" : "secondary"}
-                data-size="sm"
+      {/* 2. 关注的异常与预警条 */}
+      {wsData && wsData.alerts.length > 0 && (
+        <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+          {wsData.alerts.map((alert) => {
+            const isHigh =
+              alert.severity === "high" || alert.severity === "critical";
+            const isWarn = alert.severity === "warning";
+            return (
+              <Link
+                key={alert.key}
+                to={alert.route_path}
+                className={`group flex items-start justify-between gap-2.5 rounded-xl border p-3.5 text-xs transition hover:shadow-xs ${
+                  isHigh
+                    ? "border-rose-200 bg-rose-50/70 hover:border-rose-300 dark:border-rose-900/60 dark:bg-rose-950/25"
+                    : isWarn
+                      ? "border-amber-200 bg-amber-50/70 hover:border-amber-300 dark:border-amber-900/60 dark:bg-amber-950/25"
+                      : "border-blue-200 bg-blue-50/60 hover:border-blue-300 dark:border-blue-900/60 dark:bg-blue-950/25"
+                }`}
               >
-                {data?.ys_sync_mode ?? "live"}
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-foreground">
+                    <AlertTriangle
+                      className={`size-3.5 shrink-0 ${
+                        isHigh
+                          ? "text-rose-600"
+                          : isWarn
+                            ? "text-amber-600"
+                            : "text-blue-600"
+                      }`}
+                    />
+                    <span className="truncate">{alert.title}</span>
+                  </div>
+                  <p className="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                    {alert.detail}
+                  </p>
+                </div>
+                <ArrowRight className="mt-0.5 size-3.5 shrink-0 text-slate-400 transition-transform group-hover:translate-x-0.5" />
+              </Link>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 3. 核心双栏：我的待办聚合 Tab（左 2/3） + 今日数字员工晨报卡（右 1/3） */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        {/* 我的待办聚合卡片 */}
+        <Card className="lg:col-span-2">
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <ClipboardCheck className="size-4 text-blue-600" />
+                  我的待办聚合
+                </CardTitle>
+                <CardDescription className="mt-0.5 text-xs">
+                  按当前登录身份与行级 RBAC 自动汇聚待办，支持一键直达处理或查看项目联邦详情
+                </CardDescription>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("dms")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                    activeTab === "dms"
+                      ? "border-blue-600 bg-blue-600 text-white"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-border dark:bg-background dark:text-foreground"
+                  }`}
+                >
+                  <FileCheck2 className="size-3.5" />
+                  <span>DMS 待审</span>
+                  <span className="rounded-full bg-black/10 px-1.5 py-0.2 text-[10px]">
+                    {counts?.dms_approvals ?? 0}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("anomalies")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                    activeTab === "anomalies"
+                      ? "border-blue-600 bg-blue-600 text-white"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-border dark:bg-background dark:text-foreground"
+                  }`}
+                >
+                  <ShieldAlert className="size-3.5" />
+                  <span>异常工单</span>
+                  <span className="rounded-full bg-black/10 px-1.5 py-0.2 text-[10px]">
+                    {counts?.anomalies ?? 0}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("drafts")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                    activeTab === "drafts"
+                      ? "border-blue-600 bg-blue-600 text-white"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-border dark:bg-background dark:text-foreground"
+                  }`}
+                >
+                  <Bot className="size-3.5" />
+                  <span>AI 草稿确认</span>
+                  <span className="rounded-full bg-black/10 px-1.5 py-0.2 text-[10px]">
+                    {counts?.pending_drafts ?? 0}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-2">
+            {wsLoading ? (
+              <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin text-blue-600" />
+                <span>正在加载个人待办聚合...</span>
+              </div>
+            ) : activeTab === "dms" ? (
+              (wsData?.dms_approvals.length ?? 0) === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed py-8 text-xs text-muted-foreground">
+                  <CheckCircle2 className="size-5 text-emerald-500" />
+                  <span>当前没有待您审批的 DMS 受控文档移交单</span>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200/80 dark:divide-border dark:border-border">
+                  {wsData?.dms_approvals.slice(0, 8).map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs hover:bg-slate-50/80 dark:hover:bg-muted/30"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                            {item.req_no}
+                          </span>
+                          <span className="truncate font-semibold text-foreground">
+                            {item.title}
+                          </span>
+                          <Badge variant="outline" data-size="sm">
+                            {item.stage_label}
+                          </Badge>
+                          {item.assigned_to_me && (
+                            <Badge variant="default" data-size="sm">
+                              指派给我
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          申请人：{item.applicant_name} · 目标版：{item.proposed_version}
+                          {item.project_code ? ` · 项目：${item.project_code}` : ""}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {item.project_code && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() =>
+                              setSelectedProjectCode(item.project_code)
+                            }
+                          >
+                            项目一页通
+                          </Button>
+                        )}
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          render={<Link to={item.route_path} />}
+                        >
+                          去审批
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : activeTab === "anomalies" ? (
+              (wsData?.anomalies.length ?? 0) === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed py-8 text-xs text-muted-foreground">
+                  <CheckCircle2 className="size-5 text-emerald-500" />
+                  <span>当前无与您岗位关联的未闭环异常工单</span>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200/80 dark:divide-border dark:border-border">
+                  {wsData?.anomalies.slice(0, 8).map((item) => (
+                    <div
+                      key={`${item.source}-${item.id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs hover:bg-slate-50/80 dark:hover:bg-muted/30"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge
+                            variant={
+                              item.severity === "high" ||
+                              item.severity === "critical"
+                                ? "destructive"
+                                : "secondary"
+                            }
+                            data-size="sm"
+                          >
+                            {item.source === "bom_audit" ? "BOM门禁" : "业财异常"}
+                          </Badge>
+                          <span className="truncate font-semibold text-foreground">
+                            {item.title}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          规则：{item.rule_code}
+                          {item.project_code ? ` · 项目：${item.project_code}` : ""}
+                          {item.doc_code ? ` · 单号：${item.doc_code}` : ""}
+                          {item.owner_name ? ` · 经办：${item.owner_name}` : ""}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {item.project_code && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() =>
+                              setSelectedProjectCode(item.project_code)
+                            }
+                          >
+                            项目一页通
+                          </Button>
+                        )}
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          render={<Link to={item.route_path} />}
+                        >
+                          去处置
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (wsData?.pending_drafts.length ?? 0) === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed py-8 text-xs text-muted-foreground">
+                <Bot className="size-5 text-blue-500" />
+                <span>当前没有待人工确认的数字员工草稿（L2/L4 草稿将自动汇聚于此）</span>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  className="mt-1"
+                  render={<Link to="/digital-employees" />}
+                >
+                  前往数字员工中心
+                </Button>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200/80 dark:divide-border dark:border-border">
+                {wsData?.pending_drafts.slice(0, 8).map((draft) => (
+                  <div
+                    key={draft.run_id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs hover:bg-slate-50/80 dark:hover:bg-muted/30"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="outline" data-size="sm" className="font-mono">
+                          {draft.employee_code}
+                        </Badge>
+                        <span className="font-semibold text-foreground">
+                          {draft.employee_name}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          ({draft.department})
+                        </span>
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-slate-600 dark:text-muted-foreground">
+                        {draft.output_summary}
+                      </p>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      render={<Link to={draft.route_path} />}
+                    >
+                      复核确认
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* 今日数字员工晨报卡 + 快捷底座状态 */}
+        <div className="flex flex-col gap-4">
+          <Card className="flex-1">
+            <CardHeader className="pb-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-1.5 text-base">
+                  <Sparkles className="size-4 text-indigo-600" />
+                  今日数字员工晨报
+                </CardTitle>
+                <Link
+                  to="/digital-employees"
+                  className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  全部员工 →
+                </Link>
+              </div>
+              <CardDescription className="text-xs">
+                自动展示最近 24 小时本部门数字员工巡检结论
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2.5">
+              {wsLoading ? (
+                <div className="py-6 text-center text-xs text-muted-foreground">
+                  加载中...
+                </div>
+              ) : (wsData?.morning_briefings.length ?? 0) === 0 ? (
+                <div className="space-y-2 rounded-xl border border-dashed bg-slate-50/70 p-4 text-xs text-muted-foreground dark:bg-muted/20">
+                  <div className="font-semibold text-foreground">
+                    今日暂未生成巡检晨报
+                  </div>
+                  <p className="leading-relaxed">
+                    数字员工（DE-ENG-01 / DE-MKT-01 / DE-FIN-01）完成晨间巡检或手动试跑后，结构化晨报将自动推送到此卡片。
+                  </p>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      render={<Link to="/ai-hub" />}
+                    >
+                      打开 AI 工作台
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      render={<Link to="/digital-employees" />}
+                    >
+                      查看数字员工
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                wsData?.morning_briefings.map((brief) => (
+                  <div
+                    key={brief.run_id}
+                    className="space-y-1.5 rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 text-xs dark:border-indigo-900/40 dark:bg-indigo-950/20"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 dark:text-foreground">
+                        {brief.employee_code} · {brief.employee_name}
+                      </span>
+                      <Badge variant="outline" data-size="sm">
+                        {brief.department}
+                      </Badge>
+                    </div>
+                    <p className="leading-relaxed text-slate-700 dark:text-slate-200">
+                      {brief.output_summary}
+                    </p>
+                    {brief.structured_highlights.length > 0 && (
+                      <ul className="space-y-0.5 pl-3 text-[11px] text-muted-foreground list-disc">
+                        {brief.structured_highlights.map((h) => (
+                          <li key={h}>{h}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))
+              )}
+            </CardContent>
+          </Card>
+
+          <Card size="sm">
+            <CardHeader className="pb-1">
+              <CardDescription className="flex items-center gap-1.5 text-xs">
+                <Database className="size-3.5 text-primary" />
+                PG16 双库只读隔离底座
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                主库：
+                <strong className="ml-1 text-foreground">
+                  {healthLoading ? "..." : (healthData?.databases?.main ?? "异常")}
+                </strong>
+              </span>
+              <span className="text-muted-foreground">
+                镜像库：
+                <strong className="ml-1 text-foreground">
+                  {healthLoading
+                    ? "..."
+                    : (healthData?.databases?.ys_mirror ?? "异常")}
+                </strong>
+              </span>
+              <Badge variant="secondary" data-size="sm">
+                {healthData?.ys_sync_enabled ? "同步开启" : "严格只读"}
               </Badge>
-            </CardAction>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            用友同步开关：{" "}
-            <strong className="text-foreground">
-              {data?.ys_sync_enabled ? "已开启" : "安全熔断只读"}
-            </strong>{" "}
-            （环境：<code>{data?.node_env ?? "development"}</code>）
-          </CardContent>
-        </Card>
-
-        <Card size="sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5 text-xs">
-              <Database className="size-3.5 text-primary" />
-              PostgreSQL 16 双库隔离底座
-            </CardDescription>
-            <CardTitle className="text-base">主业务库 + 只读镜像库</CardTitle>
-          </CardHeader>
-          <CardContent className="flex items-center gap-4 text-xs">
-            <span className="text-muted-foreground">
-              主库：
-              <strong className="ml-1 text-foreground">
-                {isLoading ? "..." : (data?.databases?.main ?? "异常")}
-              </strong>
-            </span>
-            <span className="text-muted-foreground">
-              镜像库：
-              <strong className="ml-1 text-foreground">
-                {isLoading ? "..." : (data?.databases?.ys_mirror ?? "异常")}
-              </strong>
-            </span>
-          </CardContent>
-        </Card>
-
-        <Card size="sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5 text-xs">
-              <CheckCircle2 className="size-3.5 text-emerald-600" />
-              分域架构收敛状态
-            </CardDescription>
-            <CardTitle className="text-base">
-              MRP 与毛利已独立归入采购域
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            对标用友 YS 八大业务域锁定菜单位置，未投产项统一灰色标识，杜绝开发分散与菜单乱排。
-          </CardContent>
-        </Card>
+            </CardContent>
+          </Card>
+        </div>
       </div>
 
-      {/* 按 8 大业务域分组渲染当前角色可见卡片（待建设明确置灰） */}
+      {/* 4. 本部门高频业务作战区与知识快捷入口 */}
       <div className="space-y-4">
         {MENU_DOMAINS.map((dom) => {
-          const items = dom.items.filter(
-            (it) => it.id !== "role_home" && isItemVisible(it),
-          );
+          const items = dom.items.filter((it) => {
+            if (it.id === "role_home") return false;
+            if (!isItemVisible(it)) return false;
+            if (canAccessAdminZone && (it.zoneOverride ?? dom.zone) === "admin") {
+              return false;
+            }
+            return true;
+          });
           if (items.length === 0) return null;
 
           return (
@@ -215,7 +620,6 @@ export default function HomePage() {
                     uiMode === "SIMPLE" ? it.simpleTitle : it.title;
 
                   if (st.isPlannedGrey) {
-                    // 待建设模块：明确整体灰色虚线标记
                     return (
                       <Link
                         key={it.id}
@@ -255,7 +659,6 @@ export default function HomePage() {
                     );
                   }
 
-                  // 已投产 / 已拆独立 / 沙盒模块：高对比度正常卡片
                   return (
                     <Link
                       key={it.id}
@@ -303,7 +706,7 @@ export default function HomePage() {
                             ERP·{erp.label}
                           </span>
                         </div>
-                        <span className="inline-flex items-center gap-0.5 font-semibold text-blue-600 group-hover:translate-x-0.5 transition-transform dark:text-blue-400">
+                        <span className="inline-flex items-center gap-0.5 font-semibold text-blue-600 transition-transform group-hover:translate-x-0.5 dark:text-blue-400">
                           进入工作台
                           <ArrowRight className="size-3" />
                         </span>
@@ -316,6 +719,12 @@ export default function HomePage() {
           );
         })}
       </div>
+
+      {/* 项目「文+数」联邦一页通侧滑抽屉 */}
+      <ProjectFederatedDrawer
+        projectCode={selectedProjectCode}
+        onClose={() => setSelectedProjectCode(null)}
+      />
     </div>
   );
 }

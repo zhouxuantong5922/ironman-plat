@@ -1,32 +1,38 @@
 import {
+  ArrowLeftRight,
   ChevronDown,
   ChevronRight,
   Database,
   FileCode2,
   KeyRound,
+  LayoutGrid,
   Loader2,
   LogOut,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
+  Settings2,
   ShieldCheck,
+  Sparkles,
   UserCheck,
   Users,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
 import { triggerDingTalkDirectorySync } from "../api/auth";
 import { useHealthQuery } from "../api/health";
 import { ROLE_SHORT_LABELS } from "../api/rbac";
 import {
+  ADMIN_NAV_GROUPS,
   ALL_MENU_ITEMS,
   findMenuItemByPathname,
-  MENU_DOMAINS,
+  type FlattenedMenuItem,
   ROLE_META,
   type RolePerspectiveKey,
   STATUS_META,
+  WORKSPACE_NAV_GROUPS,
 } from "../config/menuManifest";
 import { useAuth } from "../contexts/AuthContext";
 import {
@@ -42,6 +48,7 @@ import {
   TooltipTrigger,
 } from "#components/ui/tooltip";
 import { ChangePasswordDialog } from "../pages/auth/ChangePasswordDialog";
+import { GlobalCopilotDrawer } from "../components/GlobalCopilotDrawer";
 import { QuickFeedbackDock } from "../components/QuickFeedbackDock";
 import { UiDesignPromptDialog } from "../pages/portal/UiDesignPromptDialog";
 
@@ -120,6 +127,9 @@ export default function AppLayout() {
     statusFilter,
     setStatusFilter,
     isItemVisible,
+    portalZone,
+    setPortalZone,
+    canAccessAdminZone,
     setDesignPromptOpen,
   } = usePortalView();
 
@@ -129,6 +139,7 @@ export default function AppLayout() {
     Record<string, boolean | undefined>
   >({});
   const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
   const [dtSyncing, setDtSyncing] = useState(false);
   const [dtSyncHint, setDtSyncHint] = useState<string | null>(null);
 
@@ -168,23 +179,92 @@ export default function AppLayout() {
     }));
   };
 
-  const visibleDomains = useMemo(
-    () =>
-      MENU_DOMAINS.map((dom) => ({
-        ...dom,
-        visibleItems: dom.items.filter(isItemVisible),
-      })).filter((dom) => dom.visibleItems.length > 0),
-    [isItemVisible],
-  );
-
-  const visibleCount = useMemo(
-    () => visibleDomains.reduce((acc, d) => acc + d.visibleItems.length, 0),
-    [visibleDomains],
-  );
-
   const currentItem =
     findMenuItemByPathname(pathname) ?? ALL_MENU_ITEMS[0];
   const isCurrentPlanned = currentItem.status === "PLANNED";
+
+  // 路由直达或点击历史书签时，管理员自动对齐当前路由对应的工作区/管理后台视图
+  useEffect(() => {
+    if (!canAccessAdminZone) return;
+    if (currentItem.zone === "admin" && portalZone !== "admin") {
+      setPortalZone("admin");
+    } else if (currentItem.zone === "workspace" && portalZone !== "workspace") {
+      setPortalZone("workspace");
+    }
+  }, [canAccessAdminZone, currentItem.zone, pathname]);
+
+  // 全局快捷键 Alt+K 唤起/收起 AI 副驾驶抽屉
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCopilotOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleTogglePortalZone = () => {
+    if (!canAccessAdminZone) return;
+    setMobileOpen(false);
+    if (portalZone === "admin") {
+      setPortalZone("workspace");
+      if (currentItem.zone === "admin") {
+        navigate("/");
+      }
+    } else {
+      setPortalZone("admin");
+      if (currentItem.zone !== "admin") {
+        navigate("/platform/ys-sync");
+      }
+    }
+  };
+
+  interface SidebarSection {
+    readonly id: string;
+    readonly title: string;
+    readonly subtitle: string;
+    readonly visibleItems: readonly FlattenedMenuItem[];
+  }
+
+  const sidebarSections = useMemo<readonly SidebarSection[]>(() => {
+    const allVisible = ALL_MENU_ITEMS.filter(isItemVisible);
+
+    if (canAccessAdminZone && portalZone === "admin") {
+      const adminItems = allVisible.filter((it) => it.zone === "admin");
+      return ADMIN_NAV_GROUPS.map((grp) => ({
+        id: `admin_${grp.key}`,
+        title: grp.title,
+        subtitle: grp.subtitle,
+        visibleItems: adminItems.filter(
+          (it) => it.resolvedAdminGroup === grp.key,
+        ),
+      })).filter((sec) => sec.visibleItems.length > 0);
+    }
+
+    // 前台统一工作区（极简 4 大入口 + 公共支撑）
+    // 管理员切换到前台时自动收敛掉后台管理项；普通员工若被显式授权限项（如财务/质量看 ERP 校验），保留在业务作战区不破坏既有入口
+    const workspaceItems = allVisible.filter((it) =>
+      canAccessAdminZone ? it.zone === "workspace" : true,
+    );
+
+    return WORKSPACE_NAV_GROUPS.map((grp) => ({
+      id: `ws_${grp.key}`,
+      title: grp.title,
+      subtitle: grp.subtitle,
+      visibleItems: workspaceItems.filter((it) =>
+        it.zone === "admin"
+          ? grp.key === "business"
+          : it.resolvedWorkspaceGroup === grp.key,
+      ),
+    })).filter((sec) => sec.visibleItems.length > 0);
+  }, [isItemVisible, canAccessAdminZone, portalZone]);
+
+  const visibleCount = useMemo(
+    () => sidebarSections.reduce((acc, s) => acc + s.visibleItems.length, 0),
+    [sidebarSections],
+  );
 
   return (
     <TooltipProvider delay={150}>
@@ -222,7 +302,9 @@ export default function AppLayout() {
                   铁人统一数智平台
                 </div>
                 <div className="truncate text-[11px] text-slate-500 dark:text-muted-foreground">
-                  对标 YS 业务域 · 部门角色赋权
+                  {portalZone === "admin" && canAccessAdminZone
+                    ? "平台支撑后台 · 运维与治理"
+                    : "企业统一工作区 · 按部门赋权"}
                 </div>
               </div>
             </Link>
@@ -236,11 +318,21 @@ export default function AppLayout() {
             </button>
           </div>
 
-          {/* 角色可见计数 + 状态筛选胶囊（普通极简部门自动隐藏待建设筛选干扰） */}
+          {/* 角色可见计数 + 模式提示 + 状态筛选胶囊 */}
           <div className="space-y-2 border-b border-slate-100 bg-slate-50/80 px-3 py-2.5 dark:border-border dark:bg-muted/20">
             <div className="flex items-center justify-between px-0.5 text-xs text-slate-600 dark:text-muted-foreground">
-              <span>当前部门可见菜单</span>
-              <span className="font-bold text-blue-700 dark:text-blue-400">
+              <span>
+                {portalZone === "admin" && canAccessAdminZone
+                  ? "平台支撑后台菜单"
+                  : "当前工作区可见菜单"}
+              </span>
+              <span
+                className={`font-bold ${
+                  portalZone === "admin" && canAccessAdminZone
+                    ? "text-indigo-700 dark:text-indigo-400"
+                    : "text-blue-700 dark:text-blue-400"
+                }`}
+              >
                 {visibleCount} 项
               </span>
             </div>
@@ -271,27 +363,32 @@ export default function AppLayout() {
             )}
           </div>
 
-          {/* 分域导航树（精简部门默认自动展开，数字化部全量树默认折叠） */}
+          {/* 分区导航树：前台极简 4 大工作区入口 / 后台 3 大支撑底座 */}
           <nav
-            aria-label="按用友 YS 业务域分组导航"
-            className="flex-1 space-y-2 overflow-y-auto px-2.5 py-3"
+            aria-label={
+              portalZone === "admin" && canAccessAdminZone
+                ? "平台支撑后台分组导航"
+                : "企业统一工作区分组导航"
+            }
+            className="flex-1 space-y-2.5 overflow-y-auto px-2.5 py-3"
           >
-            {visibleDomains.map((dom) => {
-              const defaultCollapsed = visibleCount > 14;
-              const isCollapsed = collapsedDomains[dom.id] ?? defaultCollapsed;
+            {sidebarSections.map((sec) => {
+              const defaultCollapsed =
+                sec.id === "ws_business" && sec.visibleItems.length > 14;
+              const isCollapsed = collapsedDomains[sec.id] ?? defaultCollapsed;
               return (
-                <div key={dom.id} className="space-y-0.5">
+                <div key={sec.id} className="space-y-0.5">
                   <button
                     type="button"
-                    onClick={() => toggleDomain(dom.id, defaultCollapsed)}
+                    onClick={() => toggleDomain(sec.id, defaultCollapsed)}
                     className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-slate-50 dark:hover:bg-muted/40"
                   >
                     <div className="min-w-0">
                       <div className="truncate text-xs font-bold text-slate-800 dark:text-foreground">
-                        {dom.title}
+                        {sec.title}
                       </div>
                       <div className="truncate text-[11px] text-slate-500 dark:text-muted-foreground">
-                        {dom.ysBadge}
+                        {sec.subtitle}
                       </div>
                     </div>
                     {isCollapsed ? (
@@ -303,7 +400,7 @@ export default function AppLayout() {
 
                   {!isCollapsed && (
                     <div className="space-y-0.5 pl-1">
-                      {dom.visibleItems.map((it) => {
+                      {sec.visibleItems.map((it) => {
                         const Icon = it.icon;
                         const st = STATUS_META[it.status];
                         const active = currentItem.id === it.id;
@@ -374,17 +471,43 @@ export default function AppLayout() {
             })}
           </nav>
 
-          {/* 底部赋权原则与登录用户栏 */}
+          {/* 底部管理后台切换按钮（仅管理员/运维可见）与登录用户栏 */}
           <div className="shrink-0 space-y-2 border-t border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-600 dark:border-border dark:bg-muted/20 dark:text-muted-foreground">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-foreground">
-                <ShieldCheck className="size-3.5 text-blue-600" />
-                <span>135 人 / 13 部门 · 按角色赋权</span>
+            {canAccessAdminZone ? (
+              <button
+                type="button"
+                onClick={handleTogglePortalZone}
+                className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-xs font-semibold transition ${
+                  portalZone === "admin"
+                    ? "border-blue-300 bg-blue-600 text-white shadow-2xs hover:bg-blue-700"
+                    : "border-indigo-200 bg-indigo-50/90 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200"
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  {portalZone === "admin" ? (
+                    <LayoutGrid className="size-3.5" />
+                  ) : (
+                    <Settings2 className="size-3.5" />
+                  )}
+                  <span>
+                    {portalZone === "admin"
+                      ? "返回企业统一工作区"
+                      : "进入平台管理后台"}
+                  </span>
+                </span>
+                <ArrowLeftRight className="size-3.5 opacity-80" />
+              </button>
+            ) : (
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-foreground">
+                  <ShieldCheck className="size-3.5 text-blue-600" />
+                  <span>企业统一工作区 · 按部门赋权</span>
+                </div>
+                <p className="leading-snug text-[10px] text-slate-500 dark:text-muted-foreground">
+                  已自动收口平台后台项，仅展示与本岗位相关的核心业务与知识入口。
+                </p>
               </div>
-              <p className="leading-snug text-[10px] text-slate-500 dark:text-muted-foreground">
-                MRP 与毛利独立归采购；灰色项为待建设；新原型先进沙盒。
-              </p>
-            </div>
+            )}
 
             {user && (
               <div className="space-y-1.5 rounded-lg border border-slate-200/90 bg-white px-2.5 py-2 text-[11px] dark:border-border dark:bg-background">
@@ -554,8 +677,44 @@ export default function AppLayout() {
               </div>
             </div>
 
-            {/* 右侧：极简/专业模式 + Web/钉钉入口 + 角色视角切换 + 界面设计提示词 + 双库探针 */}
+            {/* 右侧：AI 副驾驶 + 后台模式切换(管理员) + 极简/专业模式 + Web/钉钉入口 + 角色视角切换 + 界面设计提示词 + 双库探针 */}
             <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                size="xs"
+                variant={copilotOpen ? "default" : "outline"}
+                className={
+                  copilotOpen
+                    ? "bg-blue-600 text-white hover:bg-blue-700"
+                    : "border-blue-200 bg-blue-50/80 text-blue-700 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-300"
+                }
+                onClick={() => setCopilotOpen((v) => !v)}
+                title="随时唤起全局 AI 副驾驶（快捷键 Alt+K），自动注入当前页面上下文"
+              >
+                <Sparkles className="size-3.5" />
+                <span>AI 副驾驶</span>
+              </Button>
+              {canAccessAdminZone && (
+                <Button
+                  size="xs"
+                  variant={portalZone === "admin" ? "default" : "outline"}
+                  className={
+                    portalZone === "admin"
+                      ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                      : "border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300"
+                  }
+                  onClick={handleTogglePortalZone}
+                  title="在前台业务工作区与平台支撑管理后台之间一键切换"
+                >
+                  {portalZone === "admin" ? (
+                    <LayoutGrid className="size-3.5" />
+                  ) : (
+                    <Settings2 className="size-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {portalZone === "admin" ? "返回工作区" : "平台管理后台"}
+                  </span>
+                </Button>
+              )}
               <div className="flex items-center rounded-lg border border-emerald-200 bg-emerald-50 p-0.5 text-xs dark:border-emerald-900 dark:bg-emerald-950/40">
                 <button
                   type="button"
@@ -743,6 +902,12 @@ export default function AppLayout() {
         onOpenChange={setChangePwdOpen}
         onPasswordChanged={markPasswordChanged}
         onLogout={() => void handleLogout()}
+      />
+
+      {/* 全局右侧滑出 AI 副驾驶抽屉 */}
+      <GlobalCopilotDrawer
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
       />
 
       {/* 全局右侧悬浮：需求与反馈快捷抽屉 */}

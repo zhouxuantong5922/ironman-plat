@@ -83,6 +83,20 @@ export type ErpCapabilityTag =
 
 export type ModulePriority = "P0" | "P1" | "P2";
 
+export type PortalZone = "workspace" | "admin";
+
+export type WorkspaceNavGroupKey =
+  | "home"
+  | "business"
+  | "knowledge"
+  | "ai"
+  | "support";
+
+export type AdminNavGroupKey =
+  | "data_infra"
+  | "identity_storage"
+  | "ai_fde_gov";
+
 export interface MenuItemSpec {
   readonly id: string;
   readonly title: string;
@@ -96,14 +110,53 @@ export interface MenuItemSpec {
   readonly imVisible: boolean;
   readonly desc: string;
   readonly steps: readonly [string, string, string];
+  /** 可选覆盖所属区（如总览域中的规划蓝图收归后台，实验室中的数字员工开放至前台工作区） */
+  readonly zoneOverride?: PortalZone;
+  readonly workspaceGroup?: WorkspaceNavGroupKey;
+  readonly adminGroup?: AdminNavGroupKey;
 }
 
 export interface MenuDomainSpec {
   readonly id: string;
+  readonly zone: PortalZone;
   readonly ysBadge: string;
   readonly title: string;
   readonly items: readonly MenuItemSpec[];
 }
+
+export const WORKSPACE_NAV_GROUPS: readonly {
+  readonly key: WorkspaceNavGroupKey;
+  readonly title: string;
+  readonly subtitle: string;
+}[] = [
+  { key: "home", title: "1. 个人工作台", subtitle: "待办 · 预警 · 晨报" },
+  { key: "business", title: "2. 业务作战区", subtitle: "按部门自动裁剪高频业务" },
+  { key: "knowledge", title: "3. 文控与知识区", subtitle: "NAS 受控图纸 · 齐套 · 规范库" },
+  { key: "ai", title: "4. AI 副驾驶与数字员工", subtitle: "统一问答 · 数字员工中心" },
+  { key: "support", title: "需求与帮助", subtitle: "全员提报 · 操作手册" },
+];
+
+export const ADMIN_NAV_GROUPS: readonly {
+  readonly key: AdminNavGroupKey;
+  readonly title: string;
+  readonly subtitle: string;
+}[] = [
+  {
+    key: "data_infra",
+    title: "数据连接底座",
+    subtitle: "用友 41 单元同步 · 自动对账 · 宽表校验",
+  },
+  {
+    key: "identity_storage",
+    title: "身份与存储底座",
+    subtitle: "钉钉组织 · OIDC · NAS · 权限矩阵",
+  },
+  {
+    key: "ai_fde_gov",
+    title: "AI 治理与 FDE 底座",
+    subtitle: "多模型路由 · FDE 单体纳管 · 架构演进",
+  },
+];
 
 export interface OrgDeptSpec {
   readonly dept: string;
@@ -433,11 +486,13 @@ export const PLATFORM_UI_DESIGN_PROMPT = `【铁人统一数智平台 · 界面�
 export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   {
     id: "domain_overview",
+    zone: "workspace",
     ysBadge: "门户入口",
     title: "工作台与公共入口",
     items: [
       {
         id: "role_home",
+        workspaceGroup: "home",
         title: "角色工作台首页",
         simpleTitle: "今天我要干什么（待办）",
         icon: LayoutDashboard,
@@ -456,7 +511,8 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "ai_hub",
-        title: "铁人 AI 统一工作台 (知识库/查数/Codex)",
+        workspaceGroup: "ai",
+        title: "铁人 AI 统一工作台（知识库 / 查数 / 分析）",
         simpleTitle: "问 AI（国标 / 查数据 / 写文案）",
         icon: Sparkles,
         route: "/ai-hub",
@@ -465,15 +521,17 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
         priority: "P0",
         roles: ALL_ROLE_PERSPECTIVE_KEYS,
         imVisible: true,
-        desc: "全员免门槛统一 AI 入口：集成消防国标/WeKnora 知识库、各部门只读业务查数、Codex 数据分析沙盒与 Ollama/DeepSeek/千问密级路由。",
+        desc: "全员免门槛统一 AI 入口：集成消防国标/WeKnora 知识库、各部门只读业务查数、数据分析沙盒与多模型密级路由。",
         steps: [
-          "左侧选择问答场景（查消防国标 / 问平台数据 / Codex 分析）",
-          "红区内部数据自动锁定本地 Ollama 不出内网",
-          "管理员可在右上角一键切换 Mock / Live 直连并看审计日志",
+          "左侧选择问答场景（查消防国标 / 问平台数据 / 深度分析）",
+          "红区内部数据自动锁定本地内网模型不出内网",
+          "管理员可在右上角一键切换通道并查看审计日志",
         ],
       },
       {
         id: "blueprint",
+        zoneOverride: "admin",
+        adminGroup: "ai_fde_gov",
         title: "协同中枢全景蓝图 · 部门与解锁矩阵",
         simpleTitle: "平台总图与分域说明",
         icon: GitMerge,
@@ -492,6 +550,8 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "roadmap_eval",
+        zoneOverride: "admin",
+        adminGroup: "ai_fde_gov",
         title: "平台规划评估与演进控制台 (可编辑)",
         simpleTitle: "建设进展与规划评估",
         icon: Layers,
@@ -512,6 +572,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_sales",
+    zone: "workspace",
     ysBadge: "YS 供应链云 · 销售服务",
     title: "1. 销售域（营销/外贸/客服）",
     items: [
@@ -609,6 +670,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_engineering",
+    zone: "workspace",
     ysBadge: "方案 / 设计 / BOM",
     title: "2. 工程技术域（方案/设计/BOM）",
     items: [
@@ -742,6 +804,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_purchase",
+    zone: "workspace",
     ysBadge: "YS 采购云 · 采购供应",
     title: "3. 采购与仓储域",
     items: [
@@ -839,6 +902,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_project",
+    zone: "workspace",
     ysBadge: "YS 项目云 · 过程/分析",
     title: "4. 项目域（交付/现场）",
     items: [
@@ -918,6 +982,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_mfg",
+    zone: "workspace",
     ysBadge: "YS 制造云 · 生产/质量/后服务",
     title: "5. 生产制造与质量域",
     items: [
@@ -1015,6 +1080,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_finance",
+    zone: "workspace",
     ysBadge: "YS 财务云 · 会计/风控",
     title: "6. 财务与合规风控域",
     items: [
@@ -1076,6 +1142,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_assets",
+    zone: "workspace",
     ysBadge: "非结构化资产 · 内网",
     title: "7. 文控与密级知识域",
     items: [
@@ -1137,11 +1204,13 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_platform",
+    zone: "admin",
     ysBadge: "YS 应用平台 · 治理/校验",
     title: "8. 应用平台与数据治理",
     items: [
       {
         id: "plat_sync",
+        adminGroup: "data_infra",
         title: "用友数据同步中心",
         simpleTitle: "用友数据同步状态检查",
         icon: RefreshCw,
@@ -1160,6 +1229,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "plat_validate",
+        adminGroup: "data_infra",
         title: "ERP 数据校验与用户防呆中心",
         simpleTitle: "各部门错单整改与外发派单",
         icon: ShieldCheck,
@@ -1178,6 +1248,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "plat_rbac",
+        adminGroup: "identity_storage",
         title: "部门×角色权限赋权矩阵",
         simpleTitle: "管各部门与个人谁能看什么",
         icon: Users,
@@ -1196,6 +1267,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "plat_net",
+        adminGroup: "identity_storage",
         title: "Web 服务 DNAT 与运维审计",
         simpleTitle: "外网发布与备份监控",
         icon: Network,
@@ -1216,11 +1288,14 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_lab",
+    zone: "admin",
     ysBadge: "FDE 闭环 · 防乱排机制",
     title: "9. FDE 实验室与孵化沙盒",
     items: [
       {
         id: "org_digital_employees",
+        zoneOverride: "workspace",
+        workspaceGroup: "ai",
         title: "数字员工花名册与岗位能力矩阵",
         simpleTitle: "数字员工花名册",
         icon: Bot,
@@ -1239,6 +1314,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "lab_fde",
+        adminGroup: "ai_fde_gov",
         title: "数字员工与 FDE 任务台",
         simpleTitle: "提提效需求（FDE 申报）",
         icon: Bot,
@@ -1257,6 +1333,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "lab_personal_ai",
+        adminGroup: "ai_fde_gov",
         title: "个人散兵 AI 纳管与脱敏",
         simpleTitle: "个人 AI 防泄密自检",
         icon: Sparkles,
@@ -1275,6 +1352,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
       },
       {
         id: "lab_sandbox",
+        adminGroup: "ai_fde_gov",
         title: "新 Demo 孵化沙盒画廊",
         simpleTitle: "新工具试用区（沙盒）",
         icon: FlaskConical,
@@ -1295,6 +1373,7 @@ export const MENU_DOMAINS: readonly MenuDomainSpec[] = [
   },
   {
     id: "domain_support",
+    zone: "workspace",
     title: "10. 需求与帮助",
     ysBadge: "全员反馈 · 使用手册",
     items: [
@@ -1342,6 +1421,30 @@ export interface FlattenedMenuItem extends MenuItemSpec {
   readonly domainId: string;
   readonly domainTitle: string;
   readonly ysBadge: string;
+  readonly zone: PortalZone;
+  readonly resolvedWorkspaceGroup: WorkspaceNavGroupKey;
+  readonly resolvedAdminGroup: AdminNavGroupKey;
+}
+
+function resolveDefaultWorkspaceGroup(
+  domainId: string,
+  item: MenuItemSpec,
+): WorkspaceNavGroupKey {
+  if (item.workspaceGroup) return item.workspaceGroup;
+  if (domainId === "domain_assets") return "knowledge";
+  if (domainId === "domain_support") return "support";
+  if (item.id === "role_home") return "home";
+  if (item.id === "ai_hub" || item.id === "org_digital_employees") return "ai";
+  return "business";
+}
+
+function resolveDefaultAdminGroup(
+  domainId: string,
+  item: MenuItemSpec,
+): AdminNavGroupKey {
+  if (item.adminGroup) return item.adminGroup;
+  if (domainId === "domain_platform") return "data_infra";
+  return "ai_fde_gov";
 }
 
 export const ALL_MENU_ITEMS: readonly FlattenedMenuItem[] = MENU_DOMAINS.flatMap(
@@ -1351,6 +1454,9 @@ export const ALL_MENU_ITEMS: readonly FlattenedMenuItem[] = MENU_DOMAINS.flatMap
       domainId: d.id,
       domainTitle: d.title,
       ysBadge: d.ysBadge,
+      zone: it.zoneOverride ?? d.zone,
+      resolvedWorkspaceGroup: resolveDefaultWorkspaceGroup(d.id, it),
+      resolvedAdminGroup: resolveDefaultAdminGroup(d.id, it),
     })),
 );
 
