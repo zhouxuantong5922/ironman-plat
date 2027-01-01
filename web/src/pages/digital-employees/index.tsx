@@ -1,14 +1,19 @@
 import {
+  AlertTriangle,
   ArrowRight,
+  Bell,
   Bot,
   Building2,
+  CalendarClock,
   CheckCircle2,
   ClipboardCheck,
   Database,
+  FlaskConical,
   History,
   Loader2,
   MessageSquarePlus,
   Play,
+  Power,
   RefreshCw,
   Settings2,
   Shield,
@@ -20,12 +25,17 @@ import { useNavigate } from "react-router";
 import {
   type CapabilityLevel,
   type DigitalEmployeeItem,
+  updateRuntimeSwitches,
   useAgentRunsQuery,
   useDigitalEmployeesQuery,
   useInvalidateDigitalEmployees,
+  useRuntimeSwitchesQuery,
 } from "../../api/digitalEmployees";
 import { AgentRunsAndDraftsPanel } from "../../components/digital-employees/AgentRunsAndDraftsPanel";
-import { EmployeeConfigDrawer } from "../../components/digital-employees/EmployeeConfigDrawer";
+import {
+  EmployeeConfigDrawer,
+  type EmployeeDrawerTab,
+} from "../../components/digital-employees/EmployeeConfigDrawer";
 import { EmployeeRunDialog } from "../../components/digital-employees/EmployeeRunDialog";
 import { useAuth } from "../../contexts/AuthContext";
 import { Badge } from "#components/ui/badge";
@@ -64,6 +74,18 @@ function readStringArray(meta: Readonly<Record<string, unknown>>, key: string): 
   return Array.isArray(v) ? v.map((x) => String(x)) : [];
 }
 
+function formatCronShort(cron: string | null): string {
+  if (!cron) return "按需";
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length !== 5) return cron;
+  const [m, h, , , dow] = parts;
+  const hh = h.padStart(2, "0");
+  const mm = m.padStart(2, "0");
+  if (dow === "1") return `周一 ${hh}:${mm}`;
+  if (dow === "1-5") return `工作日 ${hh}:${mm}`;
+  return `${hh}:${mm} (${dow})`;
+}
+
 export default function DigitalEmployeesOrgPage() {
   const navigate = useNavigate();
   const { user } = useAuth();
@@ -75,6 +97,7 @@ export default function DigitalEmployeesOrgPage() {
 
   const { data: empResp, isLoading: empLoading, isFetching, refetch } =
     useDigitalEmployeesQuery();
+  const { data: switchesResp } = useRuntimeSwitchesQuery();
   const { data: runsResp, isLoading: runsLoading } = useAgentRunsQuery({
     limit: 80,
   });
@@ -83,14 +106,21 @@ export default function DigitalEmployeesOrgPage() {
   const [activeTab, setActiveTab] = useState<ConsoleTab>("roster");
   const [selectedDept, setSelectedDept] = useState<string>("ALL");
   const [selectedLevel, setSelectedLevel] = useState<string>("ALL");
-  const [configEmployee, setConfigEmployee] =
-    useState<DigitalEmployeeItem | null>(null);
+  const [configEmployeeCode, setConfigEmployeeCode] = useState<string | null>(null);
+  const [configInitialTab, setConfigInitialTab] = useState<EmployeeDrawerTab>("profile");
   const [runEmployee, setRunEmployee] =
     useState<DigitalEmployeeItem | null>(null);
+  const [switchSaving, setSwitchSaving] = useState(false);
+  const [switchErr, setSwitchErr] = useState<string | null>(null);
 
   const employees = empResp?.items ?? [];
   const availableTools = empResp?.available_tools ?? [];
   const runs = runsResp?.items ?? [];
+
+  const configEmployee = useMemo(
+    () => employees.find((e) => e.code === configEmployeeCode) ?? null,
+    [employees, configEmployeeCode],
+  );
 
   const pendingDraftsCount = useMemo(
     () => runs.filter((r) => r.status === "draft_pending_review").length,
@@ -100,6 +130,36 @@ export default function DigitalEmployeesOrgPage() {
     () => employees.filter((e) => e.has_deterministic_workflow).length,
     [employees],
   );
+
+  const cronScheduleSlots = useMemo(() => {
+    const slots: Array<{
+      planId: string;
+      empCode: string;
+      empName: string;
+      planName: string;
+      cronLabel: string;
+      rawCron: string;
+      isEnabled: boolean;
+      isPaused: boolean;
+    }> = [];
+    for (const emp of employees) {
+      for (const p of emp.plans) {
+        if (p.trigger_mode === "cron" && p.schedule_cron) {
+          slots.push({
+            planId: p.id,
+            empCode: emp.code,
+            empName: emp.name,
+            planName: p.plan_name,
+            cronLabel: formatCronShort(p.schedule_cron),
+            rawCron: p.schedule_cron,
+            isEnabled: p.is_enabled,
+            isPaused: Boolean(p.paused_reason),
+          });
+        }
+      }
+    }
+    return slots.sort((a, b) => a.cronLabel.localeCompare(b.cronLabel));
+  }, [employees]);
 
   const departments = useMemo(
     () => Array.from(new Set(employees.map((d) => d.department))),
@@ -117,6 +177,26 @@ export default function DigitalEmployeesOrgPage() {
     [employees, selectedDept, selectedLevel],
   );
 
+  const handleToggleSwitch = async (
+    key: "ai_scheduler_enabled" | "ai_dingtalk_dispatch_enabled",
+    nextVal: boolean,
+  ) => {
+    if (!canEdit) return;
+    setSwitchSaving(true);
+    setSwitchErr(null);
+    try {
+      await updateRuntimeSwitches({ [key]: nextVal });
+      await invalidateAll();
+    } catch (e) {
+      setSwitchErr(e instanceof Error ? e.message : "切换总开关失败");
+    } finally {
+      setSwitchSaving(false);
+    }
+  };
+
+  const schedEnabled = switchesResp?.ai_scheduler_enabled ?? false;
+  const dingtalkEnabled = switchesResp?.ai_dingtalk_dispatch_enabled ?? false;
+
   return (
     <div className="flex flex-col gap-4">
       {/* 顶部控制台概览 */}
@@ -128,12 +208,11 @@ export default function DigitalEmployeesOrgPage() {
               <span>数据库驱动 · Python 原生数字员工运行时</span>
             </div>
             <h1 className="mt-2 text-lg font-bold text-slate-900 dark:text-foreground">
-              数字员工运行控制台（配置 · 试跑 · 草稿人工审批闭环）
+              数字员工运行控制台（1对N计划 · 错峰调度 · 三态审批与受控钉钉闭环）
             </h1>
             <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-600 dark:text-muted-foreground">
-              已激活首批 3 大岗位确定性巡检流（<strong>DE-ENG-01 齐套/BOM 巡检</strong>、
-              <strong>DE-MKT-01 逾期应收催收草稿</strong>、<strong>DE-FIN-01 每日业财晨报</strong>），
-              支持在线维护 <code>SKILL.md</code> 与只读工具白名单，所有 L2/L4 动作强制经人工审批确认。
+              已激活 5 大岗位确定性巡检流（营销应收、采购缺料/毛利、工程齐套/BOM、财务业财晨报、质量出厂资料包），
+              支持按岗位独立维护多计划与业务阈值，所有外部触达均须人工三态审批并受生产安全总开关控制。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -158,7 +237,128 @@ export default function DigitalEmployeesOrgPage() {
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        {/* 全局运行总开关安全条 */}
+        <div className="mt-4 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/90 bg-white/95 px-3.5 py-2.5 text-xs dark:border-border dark:bg-card">
+            <div className="flex items-center gap-2.5">
+              <Power
+                className={`size-4 ${schedEnabled ? "text-emerald-600" : "text-slate-400"}`}
+              />
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                  <span>后台定时错峰巡检总开关</span>
+                  <Badge
+                    variant={schedEnabled ? "default" : "secondary"}
+                    data-size="sm"
+                  >
+                    {schedEnabled ? "已开启" : "默认关闭 · 静默安全态"}
+                  </Badge>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  关闭时后台 Worker 零触发；待生产验证完模型通道连通性后由管理员开启
+                </div>
+              </div>
+            </div>
+            {canEdit && (
+              <Button
+                size="xs"
+                variant={schedEnabled ? "outline" : "default"}
+                disabled={switchSaving}
+                onClick={() =>
+                  void handleToggleSwitch("ai_scheduler_enabled", !schedEnabled)
+                }
+              >
+                {schedEnabled ? "停用调度" : "开启调度"}
+              </Button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/90 bg-white/95 px-3.5 py-2.5 text-xs dark:border-border dark:bg-card">
+            <div className="flex items-center gap-2.5">
+              <Bell
+                className={`size-4 ${dingtalkEnabled ? "text-emerald-600" : "text-slate-400"}`}
+              />
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                  <span>审批通过后钉钉推送总开关</span>
+                  <Badge
+                    variant={dingtalkEnabled ? "default" : "secondary"}
+                    data-size="sm"
+                  >
+                    {dingtalkEnabled ? "已开启" : "默认关闭 · 仅落库审批"}
+                  </Badge>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  关闭时批准草稿仅记录回执（不发钉钉）；开启后按限流配额推送个人卡片
+                </div>
+              </div>
+            </div>
+            {canEdit && (
+              <Button
+                size="xs"
+                variant={dingtalkEnabled ? "outline" : "default"}
+                disabled={switchSaving}
+                onClick={() =>
+                  void handleToggleSwitch(
+                    "ai_dingtalk_dispatch_enabled",
+                    !dingtalkEnabled,
+                  )
+                }
+              >
+                {dingtalkEnabled ? "关闭推送" : "开启推送"}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {switchErr && (
+          <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
+            {switchErr}
+          </div>
+        )}
+
+        {/* 早间错峰排班时间轴概览 */}
+        {cronScheduleSlots.length > 0 && (
+          <div className="mt-3 rounded-xl border border-slate-200/80 bg-white/85 px-3.5 py-2.5 text-xs dark:border-border dark:bg-card">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-foreground">
+                <CalendarClock className="size-3.5 text-blue-600" />
+                早间错峰排班时间轴（15 分钟错峰间隔，避免并发打爆局域网算力机）
+              </span>
+              <span className="text-[11px] text-muted-foreground">
+                CST 15 分钟回溯补漏 · 3 次失败自动熔断
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {cronScheduleSlots.map((slot) => (
+                <button
+                  key={slot.planId}
+                  type="button"
+                  onClick={() => {
+                    setConfigEmployeeCode(slot.empCode);
+                    setConfigInitialTab("plans");
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition hover:border-blue-400 ${
+                    slot.isPaused
+                      ? "border-rose-300 bg-rose-50 text-rose-800"
+                      : slot.isEnabled
+                        ? "border-blue-200/80 bg-blue-50/50 text-slate-800 dark:border-blue-900 dark:bg-blue-950/30 dark:text-foreground"
+                        : "border-slate-200 bg-slate-50 text-slate-400 line-through"
+                  }`}
+                >
+                  <span className="font-mono font-bold text-blue-700 dark:text-blue-300">
+                    {slot.cronLabel}
+                  </span>
+                  <span className="font-mono text-[10px]">{slot.empCode}</span>
+                  <span className="max-w-[140px] truncate">{slot.empName}</span>
+                  {slot.isPaused && <AlertTriangle className="size-3 text-rose-600" />}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div className="rounded-xl border border-slate-200/80 bg-white/90 px-3 py-2 text-xs dark:border-border dark:bg-card">
             <div className="text-[11px] text-muted-foreground">数据库托管数字员工</div>
             <div className="mt-0.5 text-base font-bold text-foreground">
@@ -199,7 +399,7 @@ export default function DigitalEmployeesOrgPage() {
             }`}
           >
             <Bot className="size-3.5" />
-            <span>数字员工档案与试跑 ({employees.length})</span>
+            <span>数字员工档案与计划 ({employees.length})</span>
           </button>
           <button
             type="button"
@@ -261,6 +461,7 @@ export default function DigitalEmployeesOrgPage() {
           runs={runs}
           isLoading={runsLoading}
           onlyDrafts={true}
+          canPromote={canEdit}
           onReviewed={invalidateAll}
         />
       ) : activeTab === "runs" ? (
@@ -268,6 +469,7 @@ export default function DigitalEmployeesOrgPage() {
           runs={runs}
           isLoading={runsLoading}
           onlyDrafts={false}
+          canPromote={canEdit}
           onReviewed={invalidateAll}
         />
       ) : empLoading ? (
@@ -287,6 +489,8 @@ export default function DigitalEmployeesOrgPage() {
               String(emp.metadata_json.relatedRouteLabel || "") ||
               emp.related_route ||
               "业务工作台";
+            const pausedPlans = emp.plans.filter((p) => Boolean(p.paused_reason));
+            const q = emp.quality_7d;
 
             return (
               <div
@@ -303,6 +507,9 @@ export default function DigitalEmployeesOrgPage() {
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-bold text-slate-700 dark:bg-muted dark:text-foreground">
                         {emp.code}
                       </span>
+                      <Badge variant="outline" data-size="sm" className="font-mono text-[10px]">
+                        v{emp.active_revision_no}
+                      </Badge>
                       <h2 className="text-sm font-bold text-slate-900 dark:text-foreground">
                         {emp.name}
                       </h2>
@@ -319,6 +526,12 @@ export default function DigitalEmployeesOrgPage() {
                       {emp.pending_drafts_count > 0 && (
                         <Badge variant="destructive" data-size="sm">
                           待审草稿 {emp.pending_drafts_count}
+                        </Badge>
+                      )}
+                      {pausedPlans.length > 0 && (
+                        <Badge variant="destructive" data-size="sm" className="gap-1">
+                          <AlertTriangle className="size-2.5" />
+                          熔断计划 {pausedPlans.length}
                         </Badge>
                       )}
                     </div>
@@ -350,8 +563,24 @@ export default function DigitalEmployeesOrgPage() {
                   </div>
                 </div>
 
-                {/* SKILL 摘要 + 已授权只读工具 */}
-                <div className="mt-3 space-y-2 text-xs">
+                {/* 7 天审批质量微型指标条 */}
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50/90 px-2.5 py-1.5 text-[11px] dark:bg-muted/25">
+                  <span className="font-medium text-slate-600 dark:text-muted-foreground">
+                    近 7 天草稿审批质量（{q.total_reviewed} 份）
+                  </span>
+                  {q.total_reviewed > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+                      <span className="text-emerald-700">直接采纳 {q.approved_rate}%</span>
+                      <span className="text-blue-700">改稿采纳 {q.edited_rate}%</span>
+                      <span className="text-rose-700">驳回 {q.rejected_rate}%</span>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] text-muted-foreground">暂无已审批样本</span>
+                  )}
+                </div>
+
+                {/* 工具白名单 + 部门材料 */}
+                <div className="mt-2.5 space-y-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] font-semibold text-slate-600">
                       工具白名单：
@@ -412,15 +641,40 @@ export default function DigitalEmployeesOrgPage() {
                     <Button
                       size="xs"
                       variant="outline"
-                      onClick={() => setConfigEmployee(emp)}
+                      onClick={() => {
+                        setConfigEmployeeCode(emp.code);
+                        setConfigInitialTab("plans");
+                      }}
+                    >
+                      <CalendarClock className="size-3" />
+                      管理计划 ({emp.plans.length})
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setConfigEmployeeCode(emp.code);
+                        setConfigInitialTab("tuning");
+                      }}
+                    >
+                      <FlaskConical className="size-3" />
+                      调优评测
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setConfigEmployeeCode(emp.code);
+                        setConfigInitialTab("profile");
+                      }}
                     >
                       <Settings2 className="size-3" />
-                      {canEdit ? "配置 SKILL / 工具" : "查看配置"}
+                      {canEdit ? "配置 SKILL" : "查看档案"}
                     </Button>
                     {emp.last_run_status && (
                       <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                         <CheckCircle2 className="size-3 text-emerald-600" />
-                        最近：{emp.last_run_status}（累计 {emp.total_runs_count} 次）
+                        最近：{emp.last_run_status}（{emp.total_runs_count} 次）
                       </span>
                     )}
                   </div>
@@ -446,7 +700,8 @@ export default function DigitalEmployeesOrgPage() {
         employee={configEmployee}
         availableTools={availableTools}
         canEdit={canEdit}
-        onClose={() => setConfigEmployee(null)}
+        initialTab={configInitialTab}
+        onClose={() => setConfigEmployeeCode(null)}
         onSaved={invalidateAll}
       />
 

@@ -571,6 +571,16 @@ async def run_worker_loop(*, once: bool = False, channel: str = "auto") -> None:
                 logger.exception("Worker tick encountered an unexpected error")
                 if once:
                     raise
+            # 独立挂载数字员工后台错峰调度（与用友同步解耦，YS_SYNC_ENABLED=false 时仍可受独立总开关控制）
+            try:
+                from app.services.ai_runtime.scheduler_service import run_due_employee_plans
+
+                async with MainSessionLocal() as ai_db:
+                    ai_res = await run_due_employee_plans(ai_db)
+                    if ai_res.get("triggered") or ai_res.get("failed"):
+                        logger.info("AI employee scheduler tick: triggered=%d failed=%d", len(ai_res.get("triggered", [])), len(ai_res.get("failed", [])))
+            except Exception:
+                logger.exception("AI employee scheduler tick failed (isolated from YS sync)")
             if once or _STOP_EVENT.is_set():
                 break
             try:

@@ -46,7 +46,7 @@ class AiChatRequest(BaseModel):
         default="codex_analysis",
         pattern="^(kb_qa|biz_data|codex_analysis|general_chat)$",
     )
-    provider_key: str = Field(default="deepseek", pattern="^(ollama|deepseek|qwen)$")
+    provider_key: str = Field(default="deepseek", min_length=1, max_length=32)
     model_override: str | None = Field(default=None, max_length=128)
     allow_external_summary: bool = False
     allow_web_search: bool = False

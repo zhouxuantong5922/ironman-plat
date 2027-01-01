@@ -26,6 +26,9 @@ from app.schemas.fde_gateway import (
     PatCreateResponse,
     PatItem,
     PatListResponse,
+    ProviderServiceType,
+    RoutingPolicyResponse,
+    RoutingPolicyUpdateRequest,
     ToolSetupSnippetResponse,
 )
 from app.services.fde_gateway import (
@@ -36,6 +39,7 @@ from app.services.fde_gateway import (
     create_user_pat,
     delete_lab_tool,
     delete_llm_provider,
+    get_routing_policy,
     list_lab_tools,
     list_llm_providers,
     list_proxy_models,
@@ -43,9 +47,11 @@ from app.services.fde_gateway import (
     proxy_anthropic_messages,
     proxy_openai_chat_completions,
     revoke_user_pat,
+    set_default_llm_provider,
     test_llm_provider_connection,
     update_lab_tool,
     update_llm_provider,
+    update_routing_policy,
 )
 
 router = APIRouter(prefix="/api/fde", tags=["fde-gateway"])
@@ -160,13 +166,14 @@ async def get_fde_tool_setup_snippet(
 @router.get(
     "/llm-providers",
     response_model=LlmProviderListResponse,
-    summary="列出全部已配置的大模型通道与厂商预设模板",
+    summary="列出全部已配置的 AI 服务通道与厂商预设模板（支持按 service_type 过滤）",
 )
 async def get_llm_providers(
+    service_type: ProviderServiceType | None = Query(default=None),
     _user: dict[str, Any] = Depends(get_current_user),
     db: AsyncSession = Depends(get_main_db),
 ) -> LlmProviderListResponse:
-    items, presets = await list_llm_providers(db)
+    items, presets = await list_llm_providers(db, service_type=service_type)
     return LlmProviderListResponse(items=items, presets=presets)
 
 
@@ -212,7 +219,7 @@ async def remove_llm_provider(
 @router.post(
     "/llm-providers/{provider_key}/test",
     response_model=LlmProviderTestResponse,
-    summary="测试 OpenAI / Anthropic / Ollama 通道连通性",
+    summary="测试对话/Embedding/Rerank/知识库/搜索通道连通性并持久化结果",
 )
 async def test_llm_provider(
     provider_key: str,
@@ -227,6 +234,51 @@ async def test_llm_provider(
         model_override=body.default_model,
         api_key_override=body.api_key,
         protocol_override=body.protocol,
+        service_type_override=body.service_type,
+    )
+
+
+@router.post(
+    "/llm-providers/{provider_key}/set-default",
+    response_model=LlmProviderItem,
+    summary="设为同 service_type + data_zone 组内唯一默认通道（自动互斥取消旧默认）",
+)
+async def set_default_provider_route(
+    provider_key: str,
+    admin: dict[str, Any] = Depends(_admin_guard),
+    db: AsyncSession = Depends(get_main_db),
+) -> LlmProviderItem:
+    actor = str(admin.get("name") or admin.get("username") or "管理员")
+    return await set_default_llm_provider(db, provider_key=provider_key, actor=actor)
+
+
+@router.get(
+    "/routing-policy",
+    response_model=RoutingPolicyResponse,
+    summary="读取全局 AI 红区离线路由策略",
+)
+async def get_ai_routing_policy(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_main_db),
+) -> RoutingPolicyResponse:
+    return await get_routing_policy(db)
+
+
+@router.put(
+    "/routing-policy",
+    response_model=RoutingPolicyResponse,
+    summary="更新全局 AI 红区离线路由策略（strict_block / fallback_green_live）",
+)
+async def put_ai_routing_policy(
+    body: RoutingPolicyUpdateRequest,
+    admin: dict[str, Any] = Depends(_admin_guard),
+    db: AsyncSession = Depends(get_main_db),
+) -> RoutingPolicyResponse:
+    actor = str(admin.get("name") or admin.get("username") or "管理员")
+    return await update_routing_policy(
+        db,
+        red_zone_offline_policy=body.red_zone_offline_policy,
+        actor=actor,
     )
 
 

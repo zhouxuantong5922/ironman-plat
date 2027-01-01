@@ -1,15 +1,20 @@
 import { authFetch } from "../lib/auth-http";
 
 export type AiScene = "kb_qa" | "biz_data" | "codex_analysis" | "general_chat";
-export type AiProviderKey = "ollama" | "deepseek" | "qwen";
+export type AiProviderKey = string;
 
 export interface AiProviderStatus {
   readonly provider_key: string;
   readonly display_name: string;
+  readonly service_type?: string;
+  readonly protocol?: string;
   readonly mode: "mock" | "live";
   readonly base_url: string;
   readonly default_model: string;
+  readonly available_models?: readonly string[];
   readonly data_zone: string;
+  readonly is_default?: boolean;
+  readonly priority?: number;
   readonly enabled: boolean;
   readonly api_key_configured: boolean;
   readonly api_key_masked?: string;
@@ -139,6 +144,12 @@ export interface AiAuditLogItem {
   readonly tools_used: readonly string[];
   readonly prompt_preview: string;
   readonly latency_ms: number;
+  readonly prompt_tokens?: number;
+  readonly completion_tokens?: number;
+  readonly ttft_ms?: number;
+  readonly tps?: number;
+  readonly queue_wait_ms?: number;
+  readonly estimated_cost_cny?: number;
   readonly status: string;
   readonly created_at: string | null;
 }

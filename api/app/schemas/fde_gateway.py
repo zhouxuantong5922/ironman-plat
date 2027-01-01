@@ -1,4 +1,4 @@
-"""FDE 扩展网关（PAT 令牌、单体工具注册表、灵活多协议多实例模型通道、MCP）Pydantic v2 契约。"""
+"""FDE 扩展网关（PAT 令牌、单体工具注册表、统一多服务类型×多协议模型通道、路由策略与 MCP）Pydantic v2 契约。"""
 
 from __future__ import annotations
 
@@ -106,50 +106,101 @@ class ToolSetupSnippetResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# 3. 灵活可扩展多协议/多实例模型通道（OpenAI / Anthropic / Ollama / 自定义）
+# 3. 统一多服务类型 × 多协议 × 多实例 AI 通道管理
 # ---------------------------------------------------------------------------
 
-ProviderProtocol = Literal["openai_compatible", "anthropic", "ollama"]
+ProviderServiceType = Literal[
+    "llm_chat",
+    "embedding",
+    "rerank",
+    "knowledge_base",
+    "web_search",
+]
+ProviderProtocol = Literal[
+    "openai_compatible",
+    "anthropic",
+    "ollama",
+    "openai_embeddings",
+    "ollama_embed",
+    "rerank_http",
+    "weknora",
+    "searxng",
+]
 ProviderDataZone = Literal["red_internal", "green_public"]
+RedZoneOfflinePolicy = Literal["strict_block", "fallback_green_live"]
+
+
+class ProviderLastTestResult(BaseModel):
+    tested_at: str
+    ok: bool
+    latency_ms: int = 0
+    ttft_ms: int = 0
+    message: str = ""
+    reply_preview: str = ""
+    supports_stream: bool | None = None
+    supports_tools: bool | None = None
+    embedding_dim: int | None = None
+    kb_count: int | None = None
+    detected_models: list[str] = Field(default_factory=list)
 
 
 class LlmProviderPreset(BaseModel):
     preset_key: str
     label: str
+    service_type: ProviderServiceType
     protocol: ProviderProtocol
     default_base_url: str
     suggested_models: list[str]
     default_data_zone: ProviderDataZone
+    default_max_concurrency: int = 4
+    default_timeout_sec: int = 90
+    default_extra_request_params: dict[str, Any] = Field(default_factory=dict)
+    default_input_price_per_1m: float = 0.0
+    default_output_price_per_1m: float = 0.0
     description: str
 
 
 class LlmProviderCreateRequest(BaseModel):
     provider_key: str = Field(..., min_length=2, max_length=32, pattern=r"^[a-z0-9][a-z0-9_-]{1,31}$")
     display_name: str = Field(..., min_length=1, max_length=80)
+    service_type: ProviderServiceType = "llm_chat"
     protocol: ProviderProtocol = "openai_compatible"
     vendor_preset: str = Field(default="custom", max_length=40)
     mode: Literal["mock", "live"] = "live"
     base_url: str = Field(..., min_length=1, max_length=255)
-    default_model: str = Field(..., min_length=1, max_length=120)
+    default_model: str = Field(default="", max_length=120)
     available_models: list[str] = Field(default_factory=list)
     api_key: str | None = Field(default=None, max_length=512)
     data_zone: ProviderDataZone = "green_public"
+    is_default: bool = False
     priority: int = Field(default=50, ge=1, le=999)
+    max_concurrency: int = Field(default=4, ge=1, le=128)
+    request_timeout_sec: int = Field(default=90, ge=5, le=600)
+    extra_request_params: dict[str, Any] = Field(default_factory=dict)
+    input_price_per_1m: float = Field(default=0.0, ge=0.0)
+    output_price_per_1m: float = Field(default=0.0, ge=0.0)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
 
 
 class LlmProviderUpdateRequest(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=80)
+    service_type: ProviderServiceType | None = None
     protocol: ProviderProtocol | None = None
     vendor_preset: str | None = Field(default=None, max_length=40)
     mode: Literal["mock", "live"] | None = None
     base_url: str | None = Field(default=None, min_length=1, max_length=255)
-    default_model: str | None = Field(default=None, min_length=1, max_length=120)
+    default_model: str | None = Field(default=None, max_length=120)
     available_models: list[str] | None = None
     api_key: str | None = Field(default=None, max_length=512)
     data_zone: ProviderDataZone | None = None
+    is_default: bool | None = None
     priority: int | None = Field(default=None, ge=1, le=999)
+    max_concurrency: int | None = Field(default=None, ge=1, le=128)
+    request_timeout_sec: int | None = Field(default=None, ge=5, le=600)
+    extra_request_params: dict[str, Any] | None = None
+    input_price_per_1m: float | None = Field(default=None, ge=0.0)
+    output_price_per_1m: float | None = Field(default=None, ge=0.0)
     extra_headers: dict[str, str] | None = None
     enabled: bool | None = None
 
@@ -157,6 +208,7 @@ class LlmProviderUpdateRequest(BaseModel):
 class LlmProviderItem(BaseModel):
     provider_key: str
     display_name: str
+    service_type: ProviderServiceType = "llm_chat"
     protocol: ProviderProtocol
     vendor_preset: str
     mode: str
@@ -164,12 +216,19 @@ class LlmProviderItem(BaseModel):
     default_model: str
     available_models: list[str]
     data_zone: ProviderDataZone
+    is_default: bool = False
     priority: int
+    max_concurrency: int = 4
+    request_timeout_sec: int = 90
+    extra_request_params: dict[str, Any] = Field(default_factory=dict)
+    input_price_per_1m: float = 0.0
+    output_price_per_1m: float = 0.0
     extra_headers: dict[str, str]
     enabled: bool
     is_builtin: bool
     api_key_configured: bool
     api_key_masked: str
+    last_test_result: ProviderLastTestResult | None = None
     updated_by: str
     updated_at: str | None = None
 
@@ -184,14 +243,33 @@ class LlmProviderTestRequest(BaseModel):
     default_model: str | None = Field(default=None, max_length=120)
     api_key: str | None = Field(default=None, max_length=512)
     protocol: ProviderProtocol | None = None
+    service_type: ProviderServiceType | None = None
 
 
 class LlmProviderTestResponse(BaseModel):
     ok: bool
     provider_key: str
+    service_type: str = "llm_chat"
     protocol: str
     model: str
     latency_ms: int
+    ttft_ms: int = 0
     message: str
     reply_preview: str = ""
+    supports_stream: bool | None = None
+    supports_tools: bool | None = None
+    embedding_dim: int | None = None
+    kb_count: int | None = None
     detected_models: list[str] = Field(default_factory=list)
+    tested_at: str = ""
+
+
+class RoutingPolicyResponse(BaseModel):
+    policy_key: str = "default"
+    red_zone_offline_policy: RedZoneOfflinePolicy = "strict_block"
+    updated_by: str = "system"
+    updated_at: str | None = None
+
+
+class RoutingPolicyUpdateRequest(BaseModel):
+    red_zone_offline_policy: RedZoneOfflinePolicy

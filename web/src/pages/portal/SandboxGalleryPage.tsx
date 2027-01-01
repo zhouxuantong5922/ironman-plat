@@ -19,7 +19,8 @@ import {
   useLabToolsQuery,
 } from "../../api/fdeGateway";
 import { CliSetupSnippetModal } from "../../components/fde/CliSetupSnippetModal";
-import { LlmProvidersPanel } from "../../components/fde/LlmProvidersPanel";
+import { ComputeTelemetryPanel } from "../../components/ai/ComputeTelemetryPanel";
+import { UnifiedProviderConfigPanel } from "../../components/ai/UnifiedProviderConfigPanel";
 import { PatManagerDrawer } from "../../components/fde/PatManagerDrawer";
 import { useAuth } from "../../contexts/AuthContext";
 import { Badge } from "#components/ui/badge";
@@ -157,7 +158,7 @@ export default function SandboxGalleryPage() {
             }`}
           >
             <Cpu className="size-3.5" />
-            <span>多协议大模型通道（OpenAI / Anthropic / Ollama）</span>
+            <span>统一模型通道与算力观测（Ollama / Strata / OpenAI / Anthropic）</span>
           </button>
         </div>
 
@@ -170,7 +171,10 @@ export default function SandboxGalleryPage() {
       </div>
 
       {activeTab === "llm" ? (
-        <LlmProvidersPanel canManage={canManage} />
+        <div className="space-y-5">
+          <UnifiedProviderConfigPanel canManage={canManage} />
+          <ComputeTelemetryPanel />
+        </div>
       ) : (
         <div className="space-y-5">
           {/* 管理员新增单体表单 */}

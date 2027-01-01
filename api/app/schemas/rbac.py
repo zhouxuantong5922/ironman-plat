@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class RoleDefinitionItem(BaseModel):
     code: str = Field(description="角色编码（存入 sys_user_roles.role_code）")
     name: str = Field(description="角色中文名称")
-    category: Literal["system", "business"] = Field(description="系统管理角色或业务域角色")
+    category: Literal["system", "business", "dms"] = Field(description="系统管理角色、业务域角色或文控角色")
     sensitive_price_access: bool = Field(
         default=False,
         description="是否默认具备采购毛利与敏感底价模块可见权",
