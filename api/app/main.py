@@ -10,6 +10,7 @@ from app.modules.mrp_audit.router import router as mrp_audit_router
 from app.modules.mrp_audit.scheduler import start_scheduler, stop_scheduler
 from app.routers import (
     ai_hub,
+    ai_telemetry,
     analytics,
     auth,
     cockpit,
@@ -117,3 +118,4 @@ app.include_router(fde_gateway.router)
 app.include_router(fde_gateway.llm_proxy_router)
 app.include_router(mcp_gateway.router)
 app.include_router(digital_employees.router)
+app.include_router(ai_telemetry.router)

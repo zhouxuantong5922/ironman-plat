@@ -258,6 +258,16 @@ async def test_multi_instance_openai_anthropic_providers_and_red_zone_proxy_rout
     anth_k1 = f"anth-t1-{uuid.uuid4().hex[:4]}"
     red_k1 = f"red-t1-{uuid.uuid4().hex[:4]}"
     token_id = ""
+    orig_ollama_mode = "live"
+
+    async with MainSessionLocal() as db:
+        row = (
+            await db.execute(text("SELECT mode FROM sys_ai_provider_configs WHERE provider_key = 'ollama'"))
+        ).mappings().first()
+        if row:
+            orig_ollama_mode = str(row["mode"])
+            await db.execute(text("UPDATE sys_ai_provider_configs SET mode = 'mock' WHERE provider_key = 'ollama'"))
+            await db.commit()
 
     try:
         async with AsyncClient(
@@ -390,6 +400,10 @@ async def test_multi_instance_openai_anthropic_providers_and_red_zone_proxy_rout
         async with MainSessionLocal() as db:
             for k in (openai_k1, openai_k2, anth_k1, red_k1):
                 await db.execute(text("DELETE FROM sys_ai_provider_configs WHERE provider_key = :k"), {"k": k})
+            await db.execute(
+                text("UPDATE sys_ai_provider_configs SET mode = :m WHERE provider_key = 'ollama'"),
+                {"m": orig_ollama_mode},
+            )
             if token_id:
                 await db.execute(text("DELETE FROM sys_user_api_tokens WHERE id = :tid"), {"tid": token_id})
             await db.commit()

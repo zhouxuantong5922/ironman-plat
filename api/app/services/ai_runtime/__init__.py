@@ -1,11 +1,54 @@
-"""铁人企业中台 AI 运行时子包（统一只读语义工具注册表 + 数字员工执行引擎与确定性巡检流）。"""
+"""铁人企业中台 AI 运行时子包（统一只读语义工具、数字员工执行引擎、1对N计划、调度与调优评测台）。"""
 
+from app.services.ai_runtime.action_dispatcher import dispatch_approved_run
 from app.services.ai_runtime.agent_runner import (
+    execute_employee_in_memory,
     list_agent_runs,
     list_digital_employees,
     review_agent_run,
     run_digital_employee,
+    run_employee_plan,
     update_digital_employee,
+)
+from app.services.ai_runtime.debug_service import (
+    apply_skill_correction,
+    build_default_steps_for_employee,
+    get_default_steps_for_employee,
+    list_debug_sessions,
+    promote_to_eval_case,
+    replay_debug_session,
+    run_debug_session,
+    save_plan_steps,
+)
+from app.services.ai_runtime.eval_service import (
+    create_eval_case,
+    delete_eval_case,
+    list_eval_cases,
+    list_eval_runs,
+    run_golden_eval_suite,
+    run_shadow_ab,
+    update_eval_case,
+)
+from app.services.ai_runtime.pipeline_engine import (
+    execute_step_pipeline,
+    render_template_value,
+    sanitize_and_truncate_snapshot,
+    validate_pipeline_steps,
+)
+from app.services.ai_runtime.plan_service import (
+    create_employee_plan,
+    delete_employee_plan,
+    get_runtime_switches,
+    list_employee_plans,
+    reset_plan_pause,
+    update_employee_plan,
+    update_runtime_switches,
+)
+from app.services.ai_runtime.scheduler_service import (
+    cron_matches_cst,
+    find_latest_due_trigger_utc,
+    run_due_employee_plans,
+    validate_cron_expression,
 )
 from app.services.ai_runtime.tool_registry import (
     HARD_ROW_LIMIT,
@@ -15,17 +58,64 @@ from app.services.ai_runtime.tool_registry import (
     get_semantic_tool,
     list_semantic_tools_for_user,
 )
+from app.services.ai_runtime.tuning_service import (
+    delete_few_shot_example,
+    get_employee_tuning_diagnostics,
+    list_employee_revisions,
+    promote_run_to_few_shot,
+    rollback_employee_revision,
+    snapshot_employee_revision,
+)
 
 __all__ = [
     "HARD_ROW_LIMIT",
     "SQL_TIMEOUT_MS",
     "SemanticToolSpec",
+    "apply_skill_correction",
+    "build_default_steps_for_employee",
+    "create_employee_plan",
+    "create_eval_case",
+    "cron_matches_cst",
+    "delete_employee_plan",
+    "delete_eval_case",
+    "delete_few_shot_example",
+    "dispatch_approved_run",
+    "execute_employee_in_memory",
     "execute_semantic_tool",
+    "execute_step_pipeline",
+    "find_latest_due_trigger_utc",
+    "get_default_steps_for_employee",
+    "get_employee_tuning_diagnostics",
+    "get_runtime_switches",
     "get_semantic_tool",
     "list_agent_runs",
+    "list_debug_sessions",
     "list_digital_employees",
+    "list_employee_plans",
+    "list_employee_revisions",
+    "list_eval_cases",
+    "list_eval_runs",
     "list_semantic_tools_for_user",
+    "promote_run_to_few_shot",
+    "promote_to_eval_case",
+    "render_template_value",
+    "replay_debug_session",
+    "reset_plan_pause",
     "review_agent_run",
+    "rollback_employee_revision",
+    "run_debug_session",
     "run_digital_employee",
+    "run_due_employee_plans",
+    "run_employee_plan",
+    "run_golden_eval_suite",
+    "run_shadow_ab",
+    "sanitize_and_truncate_snapshot",
+    "save_plan_steps",
+    "snapshot_employee_revision",
     "update_digital_employee",
+    "update_employee_plan",
+    "update_eval_case",
+    "update_runtime_switches",
+    "validate_cron_expression",
+    "validate_pipeline_steps",
 ]

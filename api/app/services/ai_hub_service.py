@@ -189,8 +189,14 @@ def _default_providers() -> list[dict[str, Any]]:
     ]
 
 
+_PROVIDER_CONFIGS_ENSURED: bool = False
+
+
 async def ensure_provider_configs(db: AsyncSession) -> None:
-    # [AI_HUB_DDL_GUARD] 幂等兜底建表与补字段，避免生产库缺表/缺 extra_json 导致 500
+    global _PROVIDER_CONFIGS_ENSURED
+    if _PROVIDER_CONFIGS_ENSURED:
+        return
+    # [AI_HUB_DDL_GUARD] 进程首次冷启动幂等兜底建表与补字段，避免每次请求执行 ALTER TABLE 触发 PG 表级排他锁阻塞并发
     await db.execute(
         text(
             """
@@ -260,6 +266,7 @@ async def ensure_provider_configs(db: AsyncSession) -> None:
             p,
         )
     await db.commit()
+    _PROVIDER_CONFIGS_ENSURED = True
 
 
 async def probe_ollama_models(base_url: str) -> tuple[bool, list[str]]:
@@ -290,18 +297,89 @@ async def _load_provider_rows(db: AsyncSession) -> list[Any]:
                     SELECT provider_key, display_name, mode, base_url, default_model,
                            data_zone, enabled, extra_json, updated_by, updated_at
                     FROM sys_ai_provider_configs
-                    WHERE provider_key IN ('ollama', 'deepseek', 'qwen', 'weknora')
                     ORDER BY CASE provider_key
                         WHEN 'ollama' THEN 1
                         WHEN 'deepseek' THEN 2
                         WHEN 'qwen' THEN 3
-                        ELSE 4
-                    END
+                        WHEN 'weknora' THEN 90
+                        ELSE 20
+                    END, provider_key ASC
                     """
                 )
             )
         ).all()
     )
+
+
+async def _resolve_ai_hub_provider(
+    db: AsyncSession,
+    rows: list[Any],
+    requested_key: str,
+    data_zone: str,
+) -> tuple[str, str | None, bool]:
+    """统一遵循 fde_gateway 的通道启停、默认优先级与红区离线路由策略。"""
+    from app.services.fde_gateway.llm_providers import get_routing_policy
+
+    chat_rows = []
+    for r in rows:
+        extra = _parse_extra(r.extra_json)
+        st = str(extra.get("service_type") or ("knowledge_base" if r.provider_key == "weknora" else "llm_chat"))
+        if st == "llm_chat":
+            chat_rows.append((r, extra))
+
+    enabled_chat = [(r, ex) for r, ex in chat_rows if bool(r.enabled)]
+    if not enabled_chat:
+        enabled_chat = chat_rows
+
+    def _rank_key(pair: tuple[Any, dict[str, Any]]) -> tuple[int, int, int, str]:
+        r, ex = pair
+        return (
+            0 if r.mode == "live" else 1,
+            0 if ex.get("is_default") else 1,
+            int(ex.get("priority") or 50),
+            str(r.provider_key),
+        )
+
+    picked_pair = next((pair for pair in enabled_chat if pair[0].provider_key == requested_key), None)
+    if picked_pair is None:
+        sorted_all = sorted(enabled_chat, key=_rank_key)
+        picked_pair = sorted_all[0] if sorted_all else (rows[0], {})
+
+    firewall_note: str | None = None
+    dev_fallback = False
+    if data_zone == "red_internal" and str(picked_pair[0].data_zone) != "red_internal":
+        red_pool = sorted(
+            [(r, ex) for r, ex in enabled_chat if str(r.data_zone) == "red_internal"],
+            key=_rank_key,
+        )
+        red_live = [p for p in red_pool if p[0].mode == "live"]
+        policy = await get_routing_policy(db)
+        if red_live:
+            picked_pair = red_live[0]
+            firewall_note = (
+                f"已触发红区数据防火墙：内部业务明细禁止外发公网，已自动路由至内网红区通道 {picked_pair[0].display_name}。"
+            )
+        elif policy.red_zone_offline_policy == "fallback_green_live":
+            green_live = sorted(
+                [(r, ex) for r, ex in enabled_chat if str(r.data_zone) != "red_internal" and r.mode == "live"],
+                key=_rank_key,
+            )
+            if green_live:
+                picked_pair = green_live[0]
+                dev_fallback = True
+                firewall_note = (
+                    f"红区内网节点未就绪，已按全局策略 fallback_green_live 降级至绿区 LIVE 通道 {picked_pair[0].display_name}（审计标记 dev_cloud_fallback）。"
+                )
+            elif red_pool:
+                picked_pair = red_pool[0]
+                firewall_note = f"已路由至红区通道 {picked_pair[0].display_name}（当前为 Mock 模式）。"
+        elif red_pool:
+            picked_pair = red_pool[0]
+            firewall_note = (
+                f"已触发红区数据防火墙（strict_block）：已锁定至红区通道 {picked_pair[0].display_name}，禁止外发公网模型。"
+            )
+
+    return str(picked_pair[0].provider_key), firewall_note, dev_fallback
 
 
 async def get_ai_hub_overview(db: AsyncSession) -> dict[str, Any]:
@@ -317,15 +395,29 @@ async def get_ai_hub_overview(db: AsyncSession) -> dict[str, Any]:
     for r in rows:
         extra = _parse_extra(r.extra_json)
         eff_key = _effective_api_key(r.provider_key, extra)
-        configured = bool(r.base_url) if r.provider_key == "ollama" else bool(eff_key)
+        service_type = str(
+            extra.get("service_type")
+            or ("knowledge_base" if r.provider_key == "weknora" else "llm_chat")
+        )
+        protocol = str(
+            extra.get("protocol")
+            or ("ollama" if r.provider_key == "ollama" else ("weknora" if r.provider_key == "weknora" else "openai_compatible"))
+        )
+        no_key = protocol in ("ollama", "ollama_embed", "searxng") or r.data_zone == "red_internal"
+        configured = bool(r.base_url) if no_key else bool(eff_key)
         providers.append(
             {
                 "provider_key": r.provider_key,
                 "display_name": r.display_name,
+                "service_type": service_type,
+                "protocol": protocol,
                 "mode": r.mode,
                 "base_url": r.base_url,
                 "default_model": r.default_model,
+                "available_models": extra.get("available_models") or ([r.default_model] if r.default_model else []),
                 "data_zone": r.data_zone,
+                "is_default": bool(extra.get("is_default", False)),
+                "priority": int(extra.get("priority") or (10 if r.provider_key == "ollama" else 50)),
                 "enabled": bool(r.enabled),
                 "api_key_configured": configured,
                 "api_key_masked": _mask_secret(eff_key),
@@ -335,7 +427,8 @@ async def get_ai_hub_overview(db: AsyncSession) -> dict[str, Any]:
                     else ("env" if _env_api_key(r.provider_key) else "unset")
                 ),
                 "online": ollama_online if r.provider_key == "ollama" else None,
-                "detected_models": ollama_models if r.provider_key == "ollama" else [],
+                "detected_models": ollama_models if r.provider_key == "ollama" else (extra.get("last_test_result", {}) or {}).get("detected_models", []),
+                "last_test_result": extra.get("last_test_result"),
                 "updated_by": r.updated_by,
                 "updated_at": r.updated_at.isoformat() if r.updated_at else None,
             }
@@ -416,581 +509,22 @@ async def test_provider_connection(
     model_override: str | None = None,
     api_key_override: str | None = None,
 ) -> dict[str, Any]:
-    rows = await _load_provider_rows(db)
-    row_map = {r.provider_key: r for r in rows}
-    row = row_map.get(provider_key)
-    if not row:
-        raise HTTPException(status_code=404, detail=f"未知通道：{provider_key}")
+    """统一委托至 fde_gateway.llm_providers 执行多协议连通性测试并持久化结果。"""
+    from app.services.fde_gateway.llm_providers import test_llm_provider_connection
 
-    extra = _parse_extra(row.extra_json)
-    base_url = (base_url_override or "").strip() or str(row.base_url).strip()
-    model = (model_override or "").strip() or str(row.default_model).strip()
-    api_key = (api_key_override or "").strip() or _effective_api_key(provider_key, extra)
-    t0 = time.monotonic()
-
-    if provider_key in ("deepseek", "qwen"):
-        if not api_key:
-            return {
-                "ok": False,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": 0,
-                "message": "未配置 API Key，请先在输入框填写密钥后再测试。",
-                "reply_preview": "",
-            }
-        url = f"{base_url.rstrip('/')}/chat/completions"
-        try:
-            async with httpx.AsyncClient(trust_env=False, timeout=20.0) as client:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": model,
-                        "max_tokens": 16,
-                        "temperature": 0,
-                        "messages": [{"role": "user", "content": "请仅回复OK"}],
-                        **({"enable_thinking": False} if provider_key == "qwen" else {}),
-                    },
-                )
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            if resp.status_code != 200:
-                return {
-                    "ok": False,
-                    "provider_key": provider_key,
-                    "model": model,
-                    "latency_ms": latency_ms,
-                    "message": f"HTTP {resp.status_code}：{resp.text[:240]}",
-                    "reply_preview": "",
-                }
-            data = resp.json()
-            reply = str(
-                ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-            ).strip()
-            return {
-                "ok": True,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": latency_ms,
-                "message": f"连通成功！模型 {model} 响应正常（耗时 {latency_ms}ms）。",
-                "reply_preview": reply[:80],
-            }
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": int((time.monotonic() - t0) * 1000),
-                "message": f"请求失败：{exc}",
-                "reply_preview": "",
-            }
-
-    if provider_key == "ollama":
-        online, models = await probe_ollama_models(base_url)
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        if not online:
-            return {
-                "ok": False,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": latency_ms,
-                "message": f"无法连接 Ollama（{base_url}/api/tags），请检查服务是否启动。",
-                "reply_preview": "",
-            }
-        return {
-            "ok": True,
-            "provider_key": provider_key,
-            "model": model,
-            "latency_ms": latency_ms,
-            "message": f"Ollama 在线，检测到 {len(models)} 个本机模型：{', '.join(models[:6])}",
-            "reply_preview": ", ".join(models[:6]),
-        }
-
-    if provider_key == "weknora":
-        if not api_key:
-            return {
-                "ok": False,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": 0,
-                "message": "WeKnora 尚未填入 API Key（当前自动使用内置消防国标库兜底）。",
-                "reply_preview": "",
-            }
-        try:
-            async with httpx.AsyncClient(trust_env=False, timeout=8.0) as client:
-                resp = await client.get(
-                    f"{base_url.rstrip('/')}/api/v1/knowledge-bases",
-                    headers={"X-API-Key": api_key},
-                )
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            ok = resp.status_code < 400
-            return {
-                "ok": ok,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": latency_ms,
-                "message": (
-                    f"WeKnora 连通成功（HTTP {resp.status_code}，{latency_ms}ms）。"
-                    if ok
-                    else f"WeKnora 返回 HTTP {resp.status_code}：{resp.text[:180]}"
-                ),
-                "reply_preview": "",
-            }
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "provider_key": provider_key,
-                "model": model,
-                "latency_ms": int((time.monotonic() - t0) * 1000),
-                "message": f"WeKnora 连接异常：{exc}",
-                "reply_preview": "",
-            }
-
-    return {
-        "ok": False,
-        "provider_key": provider_key,
-        "model": model,
-        "latency_ms": 0,
-        "message": "不支持的测试通道。",
-        "reply_preview": "",
-    }
+    res = await test_llm_provider_connection(
+        db,
+        provider_key=provider_key,
+        base_url_override=base_url_override,
+        model_override=model_override,
+        api_key_override=api_key_override,
+    )
+    return res.model_dump()
 
 
 # ---------------------------------------------------------------------------
-# 原生只读业务数据分析工具（5 大核心业务表 + 治理表，返回结构化明细表）
+# 原生只读业务数据分析工具（已统一合流至 api/app/services/ai_runtime/tool_registry.py）
 # ---------------------------------------------------------------------------
-
-
-def _select_biz_tools(question: str, requested_tools: list[str] | None) -> list[str]:
-    valid = {t["key"] for t in BIZ_TOOL_CATALOG}
-    if requested_tools:
-        picked = [t for t in requested_tools if t in valid]
-        if picked:
-            return picked
-
-    q = question.lower()
-    picked = []
-    if any(k in q for k in ("销售", "订单", "合同", "客户", "回款")):
-        picked.append("sales_orders")
-    if any(k in q for k in ("应收", "逾期", "账龄", "催收", "未回款", "质保")):
-        picked.append("receivables")
-    if any(k in q for k in ("毛利", "采购", "成本", "亏损", "低毛利", "呆滞")):
-        picked.append("purchase_margin")
-    if any(k in q for k in ("mrp", "齐套", "项目", "交付", "缺bom", "缺料")):
-        picked.append("mrp_kitting")
-    if any(k in q for k in ("bom", "巡检", "防呆", "红灯", "编码", "异常", "门禁")):
-        picked.append("bom_audit")
-    if any(k in q for k in ("需求", "痛点", "反馈")):
-        picked.append("requirements")
-    if any(k in q for k in ("规划", "蓝图", "并行", "依赖", "进展")):
-        picked.append("roadmap")
-
-    if not picked:
-        picked = ["sales_orders", "receivables", "purchase_margin", "mrp_kitting", "bom_audit"]
-    return picked[:5]
-
-
-async def _query_sales_orders(db: AsyncSession) -> dict[str, Any]:
-    kpi = (
-        await db.execute(
-            text(
-                """
-                SELECT
-                    COUNT(*) AS row_cnt,
-                    COUNT(DISTINCT order_no) AS order_cnt,
-                    COALESCE(SUM(order_excl_tax_amt::double precision), 0) AS total_excl_tax,
-                    COALESCE(SUM(realized_excl_tax_amt::double precision), 0) AS realized_excl_tax,
-                    COUNT(*) FILTER (WHERE has_bom = true) AS with_bom_cnt
-                FROM cockpit_order_gross_margins
-                """
-            )
-        )
-    ).mappings().one()
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT order_no, project_code, customer_name, sales_dept,
-                       order_date, order_excl_tax_amt, order_status, has_bom
-                FROM cockpit_order_gross_margins
-                ORDER BY order_excl_tax_amt::double precision DESC NULLS LAST
-                LIMIT 10
-                """
-            )
-        )
-    ).mappings().all()
-    return {
-        "key": "sales_orders",
-        "title": "销售订单 Top 10（按未税合同额降序）",
-        "route_path": "/sales/orders",
-        "summary_kpis": [
-            {"label": "订单行总数", "value": f"{int(kpi['row_cnt'] or 0):,}"},
-            {"label": "订单数", "value": f"{int(kpi['order_cnt'] or 0):,}"},
-            {"label": "未税合同额合计", "value": f"¥{_fmt_num(kpi['total_excl_tax'])}"},
-            {"label": "已实现未税收入", "value": f"¥{_fmt_num(kpi['realized_excl_tax'])}"},
-        ],
-        "columns": ["订单号", "项目号", "客户名称", "部门", "下单日期", "未税金额(¥)", "状态", "BOM"],
-        "rows": [
-            [
-                str(r["order_no"] or "-"),
-                str(r["project_code"] or "-"),
-                str(r["customer_name"] or "-"),
-                str(r["sales_dept"] or "-"),
-                str(r["order_date"] or "-"),
-                _fmt_num(r["order_excl_tax_amt"]),
-                str(r["order_status"] or "-"),
-                "有" if r["has_bom"] else "缺",
-            ]
-            for r in rows
-        ],
-    }
-
-
-async def _query_receivables(db: AsyncSession) -> dict[str, Any]:
-    kpi = (
-        await db.execute(
-            text(
-                """
-                SELECT
-                    COUNT(*) AS total_cnt,
-                    COALESCE(SUM(unpaid_amt::double precision), 0) AS unpaid_amt,
-                    COUNT(*) FILTER (WHERE overdue_days > 0) AS overdue_cnt,
-                    COALESCE(
-                        SUM(unpaid_amt::double precision) FILTER (WHERE overdue_days > 0),
-                        0
-                    ) AS overdue_amt,
-                    COUNT(*) FILTER (WHERE is_disputed = true) AS disputed_cnt
-                FROM cockpit_ar_ledgers
-                """
-            )
-        )
-    ).mappings().one()
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT ar_doc_code, project_code, customer_name, sales_person,
-                       due_date, overdue_days, unpaid_amt, risk_pool
-                FROM cockpit_ar_ledgers
-                WHERE unpaid_amt::double precision > 0
-                ORDER BY overdue_days DESC NULLS LAST, unpaid_amt::double precision DESC
-                LIMIT 10
-                """
-            )
-        )
-    ).mappings().all()
-    return {
-        "key": "receivables",
-        "title": "应收逾期重点台账 Top 10（按逾期天数与金额排序）",
-        "route_path": "/sales/receivables",
-        "summary_kpis": [
-            {"label": "应收台账总笔数", "value": f"{int(kpi['total_cnt'] or 0):,}"},
-            {"label": "未回款总额", "value": f"¥{_fmt_num(kpi['unpaid_amt'])}"},
-            {"label": "逾期笔数", "value": f"{int(kpi['overdue_cnt'] or 0):,}"},
-            {"label": "逾期未回款总额", "value": f"¥{_fmt_num(kpi['overdue_amt'])}"},
-        ],
-        "columns": ["应收单号", "项目号", "客户名称", "跟单人", "到期日", "逾期天数", "未回款(¥)", "风险池"],
-        "rows": [
-            [
-                str(r["ar_doc_code"] or "-"),
-                str(r["project_code"] or "-"),
-                str(r["customer_name"] or "-"),
-                str(r["sales_person"] or "-"),
-                str(r["due_date"] or "-"),
-                f"{int(r['overdue_days'] or 0)} 天",
-                _fmt_num(r["unpaid_amt"]),
-                str(r["risk_pool"] or "-"),
-            ]
-            for r in rows
-        ],
-    }
-
-
-async def _query_purchase_margin(db: AsyncSession) -> dict[str, Any]:
-    kpi = (
-        await db.execute(
-            text(
-                """
-                SELECT
-                    COUNT(*) FILTER (WHERE cost_basis <> 'missing') AS costed_cnt,
-                    COALESCE(
-                        SUM(order_excl_tax_amt::double precision)
-                        FILTER (WHERE cost_basis <> 'missing'),
-                        0
-                    ) AS rev,
-                    COALESCE(
-                        SUM(dyn_mrp_mat_cost::double precision)
-                        FILTER (WHERE cost_basis <> 'missing'),
-                        0
-                    ) AS dyn_mat,
-                    COALESCE(SUM(moq_idle_risk_cost::double precision), 0) AS idle_risk
-                FROM cockpit_order_gross_margins
-                """
-            )
-        )
-    ).mappings().one()
-    rev = float(kpi["rev"] or 0.0)
-    dyn_mat = float(kpi["dyn_mat"] or 0.0)
-    avg_margin = ((rev - dyn_mat) / rev * 100.0) if rev > 0 else 0.0
-
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT order_no, project_code, customer_name, material_name,
-                       order_excl_tax_amt::double precision AS rev,
-                       dyn_mrp_mat_cost::double precision AS mat_cost,
-                       moq_idle_risk_cost::double precision AS idle_risk
-                FROM cockpit_order_gross_margins
-                WHERE cost_basis <> 'missing' AND order_excl_tax_amt::double precision > 0
-                ORDER BY (
-                    (order_excl_tax_amt::double precision - dyn_mrp_mat_cost::double precision)
-                          / NULLIF(order_excl_tax_amt::double precision, 0)) ASC
-                LIMIT 10
-                """
-            )
-        )
-    ).mappings().all()
-    return {
-        "key": "purchase_margin",
-        "title": "采购成本与低毛利预警订单 Top 10（按材料毛利率升序）",
-        "route_path": "/purchase/gross-margin",
-        "summary_kpis": [
-            {"label": "已核算成本订单", "value": f"{int(kpi['costed_cnt'] or 0):,}"},
-            {"label": "核算未税额", "value": f"¥{_fmt_num(rev)}"},
-            {"label": "动态 MRP 材料成本", "value": f"¥{_fmt_num(dyn_mat)}"},
-            {"label": "综合材料毛利率", "value": f"{avg_margin:.1f}%"},
-        ],
-        "columns": ["订单号", "项目号", "客户", "物料名称", "未税额(¥)", "MRP材料成本(¥)", "呆滞风险(¥)", "材料毛利率"],
-        "rows": [
-            [
-                str(r["order_no"] or "-"),
-                str(r["project_code"] or "-"),
-                str(r["customer_name"] or "-"),
-                str(r["material_name"] or "-")[:24],
-                _fmt_num(r["rev"]),
-                _fmt_num(r["mat_cost"]),
-                _fmt_num(r["idle_risk"]),
-                f"{(float(r['rev'] or 0) - float(r['mat_cost'] or 0)) / float(r['rev']) * 100:.1f}%"
-                if float(r["rev"] or 0) > 0
-                else "-",
-            ]
-            for r in rows
-        ],
-    }
-
-
-async def _query_mrp_kitting(db: AsyncSession) -> dict[str, Any]:
-    kpi = (
-        await db.execute(
-            text(
-                """
-                SELECT
-                    COUNT(*) AS total_cnt,
-                    COUNT(*) FILTER (WHERE has_bom = true) AS has_bom_cnt,
-                    COUNT(*) FILTER (WHERE has_bom = false) AS no_bom_cnt,
-                    COALESCE(SUM(stage2_obs_cost::double precision), 0) AS total_obs,
-                    COALESCE(AVG(delivery_progress_pct::double precision), 0) AS avg_prog
-                FROM mrp_project_margins
-                WHERE is_archived = false
-                """
-            )
-        )
-    ).mappings().one()
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT project_code, project_name, customer_name, latest_order_date,
-                       revenue_ex_tax, stage1_mat_cost, stage2_obs_cost,
-                       delivery_progress_pct, has_bom
-                FROM mrp_project_margins
-                WHERE is_archived = false
-                ORDER BY has_bom ASC, stage2_obs_cost::double precision DESC NULLS LAST,
-                         revenue_ex_tax::double precision DESC NULLS LAST
-                LIMIT 10
-                """
-            )
-        )
-    ).mappings().all()
-    return {
-        "key": "mrp_kitting",
-        "title": "MRP 项目齐套与缺 BOM 重点关注 Top 10",
-        "route_path": "/purchase/mrp",
-        "summary_kpis": [
-            {"label": "在制活跃项目", "value": f"{int(kpi['total_cnt'] or 0):,}"},
-            {"label": "有 BOM 项目", "value": f"{int(kpi['has_bom_cnt'] or 0):,}"},
-            {"label": "缺 BOM 项目", "value": f"{int(kpi['no_bom_cnt'] or 0):,}"},
-            {"label": "平均交付进度", "value": f"{float(kpi['avg_prog'] or 0):.1f}%"},
-        ],
-        "columns": ["项目号", "项目名称", "客户", "最新单期", "未税额(¥)", "呆滞风险(¥)", "交付进度", "BOM"],
-        "rows": [
-            [
-                str(r["project_code"] or "-"),
-                str(r["project_name"] or "-")[:22],
-                str(r["customer_name"] or "-")[:18],
-                str(r["latest_order_date"] or "-"),
-                _fmt_num(r["revenue_ex_tax"]),
-                _fmt_num(r["stage2_obs_cost"]),
-                f"{float(r['delivery_progress_pct'] or 0):.0f}%",
-                "齐备" if r["has_bom"] else "缺失",
-            ]
-            for r in rows
-        ],
-    }
-
-
-async def _query_bom_audit(db: AsyncSession) -> dict[str, Any]:
-    kpi = (
-        await db.execute(
-            text(
-                """
-                SELECT
-                    COUNT(*) AS total_cnt,
-                    COUNT(*) FILTER (WHERE ack_status = 'OPEN') AS open_cnt,
-                    COUNT(*) FILTER (
-                        WHERE ack_status = 'OPEN'
-                        AND severity IN ('HIGH', 'CRITICAL', 'P0')
-                    ) AS high_cnt
-                FROM mrp_audit_issues
-                """
-            )
-        )
-    ).mappings().one()
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT rule_code, severity, project_code, doc_no,
-                       material_code, title, owner_name, ack_status
-                FROM mrp_audit_issues
-                ORDER BY CASE WHEN ack_status = 'OPEN' THEN 0 ELSE 1 END, created_at DESC
-                LIMIT 10
-                """
-            )
-        )
-    ).mappings().all()
-    return {
-        "key": "bom_audit",
-        "title": "BOM 与 MRP 数据巡检红灯 Top 10",
-        "route_path": "/purchase/bom-gate",
-        "summary_kpis": [
-            {"label": "累计巡检异常", "value": f"{int(kpi['total_cnt'] or 0):,}"},
-            {"label": "未闭环 (OPEN)", "value": f"{int(kpi['open_cnt'] or 0):,}"},
-            {"label": "高危未闭环", "value": f"{int(kpi['high_cnt'] or 0):,}"},
-        ],
-        "columns": ["规则", "级别", "项目号", "单据号", "物料编码", "问题描述", "责任人", "状态"],
-        "rows": [
-            [
-                str(r["rule_code"] or "-"),
-                str(r["severity"] or "-"),
-                str(r["project_code"] or "-"),
-                str(r["doc_no"] or "-"),
-                str(r["material_code"] or "-"),
-                str(r["title"] or "-")[:32],
-                str(r["owner_name"] or "-"),
-                str(r["ack_status"] or "-"),
-            ]
-            for r in rows
-        ],
-    }
-
-
-async def _query_requirements(db: AsyncSession) -> dict[str, Any]:
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT req_code, title, department_name, category, status, is_read
-                FROM sys_requirement_intakes
-                ORDER BY created_at DESC
-                LIMIT 10
-                """
-            )
-        )
-    ).mappings().all()
-    total = int(
-        (await db.execute(text("SELECT COUNT(*) FROM sys_requirement_intakes"))).scalar() or 0
-    )
-    unread = int(
-        (
-            await db.execute(
-                text("SELECT COUNT(*) FROM sys_requirement_intakes WHERE is_read = false")
-            )
-        ).scalar()
-        or 0
-    )
-    return {
-        "key": "requirements",
-        "title": "全员痛点需求最新 Top 10",
-        "route_path": "/requirements",
-        "summary_kpis": [
-            {"label": "需求总数", "value": f"{total}"},
-            {"label": "未读待审", "value": f"{unread}"},
-        ],
-        "columns": ["编号", "需求标题", "提报部门", "类别", "状态", "已读"],
-        "rows": [
-            [
-                str(r["req_code"] or "-"),
-                str(r["title"] or "-")[:28],
-                str(r["department_name"] or "-"),
-                str(r["category"] or "-"),
-                str(r["status"] or "-"),
-                "已读" if r["is_read"] else "未读",
-            ]
-            for r in rows
-        ],
-    }
-
-
-async def _query_roadmap(db: AsyncSession) -> dict[str, Any]:
-    rows = (
-        await db.execute(
-            text(
-                """
-                SELECT code, title, category, status, progress_pct, can_parallel, owner_dept
-                FROM sys_platform_roadmap_items
-                ORDER BY priority ASC, code ASC
-                LIMIT 12
-                """
-            )
-        )
-    ).mappings().all()
-    total = int(
-        (await db.execute(text("SELECT COUNT(*) FROM sys_platform_roadmap_items"))).scalar() or 0
-    )
-    live = int(
-        (
-            await db.execute(
-                text("SELECT COUNT(*) FROM sys_platform_roadmap_items WHERE status = 'live'")
-            )
-        ).scalar()
-        or 0
-    )
-    return {
-        "key": "roadmap",
-        "title": "平台规划能力评估台账（前 12 项）",
-        "route_path": "/roadmap",
-        "summary_kpis": [
-            {"label": "总规划项", "value": f"{total}"},
-            {"label": "已投产", "value": f"{live}"},
-        ],
-        "columns": ["编号", "能力名称", "属性", "状态", "进度", "可并行", "责任方"],
-        "rows": [
-            [
-                str(r["code"]),
-                str(r["title"])[:26],
-                str(r["category"]),
-                str(r["status"]),
-                f"{int(r['progress_pct'] or 0)}%",
-                "是" if r["can_parallel"] else "串行",
-                str(r["owner_dept"]),
-            ]
-            for r in rows
-        ],
-    }
 
 
 async def _collect_biz_tables(
@@ -1094,7 +628,8 @@ async def _call_llm(
         {"role": "user", "content": user_prompt},
     ]
 
-    if pkey == "ollama":
+    protocol = str(extra.get("protocol") or ("ollama" if pkey == "ollama" else "openai_compatible"))
+    if protocol == "ollama":
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=90.0) as client:
                 payload: dict[str, Any] = {
@@ -1119,11 +654,53 @@ async def _call_llm(
         except Exception as exc:  # noqa: BLE001
             return f"（本地 Ollama 调用异常：{exc}，已自动展示真实查表汇总）", model, "mock"
 
-    if pkey in ("deepseek", "qwen"):
+    protocol = str(
+        extra.get("protocol")
+        or ("ollama" if pkey == "ollama" else "openai_compatible")
+    )
+    if protocol == "anthropic":
         api_key = _effective_api_key(pkey, extra)
-        if not api_key:
+        if not api_key and str(provider_row.data_zone) != "red_internal":
+            return "", model, "mock"
+        base = base_url.rstrip("/")
+        url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=float(extra.get("request_timeout_sec") or 120)) as client:
+                resp = await client.post(
+                    url,
+                    headers={
+                        "x-api-key": api_key or "local-internal",
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                        **dict(extra.get("extra_headers") or {}),
+                    },
+                    json={
+                        "model": model,
+                        "max_tokens": 2048,
+                        "system": system_prompt,
+                        "messages": [
+                            *(history_messages or []),
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                blocks = data.get("content") or []
+                content = "".join(
+                    str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+                if content:
+                    return content, model, "live"
+        except Exception as exc:  # noqa: BLE001
+            return f"（{pkey} Anthropic 调用异常：{exc}，已自动展示真实查表汇总）", model, "mock"
+
+    if protocol == "openai_compatible" or pkey in ("deepseek", "qwen"):
+        api_key = _effective_api_key(pkey, extra)
+        if not api_key and str(provider_row.data_zone) != "red_internal":
             return "", model, "mock"
         req_payload: dict[str, Any] = {
+            **dict(extra.get("extra_request_params") or {}),
             "model": model,
             "temperature": 0.25,
             "messages": messages,
@@ -1132,14 +709,14 @@ async def _call_llm(
             req_payload["enable_thinking"] = bool(enable_thinking)
             if allow_web_search:
                 req_payload["enable_search"] = True
+        headers: dict[str, str] = {"Content-Type": "application/json", **dict(extra.get("extra_headers") or {})}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         try:
-            async with httpx.AsyncClient(trust_env=False, timeout=120.0) as client:
+            async with httpx.AsyncClient(trust_env=False, timeout=float(extra.get("request_timeout_sec") or 120)) as client:
                 resp = await client.post(
                     f"{base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json=req_payload,
                 )
                 resp.raise_for_status()
@@ -1183,7 +760,8 @@ async def _stream_llm(
     ]
     stream_timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
 
-    if pkey == "ollama":
+    protocol = str(extra.get("protocol") or ("ollama" if pkey == "ollama" else "openai_compatible"))
+    if protocol == "ollama":
         for include_think in (True, False):
             payload: dict[str, Any] = {
                 "model": model,
@@ -1230,11 +808,28 @@ async def _stream_llm(
                 yield ("error", f"（本地 Ollama 流式调用异常：{exc}，已自动展示真实查表汇总）")
                 return
 
-    if pkey in ("deepseek", "qwen"):
+    if protocol == "anthropic":
+        txt, _m, em = await _call_llm(
+            provider_row,
+            model_override,
+            system_prompt,
+            user_prompt,
+            history_messages=history_messages,
+            allow_web_search=allow_web_search,
+            enable_thinking=enable_thinking,
+        )
+        if em == "live" and txt:
+            yield ("delta", txt)
+        elif txt:
+            yield ("error", txt)
+        return
+
+    if protocol == "openai_compatible" or pkey in ("deepseek", "qwen"):
         api_key = _effective_api_key(pkey, extra)
-        if not api_key:
+        if not api_key and str(provider_row.data_zone) != "red_internal":
             return
         req_payload: dict[str, Any] = {
+            **dict(extra.get("extra_request_params") or {}),
             "model": model,
             "temperature": 0.25,
             "stream": True,
@@ -1332,16 +927,11 @@ async def run_ai_chat(
     row_map = {r.provider_key: r for r in rows}
 
     data_zone = "green_public"
-    firewall_note: str | None = None
-    effective_provider = provider_key if provider_key in row_map else "ollama"
-
     if scene in ("biz_data", "codex_analysis"):
         data_zone = "yellow_summary" if allow_external_summary else "red_internal"
-        if data_zone == "red_internal" and effective_provider in ("deepseek", "qwen"):
-            effective_provider = "ollama"
-            firewall_note = (
-                "已触发红区数据防火墙：内部业务明细禁止外发公网，已自动路由至本地 Ollama（如需用 DeepSeek/百炼分析汇总指标，可勾选左侧「脱敏摘要」）。"
-            )
+    effective_provider, firewall_note, _dev_fallback = await _resolve_ai_hub_provider(
+        db, rows, provider_key, data_zone
+    )
 
     tools_used: list[str] = []
     citations: list[dict[str, Any]] = []
@@ -1624,16 +1214,11 @@ async def stream_ai_chat(
     row_map = {r.provider_key: r for r in rows}
 
     data_zone = "green_public"
-    firewall_note: str | None = None
-    effective_provider = provider_key if provider_key in row_map else "ollama"
-
     if scene in ("biz_data", "codex_analysis"):
         data_zone = "yellow_summary" if allow_external_summary else "red_internal"
-        if data_zone == "red_internal" and effective_provider in ("deepseek", "qwen"):
-            effective_provider = "ollama"
-            firewall_note = (
-                "已触发红区数据防火墙：内部业务明细禁止外发公网，已自动路由至本地 Ollama（如需用 DeepSeek/百炼分析汇总指标，可勾选左侧「脱敏摘要」）。"
-            )
+    effective_provider, firewall_note, _dev_fallback = await _resolve_ai_hub_provider(
+        db, rows, provider_key, data_zone
+    )
 
     provider_row = row_map[effective_provider]
     actual_model = (model_override or "").strip() or str(provider_row.default_model)
@@ -1956,7 +1541,9 @@ async def list_audit_logs(db: AsyncSession, limit: int = 30) -> list[dict[str, A
                 """
                 SELECT id, user_name, department_name, scene, data_zone,
                        provider_key, model_name, execution_mode, tools_used_json,
-                       prompt_preview, latency_ms, status, created_at
+                       prompt_preview, latency_ms, status, created_at,
+                       prompt_tokens, completion_tokens, ttft_ms, tps,
+                       queue_wait_ms, estimated_cost_cny
                 FROM sys_ai_audit_logs
                 ORDER BY created_at DESC
                 LIMIT :limit
@@ -1984,6 +1571,12 @@ async def list_audit_logs(db: AsyncSession, limit: int = 30) -> list[dict[str, A
                 "tools_used": tools,
                 "prompt_preview": r.prompt_preview,
                 "latency_ms": int(r.latency_ms or 0),
+                "prompt_tokens": int(r.prompt_tokens or 0),
+                "completion_tokens": int(r.completion_tokens or 0),
+                "ttft_ms": int(r.ttft_ms or 0),
+                "tps": float(r.tps or 0.0),
+                "queue_wait_ms": int(r.queue_wait_ms or 0),
+                "estimated_cost_cny": float(r.estimated_cost_cny or 0.0),
                 "status": r.status,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }

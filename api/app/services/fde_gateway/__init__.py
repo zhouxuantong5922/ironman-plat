@@ -1,11 +1,14 @@
-"""FDE 扩展网关服务子包（PAT 令牌、单体注册表、灵活多协议多实例模型通道与代理）。"""
+"""FDE 扩展网关服务子包（PAT 令牌、单体注册表、统一多服务类型×多协议通道、全局路由策略与代理）。"""
 
 from app.services.fde_gateway.llm_providers import (
     create_llm_provider,
     delete_llm_provider,
+    get_routing_policy,
     list_llm_providers,
+    set_default_llm_provider,
     test_llm_provider_connection,
     update_llm_provider,
+    update_routing_policy,
 )
 from app.services.fde_gateway.llm_proxy_service import (
     list_proxy_models,
@@ -35,6 +38,7 @@ __all__ = [
     "create_user_pat",
     "delete_lab_tool",
     "delete_llm_provider",
+    "get_routing_policy",
     "list_lab_tools",
     "list_llm_providers",
     "list_proxy_models",
@@ -43,7 +47,9 @@ __all__ = [
     "proxy_openai_chat_completions",
     "revoke_tokens_for_inactive_users",
     "revoke_user_pat",
+    "set_default_llm_provider",
     "test_llm_provider_connection",
     "update_lab_tool",
     "update_llm_provider",
+    "update_routing_policy",
 ]

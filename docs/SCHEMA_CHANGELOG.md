@@ -1,6 +1,6 @@
 # 数据库表结构变更台账（SCHEMA_CHANGELOG）
 
-> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2027-01-01 01:08 UTC）。
+> 本文档由 `scripts/generate_schema_changelog.py` 自动从 `api/alembic/versions/` 生成（更新时间：2027-01-01 04:45 UTC）。
 > 每次运行 `scripts/dev_release_pack.sh` 时会自动刷新，作为发版审查与运维交接的唯一表结构演进清单。
 
 ## 版本演进总览
@@ -31,6 +31,11 @@
 | 22 | `e5f6a7b8c9d1` | `d4e5f6a7b8c0` | DMS project document completeness rules table with Ironman initial defaults. | `dms_project_completeness_rules` | - |
 | 23 | `f6a7b8c9d0e2` | `e5f6a7b8c9d1` | DMS custom coding rules JSONB column on dms_governance_settings. | - | +`dms_governance_settings.coding_rules` |
 | 24 | `a7b8c9d0e1f3` | `f6a7b8c9d0e2` | DMS directory-to-manager/controller approval routes JSONB column on dms_governance_settings. | - | +`dms_governance_settings.directory_approval_routes` |
+| 25 | `b1c2d3e4f5a6` | `a7b8c9d0e1f3` | Workspace, AI digital employee runtime, PAT tokens, and FDE tool registry tables. | `ai_digital_employees`, `ai_agent_runs`, `sys_user_api_tokens`, `lab_tool_registry` | - |
+| 26 | `c2d3e4f5a6b7` | `b1c2d3e4f5a6` | AI audit telemetry columns, remote compute node metrics, and global AI routing policies. | `ai_compute_node_metrics`, `ai_routing_policies` | +`sys_ai_audit_logs.prompt_tokens` |
+| 27 | `d3e4f5a6b7c8` | `c2d3e4f5a6b7` | Digital employee 1-to-N plans, scheduler switches, 3-state review and DingTalk dispatch columns. | `ai_employee_plans` | +`ai_agent_runs.plan_id`, +`ai_routing_policies.ai_scheduler_enabled` |
+| 28 | `e4f5a6b7c8d9` | `d3e4f5a6b7c8` | Digital employee tuning revisions, few-shot examples, golden eval cases, and shadow/eval runs. | `ai_employee_revisions`, `ai_employee_eval_cases`, `ai_employee_eval_runs` | +`ai_digital_employees.active_revision_no` |
+| 29 | `f5a6b7c8d9e0` | `e4f5a6b7c8d9` | Digital employee declarative pipeline steps, revision step snapshots, and white-box debug sessions. | `ai_employee_debug_sessions` | +`ai_employee_plans.steps_json`, +`ai_employee_revisions.plan_steps_snapshot` |
 
 ## 发版前 DDL 干跑预览命令（不修改数据库）
 

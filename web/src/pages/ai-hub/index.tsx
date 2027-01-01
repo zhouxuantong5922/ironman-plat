@@ -14,7 +14,6 @@ import {
   BarChart3,
   BookOpen,
   Check,
-  CheckCircle2,
   ChevronDown,
   Copy,
   Database,
@@ -29,10 +28,8 @@ import {
   Paperclip,
   Pencil,
   Pin,
-  PlugZap,
   Plus,
   RefreshCw,
-  Save,
   Search,
   Settings2,
   ShieldAlert,
@@ -41,7 +38,6 @@ import {
   SquarePen,
   Trash2,
   X,
-  XCircle,
 } from "lucide-react";
 
 import {
@@ -52,8 +48,6 @@ import {
   fetchAiSessionsApi,
   parseAiAttachmentApi,
   sendAiChatStreamApi,
-  testAiProviderApi,
-  updateAiProviderApi,
   updateAiSessionApi,
   type AiAttachmentPayload,
   type AiAuditLogItem,
@@ -61,13 +55,13 @@ import {
   type AiChatSessionItem,
   type AiHubOverviewResponse,
   type AiProviderKey,
-  type AiProviderTestResponse,
   type AiScene,
 } from "../../api/aiHub";
+import { ComputeTelemetryPanel } from "../../components/ai/ComputeTelemetryPanel";
+import { UnifiedProviderConfigPanel } from "../../components/ai/UnifiedProviderConfigPanel";
 import { useAuth } from "../../contexts/AuthContext";
 import { Badge } from "#components/ui/badge";
 import { Button } from "#components/ui/button";
-import { Input } from "#components/ui/input";
 
 interface ChatMessage {
   readonly id: string;
@@ -78,12 +72,6 @@ interface ChatMessage {
   readonly meta?: AiChatResponse | null;
   readonly isError?: boolean;
   readonly attachedNames?: readonly string[];
-}
-
-interface ProviderDraft {
-  base_url: string;
-  default_model: string;
-  api_key: string;
 }
 
 type PersonaKey =
@@ -281,41 +269,6 @@ const SCENES: readonly {
   { id: "biz_data", label: "跨部门速查", shortDesc: "汇总指标/痛点" },
   { id: "general_chat", label: "办公与文件分析", shortDesc: "文案/上传文件" },
 ];
-
-const PROVIDER_HINTS: Record<
-  string,
-  {
-    readonly urlPlaceholder: string;
-    readonly modelPlaceholder: string;
-    readonly docHint: string;
-    readonly supportsKey: boolean;
-  }
-> = {
-  deepseek: {
-    urlPlaceholder: "https://api.deepseek.com/v1",
-    modelPlaceholder: "deepseek-chat 或 deepseek-reasoner",
-    docHint: "DeepSeek 开放平台 OpenAI 兼容接口（公网绿区/脱敏摘要）",
-    supportsKey: true,
-  },
-  qwen: {
-    urlPlaceholder: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    modelPlaceholder: "qwen-plus / qwen-max / qwen-turbo",
-    docHint: "阿里云百炼 OpenAI 兼容接口（北京地域）",
-    supportsKey: true,
-  },
-  ollama: {
-    urlPlaceholder: "http://127.0.0.1:11434",
-    modelPlaceholder: "gpt（或本机 ollama list 模型名）",
-    docHint: "本机/内网 Ollama（数据 100% 不出内网，支持红区原始明细分析）",
-    supportsKey: false,
-  },
-  weknora: {
-    urlPlaceholder: "http://127.0.0.1:8080",
-    modelPlaceholder: "weknora-kb",
-    docHint: "内网 WeKnora 知识库检索 API（拿到 Key 后填入即可切 Live）",
-    supportsKey: true,
-  },
-};
 
 function inferDefaultPersona(
   deptName: string | null | undefined,
@@ -526,13 +479,11 @@ export function AiHubPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
-  // Provider config state
-  const [drafts, setDrafts] = useState<Record<string, ProviderDraft>>({});
-  const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [testingKey, setTestingKey] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<
-    Record<string, AiProviderTestResponse>
-  >({});
+  const canManageProviders = Boolean(
+    user?.is_admin ||
+      user?.auth_mode === "dev_bypass" ||
+      user?.roles?.includes("it_admin"),
+  );
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -540,37 +491,10 @@ export function AiHubPage() {
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const syncDraftsFromOverview = (ov: AiHubOverviewResponse) => {
-    setDrafts((prev) => {
-      const next: Record<string, ProviderDraft> = {};
-      for (const p of ov.providers) {
-        next[p.provider_key] = {
-          base_url: prev[p.provider_key]?.base_url ?? p.base_url,
-          default_model: prev[p.provider_key]?.default_model ?? p.default_model,
-          api_key: prev[p.provider_key]?.api_key ?? "",
-        };
-      }
-      return next;
-    });
-  };
-
-  const loadOverview = async (resetDrafts = false) => {
+  const loadOverview = async () => {
     try {
       const ov = await fetchAiHubOverviewApi();
       setOverview(ov);
-      if (resetDrafts) {
-        const fresh: Record<string, ProviderDraft> = {};
-        for (const p of ov.providers) {
-          fresh[p.provider_key] = {
-            base_url: p.base_url,
-            default_model: p.default_model,
-            api_key: "",
-          };
-        }
-        setDrafts(fresh);
-      } else {
-        syncDraftsFromOverview(ov);
-      }
       if (ov.ollama_models.length > 0 && !modelOverride) {
         setModelOverride(ov.ollama_models[0]);
       }
@@ -596,7 +520,7 @@ export function AiHubPage() {
   };
 
   useEffect(() => {
-    void loadOverview(true);
+    void loadOverview();
     void loadAudit();
     void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1027,77 +951,20 @@ export function AiHubPage() {
     }
   };
 
-  const handleSaveProvider = async (
-    key: string,
-    modeOverride?: "mock" | "live",
-  ) => {
-    const d = drafts[key];
-    setSavingKey(key);
-    setBanner(null);
-    try {
-      const payload: {
-        mode?: "mock" | "live";
-        base_url?: string;
-        default_model?: string;
-        api_key?: string;
-      } = {};
-      if (modeOverride) payload.mode = modeOverride;
-      if (d) {
-        payload.base_url = d.base_url.trim();
-        payload.default_model = d.default_model.trim();
-        if (d.api_key.trim()) {
-          payload.api_key = d.api_key.trim();
-        }
-      }
-      const ov = await updateAiProviderApi(key, payload);
-      setOverview(ov);
-      setDrafts((prev) => ({
-        ...prev,
-        [key]: {
-          base_url: d?.base_url ?? "",
-          default_model: d?.default_model ?? "",
-          api_key: "",
-        },
-      }));
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingKey(null);
-    }
-  };
-
-  const handleTestProvider = async (key: string) => {
-    const d = drafts[key];
-    setTestingKey(key);
-    setBanner(null);
-    try {
-      const res = await testAiProviderApi(key, {
-        base_url: d?.base_url?.trim() || undefined,
-        default_model: d?.default_model?.trim() || undefined,
-        api_key: d?.api_key?.trim() || undefined,
-      });
-      setTestResults((prev) => ({ ...prev, [key]: res }));
-    } catch (err) {
-      setTestResults((prev) => ({
-        ...prev,
-        [key]: {
-          ok: false,
-          provider_key: key,
-          model: d?.default_model || "",
-          latency_ms: 0,
-          message: err instanceof Error ? err.message : String(err),
-          reply_preview: "",
-        },
-      }));
-    } finally {
-      setTestingKey(null);
-    }
-  };
+  const chatProviders = useMemo(
+    () =>
+      (overview?.providers ?? []).filter(
+        (p) =>
+          p.enabled &&
+          (p.service_type ? p.service_type === "llm_chat" : p.provider_key !== "weknora"),
+      ),
+    [overview?.providers],
+  );
 
   const isRedBlocked =
     (scene === "biz_data" || scene === "codex_analysis") &&
     !allowExternalSummary &&
-    (provider === "deepseek" || provider === "qwen");
+    (activeProviderObj?.data_zone ?? "green_public") !== "red_internal";
 
   const toolLabelMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -2004,40 +1871,52 @@ export function AiHubPage() {
                         <div className="text-xs font-semibold">
                           选择模型通道与数据防火墙
                         </div>
-                        <div className="space-y-1">
-                          {(["deepseek", "qwen", "ollama"] as const).map((k) => {
-                            const p = overview?.providers.find(
-                              (item) => item.provider_key === k,
-                            );
-                            const selected = provider === k;
+                        <div className="max-h-60 space-y-1 overflow-y-auto">
+                          {chatProviders.map((p) => {
+                            const selected = provider === p.provider_key;
                             return (
                               <button
-                                key={k}
+                                key={p.provider_key}
                                 type="button"
                                 onClick={() => {
-                                  setProvider(k);
-                                  if (k !== "ollama") setModelMenuOpen(false);
+                                  setProvider(p.provider_key);
+                                  setModelOverride("");
+                                  if (p.provider_key !== "ollama") {
+                                    setModelMenuOpen(false);
+                                  }
                                 }}
-                                className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left text-xs transition ${
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition ${
                                   selected
-                                    ? "border-blue-500 bg-blue-50/70 font-medium text-blue-800"
+                                    ? "border-blue-500 bg-blue-50/70 font-medium text-blue-800 dark:bg-blue-950/40 dark:text-blue-200"
                                     : "hover:bg-muted/50"
                                 }`}
                               >
-                                <div>
-                                  <div>{p?.display_name || k}</div>
-                                  <div className="font-mono text-[10px] text-muted-foreground">
-                                    {p?.default_model || k}
+                                <div className="min-w-0">
+                                  <div className="truncate">{p.display_name}</div>
+                                  <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                    {p.provider_key}/{p.default_model}
                                   </div>
                                 </div>
-                                <Badge
-                                  variant={
-                                    p?.mode === "live" ? "default" : "secondary"
-                                  }
-                                  className="text-[10px]"
-                                >
-                                  {p?.mode === "live" ? "LIVE" : "MOCK"}
-                                </Badge>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <Badge
+                                    variant={
+                                      p.data_zone === "red_internal"
+                                        ? "default"
+                                        : "outline"
+                                    }
+                                    className="text-[10px]"
+                                  >
+                                    {p.data_zone === "red_internal" ? "红区" : "绿区"}
+                                  </Badge>
+                                  <Badge
+                                    variant={
+                                      p.mode === "live" ? "default" : "secondary"
+                                    }
+                                    className="text-[10px]"
+                                  >
+                                    {p.mode === "live" ? "LIVE" : "MOCK"}
+                                  </Badge>
+                                </div>
                               </button>
                             );
                           })}
@@ -2098,212 +1977,12 @@ export function AiHubPage() {
 
       {activeTab === "config" && (
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
-          <div className="rounded-xl border bg-card p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold">
-                  多模型 API 与知识库前台配置（支持一键连通性测试）
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  填完 API Key 后点击「一键测试」验证通过，再点「保存并切为 Live」即可立即生效。
-                </p>
-              </div>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void loadOverview(true)}
-              >
-                <RefreshCw className="size-3.5" />
-                刷新配置与探测
-              </Button>
-            </div>
+          <UnifiedProviderConfigPanel
+            canManage={canManageProviders}
+            onProvidersChanged={() => void loadOverview()}
+          />
 
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {(overview?.providers ?? []).map((p) => {
-                const hint = PROVIDER_HINTS[p.provider_key];
-                const d = drafts[p.provider_key] ?? {
-                  base_url: p.base_url,
-                  default_model: p.default_model,
-                  api_key: "",
-                };
-                const tr = testResults[p.provider_key];
-                return (
-                  <div
-                    key={p.provider_key}
-                    className="space-y-3 rounded-xl border bg-muted/10 p-3.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-semibold">
-                          {p.display_name}
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {hint?.docHint}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Badge
-                          variant={p.mode === "live" ? "default" : "secondary"}
-                        >
-                          {p.mode.toUpperCase()}
-                        </Badge>
-                        {hint?.supportsKey && (
-                          <Badge
-                            variant="outline"
-                            className={
-                              p.api_key_configured
-                                ? "border-emerald-300 text-emerald-700"
-                                : "border-amber-300 text-amber-700"
-                            }
-                          >
-                            {p.api_key_configured
-                              ? `已就绪 (${p.api_key_masked || "已配置"})`
-                              : "未配置 Key"}
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="space-y-2 text-xs">
-                      <div>
-                        <div className="mb-1 text-[11px] text-muted-foreground">
-                          API Base URL
-                        </div>
-                        <Input
-                          value={d.base_url}
-                          onChange={(e) =>
-                            setDrafts((prev) => ({
-                              ...prev,
-                              [p.provider_key]: {
-                                ...d,
-                                base_url: e.target.value,
-                              },
-                            }))
-                          }
-                          placeholder={hint?.urlPlaceholder}
-                          className="h-8 font-mono text-xs"
-                        />
-                      </div>
-
-                      <div>
-                        <div className="mb-1 text-[11px] text-muted-foreground">
-                          默认模型名（推荐：{hint?.modelPlaceholder}）
-                        </div>
-                        <Input
-                          value={d.default_model}
-                          onChange={(e) =>
-                            setDrafts((prev) => ({
-                              ...prev,
-                              [p.provider_key]: {
-                                ...d,
-                                default_model: e.target.value,
-                              },
-                            }))
-                          }
-                          placeholder={hint?.modelPlaceholder}
-                          className="h-8 font-mono text-xs"
-                        />
-                      </div>
-
-                      {hint?.supportsKey && (
-                        <div>
-                          <div className="mb-1 text-[11px] text-muted-foreground">
-                            API Key（留空保持已存密钥不变；保存后落库脱敏显示）
-                          </div>
-                          <Input
-                            type="password"
-                            autoComplete="new-password"
-                            value={d.api_key}
-                            onChange={(e) =>
-                              setDrafts((prev) => ({
-                                ...prev,
-                                [p.provider_key]: {
-                                  ...d,
-                                  api_key: e.target.value,
-                                },
-                              }))
-                            }
-                            placeholder={
-                              p.api_key_configured
-                                ? `当前已配置：${p.api_key_masked || "***"}（如需更换请重新输入）`
-                                : "粘贴 API Key（如 sk-...）"
-                            }
-                            className="h-8 font-mono text-xs"
-                          />
-                        </div>
-                      )}
-                    </div>
-
-                    {tr && (
-                      <div
-                        className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
-                          tr.ok
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                            : "border-red-200 bg-red-50 text-red-700"
-                        }`}
-                      >
-                        {tr.ok ? (
-                          <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
-                        ) : (
-                          <XCircle className="mt-0.5 size-4 shrink-0" />
-                        )}
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="font-medium">{tr.message}</div>
-                          {tr.reply_preview && (
-                            <div className="truncate text-[11px] opacity-80">
-                              返回预览：{tr.reply_preview}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={testingKey === p.provider_key}
-                        onClick={() => void handleTestProvider(p.provider_key)}
-                      >
-                        {testingKey === p.provider_key ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <PlugZap className="size-3.5" />
-                        )}
-                        一键测试
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={savingKey === p.provider_key}
-                        onClick={() => void handleSaveProvider(p.provider_key)}
-                      >
-                        {savingKey === p.provider_key ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Save className="size-3.5" />
-                        )}
-                        仅保存配置
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant={p.mode === "live" ? "secondary" : "default"}
-                        disabled={savingKey === p.provider_key}
-                        onClick={() =>
-                          void handleSaveProvider(
-                            p.provider_key,
-                            p.mode === "live" ? "mock" : "live",
-                          )
-                        }
-                      >
-                        {p.mode === "live" ? "切回 Mock" : "保存并切为 Live"}
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <ComputeTelemetryPanel />
 
           <div className="rounded-xl border bg-card p-4">
             <div className="mb-3 flex items-center justify-between">
@@ -2320,8 +1999,11 @@ export function AiHubPage() {
                     <th className="py-2 pr-3">场景</th>
                     <th className="py-2 pr-3">密级</th>
                     <th className="py-2 pr-3">模型通道</th>
+                    <th className="py-2 pr-3">Token (入/出)</th>
+                    <th className="py-2 pr-3">TTFT / TPS</th>
+                    <th className="py-2 pr-3">估算费用</th>
                     <th className="py-2 pr-3">问题摘要</th>
-                    <th className="py-2">耗时</th>
+                    <th className="py-2">总耗时</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
@@ -2337,16 +2019,29 @@ export function AiHubPage() {
                       <td className="py-2 pr-3 font-mono text-[11px]">
                         {log.provider_key}/{log.model_name} ({log.execution_mode})
                       </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">
+                        {(log.prompt_tokens ?? 0).toLocaleString()} /{" "}
+                        {(log.completion_tokens ?? 0).toLocaleString()}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">
+                        {log.ttft_ms ? `${log.ttft_ms}ms` : "-"} /{" "}
+                        {log.tps ? `${Number(log.tps).toFixed(1)}` : "-"}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">
+                        ¥{Number(log.estimated_cost_cny ?? 0).toFixed(4)}
+                      </td>
                       <td className="max-w-xs truncate py-2 pr-3 text-muted-foreground">
                         {log.prompt_preview}
                       </td>
-                      <td className="py-2 font-mono">{log.latency_ms}ms</td>
+                      <td className="py-2 font-mono whitespace-nowrap">
+                        {log.latency_ms}ms
+                      </td>
                     </tr>
                   ))}
                   {auditLogs.length === 0 && (
                     <tr>
                       <td
-                        colSpan={6}
+                        colSpan={9}
                         className="py-6 text-center text-muted-foreground"
                       >
                         暂无审计记录

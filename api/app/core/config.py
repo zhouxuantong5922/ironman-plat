@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     QWEN_API_KEY: str = ""
     QWEN_BASE_URL: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     QWEN_MODEL: str = "qwen-plus"
+    AI_TELEMETRY_SECRET: str = ""
+    PUBLIC_WEB_BASE_URL: str = ""  # 可选：钉钉卡片跳转前端根域名（留空则安全降级为相对/占位路径）
     CODEX_RUNNER_ENABLED: bool = False
     CODEX_CLI_CMD: str = "codex"
 
